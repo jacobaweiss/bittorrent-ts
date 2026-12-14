@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.iso
+*.torrent
+*.part
+.DS_Store
+basic-plan.md
+stories.md
