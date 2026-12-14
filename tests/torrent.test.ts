@@ -1,0 +1,239 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { encode } from '../src/bencode';
+import { parseTorrent, parseTorrentFile } from '../src/torrent';
+
+function makeValidTorrentDict(overrides: {
+  root?: Record<string, unknown>;
+  info?: Record<string, unknown>;
+} = {}): Record<string, unknown> {
+  const hash1 = Buffer.from('00112233445566778899aabbccddeeff00112233', 'hex');
+  const hash2 = Buffer.from('fffe003a658099112233445566778899aabbccdd', 'hex');
+
+  const info: Record<string, unknown> = {
+    length: 700000,
+    name: 'ubuntu-mini.iso',
+    'piece length': 524288,
+    pieces: Buffer.concat([hash1, hash2]),
+    ...overrides.info,
+  };
+
+  return {
+    announce: 'http://tracker.example.com:6969/announce',
+    info,
+    ...overrides.root,
+  };
+}
+
+describe('torrent metadata parser', () => {
+  describe('parseTorrent', () => {
+    it('parses a valid single-file torrent buffer with multiple pieces and non-UTF-8 hashes', () => {
+      const hash1 = Buffer.from('00112233445566778899aabbccddeeff00112233', 'hex');
+      const hash2 = Buffer.from('fffe003a658099112233445566778899aabbccdd', 'hex');
+      const torrentDict = makeValidTorrentDict();
+      const rawTorrent = encode(torrentDict);
+
+      const expectedInfoHash = crypto
+        .createHash('sha1')
+        .update(encode(torrentDict['info']))
+        .digest();
+
+      const parsed = parseTorrent(rawTorrent);
+
+      expect(parsed.announce).toBe('http://tracker.example.com:6969/announce');
+      expect(parsed.announceList).toBeUndefined();
+      expect(parsed.name).toBe('ubuntu-mini.iso');
+      expect(parsed.length).toBe(700000);
+      expect(parsed.pieceLength).toBe(524288);
+      expect(parsed.pieceHashes).toHaveLength(2);
+      expect(parsed.pieceHashes[0]?.equals(hash1)).toBe(true);
+      expect(parsed.pieceHashes[1]?.equals(hash2)).toBe(true);
+      expect(parsed.infoHash.equals(expectedInfoHash)).toBe(true);
+      expect(parsed.infoHash).toHaveLength(20);
+      expect(parsed.infoHashHex).toBe(expectedInfoHash.toString('hex'));
+      expect(parsed.infoHashHex).toHaveLength(40);
+    });
+
+    it('parses optional announce-list tiers when present', () => {
+      const torrentDict = makeValidTorrentDict({
+        root: {
+          'announce-list': [
+            ['http://tracker1.example.com/announce'],
+            [
+              'https://tracker2.example.com/announce',
+              'udp://tracker3.example.com:6969/announce',
+            ],
+          ],
+        },
+      });
+
+      const parsed = parseTorrent(encode(torrentDict));
+
+      expect(parsed.announceList).toEqual([
+        ['http://tracker1.example.com/announce'],
+        [
+          'https://tracker2.example.com/announce',
+          'udp://tracker3.example.com:6969/announce',
+        ],
+      ]);
+    });
+
+    it('rejects multi-file torrents with a clear error', () => {
+      const rawTorrent = encode({
+        announce: 'http://tracker.example.com/announce',
+        info: {
+          name: 'multi-file-folder',
+          'piece length': 262144,
+          pieces: Buffer.alloc(20, 0xab),
+          files: [
+            { length: 100, path: ['a.txt'] },
+            { length: 200, path: ['sub', 'b.txt'] },
+          ],
+        },
+      });
+
+      expect(() => parseTorrent(rawTorrent)).toThrow(
+        'Multi-file torrents are not yet supported',
+      );
+    });
+
+    it('rejects invalid pieces length (not divisible by 20 or empty)', () => {
+      const notMultiple = encode(
+        makeValidTorrentDict({
+          info: { pieces: Buffer.alloc(21, 0x11) },
+        }),
+      );
+      expect(() => parseTorrent(notMultiple)).toThrow(/info\.pieces/);
+
+      const emptyPieces = encode(
+        makeValidTorrentDict({
+          info: { pieces: Buffer.alloc(0) },
+        }),
+      );
+      expect(() => parseTorrent(emptyPieces)).toThrow(/info\.pieces/);
+
+      const wrongTypePieces = encode(
+        makeValidTorrentDict({
+          info: { pieces: 12345 },
+        }),
+      );
+      expect(() => parseTorrent(wrongTypePieces)).toThrow(/info\.pieces/);
+    });
+
+    it('rejects missing required top-level and info fields', () => {
+      const noAnnounce = makeValidTorrentDict();
+      delete noAnnounce['announce'];
+      expect(() => parseTorrent(encode(noAnnounce))).toThrow(/announce/);
+
+      const noInfo = makeValidTorrentDict();
+      delete noInfo['info'];
+      expect(() => parseTorrent(encode(noInfo))).toThrow(/info/);
+
+      const requiredInfoFields = [
+        'name',
+        'piece length',
+        'length',
+        'pieces',
+      ] as const;
+
+      for (const field of requiredInfoFields) {
+        const dict = makeValidTorrentDict();
+        const info = dict['info'] as Record<string, unknown>;
+        delete info[field];
+        expect(() => parseTorrent(encode(dict))).toThrow(field);
+      }
+    });
+
+    it('rejects invalid announce URLs and non-positive or non-integer sizes', () => {
+      const badUrl = encode(
+        makeValidTorrentDict({
+          root: { announce: 'not-a-valid-url' },
+        }),
+      );
+      expect(() => parseTorrent(badUrl)).toThrow(/announce/);
+
+      const emptyName = encode(
+        makeValidTorrentDict({
+          info: { name: '' },
+        }),
+      );
+      expect(() => parseTorrent(emptyName)).toThrow(/info\.name/);
+
+      const zeroLength = encode(
+        makeValidTorrentDict({
+          info: { length: 0 },
+        }),
+      );
+      expect(() => parseTorrent(zeroLength)).toThrow(/info\.length/);
+
+      const negativePieceLength = encode(
+        makeValidTorrentDict({
+          info: { 'piece length': -16384 },
+        }),
+      );
+      expect(() => parseTorrent(negativePieceLength)).toThrow(
+        /info\.piece length/,
+      );
+    });
+
+    it('rejects truncated or non-dictionary bencoded payloads', () => {
+      expect(() => parseTorrent(Buffer.alloc(0))).toThrow();
+      expect(() => parseTorrent(Buffer.from('d8:announce'))).toThrow();
+      expect(() => parseTorrent(encode(['not', 'a', 'dict']))).toThrow(
+        /dictionary/,
+      );
+    });
+  });
+
+  describe('parseTorrentFile', () => {
+    it('reads and parses a .torrent file from disk', async () => {
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'bittorrent-ts-test-'),
+      );
+      const torrentPath = path.join(tempDir, 'sample.torrent');
+
+      try {
+        const torrentDict = makeValidTorrentDict();
+        await fs.writeFile(torrentPath, encode(torrentDict));
+
+        const parsed = await parseTorrentFile(torrentPath);
+
+        expect(parsed.name).toBe('ubuntu-mini.iso');
+        expect(parsed.length).toBe(700000);
+        expect(parsed.pieceLength).toBe(524288);
+        expect(parsed.pieceHashes).toHaveLength(2);
+      } finally {
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('parses the real ubuntu-mini.torrent fixture file', async () => {
+      const fixturePath = path.join(__dirname, 'fixtures', 'ubuntu-mini.torrent');
+      const parsed = await parseTorrentFile(fixturePath);
+
+      expect(parsed.announce).toBe('https://torrent.ubuntu.com/announce');
+      expect(parsed.name).toBe('ubuntu-mini-iso-26.04-mini-iso-amd64.iso');
+      expect(parsed.length).toBe(127991808);
+      expect(parsed.pieceLength).toBe(262144);
+      expect(parsed.pieceHashes).toHaveLength(
+        Math.ceil(parsed.length / parsed.pieceLength),
+      );
+      expect(parsed.pieceHashes).toHaveLength(489);
+      for (const hash of parsed.pieceHashes) {
+        expect(hash).toHaveLength(20);
+      }
+      expect(parsed.infoHash).toHaveLength(20);
+      expect(parsed.infoHashHex).toBe(
+        'ca0c4719abb5bfbc360eaea5d66ff337a3761532',
+      );
+    });
+
+    it('fails fast when the .torrent file does not exist', async () => {
+      await expect(
+        parseTorrentFile('/tmp/definitely-missing-file-12345.torrent'),
+      ).rejects.toThrow();
+    });
+  });
+});

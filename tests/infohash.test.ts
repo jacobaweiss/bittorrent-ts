@@ -46,20 +46,13 @@ describe('Torrent info_hash computation', () => {
   });
 
   it('matches the known info_hash of a real .torrent file on disk', () => {
-    const torrentPath = path.join(__dirname, 'fixtures', 'sample.torrent');
-
-    // Skip gracefully if you haven't placed a real .torrent fixture yet
-    if (!fs.existsSync(torrentPath)) {
-      console.warn(`Skipping real file test: ${torrentPath} not found`);
-      return;
-    }
+    const torrentPath = path.join(__dirname, 'fixtures', 'ubuntu-mini.torrent');
 
     const rawTorrent = fs.readFileSync(torrentPath);
     const metadata = bencoder.decode(rawTorrent);
     const actualHash = computeInfoHash(rawTorrent);
 
-    // Replace with the known SHA-1 hash of your specific .torrent file
-    const EXPECTED_TORRENT_HASH = 'your_40_char_hex_info_hash_here';
+    const EXPECTED_TORRENT_HASH = 'ca0c4719abb5bfbc360eaea5d66ff337a3761532';
 
     expect(metadata.info).toBeDefined();
     expect(Buffer.isBuffer(metadata.info.pieces)).toBe(true);
