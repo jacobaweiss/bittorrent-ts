@@ -86,6 +86,17 @@ function slicePieceHashes(pieces: Buffer): Buffer[] {
 }
 
 /**
+ * Computes the 20-byte SHA-1 `info_hash` by re-encoding the `info` dictionary.
+ * Assumes canonical Bencode (UTF-8 dictionary keys in lexicographical order);
+ * non-canonical `.torrent` files with non-UTF-8 keys or unsorted `info` keys
+ * would require hashing the raw `info` slice directly.
+ */
+export function computeInfoHash(info: BencodeDict): Buffer {
+  const bencodedInfo = encode(info);
+  return crypto.createHash('sha1').update(bencodedInfo).digest();
+}
+
+/**
  * Parses and validates a single-file `.torrent` Bencoded buffer.
  */
 export function parseTorrent(buf: Buffer): TorrentMetadata {
@@ -123,8 +134,7 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
   const pieces = asBuffer(info['pieces'], 'info.pieces');
   const pieceHashes = slicePieceHashes(pieces);
 
-  const bencodedInfo = encode(info);
-  const infoHash = crypto.createHash('sha1').update(bencodedInfo).digest();
+  const infoHash = computeInfoHash(info);
   const infoHashHex = infoHash.toString('hex');
 
   const metadata: TorrentMetadata = {

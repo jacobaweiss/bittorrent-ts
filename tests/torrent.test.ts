@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { encode } from '../src/bencode';
-import { parseTorrent, parseTorrentFile } from '../src/torrent';
+import { computeInfoHash, parseTorrent, parseTorrentFile } from '../src/torrent';
 
 function makeValidTorrentDict(overrides: {
   root?: Record<string, unknown>;
@@ -228,12 +228,54 @@ describe('torrent metadata parser', () => {
       expect(parsed.infoHashHex).toBe(
         'ca0c4719abb5bfbc360eaea5d66ff337a3761532',
       );
+      expect(parsed.infoHashHex).toMatch(/^[0-9a-f]{40}$/);
+
+      // Cross-check against hashing the raw `info` dictionary slice in the fixture
+      const rawBytes = await fs.readFile(fixturePath);
+      const infoMarker = rawBytes.indexOf(Buffer.from('4:info'));
+      const rawInfoSlice = rawBytes.subarray(infoMarker + 6, rawBytes.length - 1);
+      const rawInfoHash = crypto.createHash('sha1').update(rawInfoSlice).digest();
+      expect(parsed.infoHash.equals(rawInfoHash)).toBe(true);
     });
 
     it('fails fast when the .torrent file does not exist', async () => {
       await expect(
         parseTorrentFile('/tmp/definitely-missing-file-12345.torrent'),
       ).rejects.toThrow();
+    });
+  });
+
+  describe('computeInfoHash', () => {
+    it('matches the known test vector with non-UTF-8 bytes in pieces regardless of key order', () => {
+      const pieceHash = Buffer.from(
+        'fffe003a658099112233445566778899aabbccdd',
+        'hex',
+      );
+
+      // Intentionally unsorted object keys
+      const info = {
+        pieces: pieceHash,
+        'piece length': 524288,
+        name: 'test-distro.iso',
+        length: 524288,
+      };
+
+      const expectedBencodedInfo = Buffer.concat([
+        Buffer.from(
+          'd6:lengthi524288e4:name15:test-distro.iso12:piece lengthi524288e6:pieces20:',
+        ),
+        pieceHash,
+        Buffer.from('e'),
+      ]);
+      const expectedHash = crypto
+        .createHash('sha1')
+        .update(expectedBencodedInfo)
+        .digest();
+
+      const actualHash = computeInfoHash(info);
+      expect(actualHash).toHaveLength(20);
+      expect(actualHash.equals(expectedHash)).toBe(true);
+      expect(actualHash.toString('hex')).toMatch(/^[0-9a-f]{40}$/);
     });
   });
 });
