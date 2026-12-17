@@ -1,13 +1,306 @@
 #!/usr/bin/env node
+import { parseArgs } from 'util';
+import { ClientEvent, downloadFromTorrentFile } from './client';
+import { DownloadProgress } from './downloader';
+import { DEFAULT_PORT } from './tracker';
 
-export function getWelcomeMessage(): string {
-  return 'bittorrent-ts CLI ready';
+export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
+
+Download a single-file torrent using HTTP(S) trackers.
+
+Options:
+  -o, --out <path>     Output file, or an existing directory to save into
+                       (default: ./<torrent name>)
+  -p, --port <number>  Port reported to the tracker (default: ${DEFAULT_PORT})
+  -v, --verbose        Print peer warnings (failures, hash mismatches)
+  -h, --help           Show this help
+
+Press Ctrl+C to stop; the partial file is removed.
+`;
+
+export class UsageError extends Error {}
+
+export interface CliArgs {
+  help: boolean;
+  verbose: boolean;
+  torrentPath?: string;
+  out?: string;
+  port: number;
 }
 
-function main(): void {
-  console.log(getWelcomeMessage());
+/** Parses command-line arguments (without the `node script` prefix). */
+export function parseCliArgs(argv: string[]): CliArgs {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        out: { type: 'string', short: 'o' },
+        port: { type: 'string', short: 'p' },
+        verbose: { type: 'boolean', short: 'v' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (err) {
+    throw new UsageError(err instanceof Error ? err.message : String(err));
+  }
+  const { values, positionals } = parsed;
+  const help = values.help === true;
+  const verbose = values.verbose === true;
+
+  let port = DEFAULT_PORT;
+  if (values.port !== undefined) {
+    port = Number(values.port);
+    if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) {
+      throw new UsageError(`Invalid port "${values.port}": must be an integer from 1 to 65535`);
+    }
+  }
+  if (help) {
+    return { help, verbose, port };
+  }
+  if (positionals.length === 0) {
+    throw new UsageError('Missing <torrent-file> argument');
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`Expected one <torrent-file>, got ${positionals.length}: ${positionals.join(' ')}`);
+  }
+  if (values.out === '') {
+    throw new UsageError('--out must not be empty');
+  }
+  return {
+    help,
+    verbose,
+    port,
+    torrentPath: positionals[0] as string,
+    ...(values.out !== undefined && { out: values.out }),
+  };
+}
+
+const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+
+/** Formats a byte count with binary units, e.g. `12.3 MiB`. */
+export function formatBytes(bytes: number): string {
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${UNITS[unit]}`;
+}
+
+/** Formats milliseconds as `m:ss` or `h:mm:ss`. */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  return `${formatBytes(Math.round(bytesPerSecond))}/s`;
+}
+
+const BAR_WIDTH = 20;
+
+/** One progress line, e.g. `[#####...] 45.2%  12.3 MiB / 27.2 MiB  1.2 MiB/s  ETA 0:12  6 peers`. */
+export function formatProgressLine(progress: DownloadProgress, bytesPerSecond: number): string {
+  const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
+  const filled = Math.round(fraction * BAR_WIDTH);
+  const bar = `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`;
+  const remaining = progress.totalBytes - progress.downloadedBytes;
+  const eta = bytesPerSecond > 0 ? formatDuration((remaining / bytesPerSecond) * 1000) : '--:--';
+  const peers = `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
+  return (
+    `${bar} ${(fraction * 100).toFixed(1).padStart(5)}%  ` +
+    `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
+    `${formatSpeed(bytesPerSecond)}  ETA ${eta}  ${peers}`
+  );
+}
+
+export interface ProgressDisplayOptions {
+  write: (text: string) => void;
+  /** Rewrite one line in place (terminal) instead of printing a line per update (logs, pipes). */
+  isTTY: boolean;
+  /** Minimum time between updates. Default 500 ms on a TTY, 5 s otherwise. */
+  intervalMs?: number;
+  now?: () => number;
+}
+
+const SPEED_WINDOW_MS = 5000;
+
+/** Throttled progress output with a moving-average download speed. */
+export class ProgressDisplay {
+  private readonly samples: Array<{ time: number; bytes: number }> = [];
+  private lastRender = -Infinity;
+  private lineOpen = false;
+  private latest: DownloadProgress | undefined;
+  /** Whether `latest` has changed since it was last rendered. */
+  private dirty = false;
+  private readonly intervalMs: number;
+  private readonly now: () => number;
+
+  constructor(private readonly options: ProgressDisplayOptions) {
+    this.intervalMs = options.intervalMs ?? (options.isTTY ? 500 : 5000);
+    this.now = options.now ?? Date.now;
+  }
+
+  update(progress: DownloadProgress): void {
+    const time = this.now();
+    this.latest = progress;
+    this.dirty = true;
+    this.samples.push({ time, bytes: progress.downloadedBytes });
+    while (this.samples.length > 2 && (this.samples[0] as { time: number }).time < time - SPEED_WINDOW_MS) {
+      this.samples.shift();
+    }
+    if (time - this.lastRender >= this.intervalMs) {
+      this.render(time);
+    }
+  }
+
+  /** Bytes per second over the recent window. */
+  speed(): number {
+    const first = this.samples[0];
+    const last = this.samples[this.samples.length - 1];
+    if (!first || !last || last.time <= first.time) {
+      return 0;
+    }
+    return ((last.bytes - first.bytes) / (last.time - first.time)) * 1000;
+  }
+
+  /** Renders the latest state (if not already shown) and ends the progress line. */
+  finish(): void {
+    if (this.dirty) {
+      this.render(this.now());
+    }
+    if (this.lineOpen) {
+      this.options.write('\n');
+      this.lineOpen = false;
+    }
+  }
+
+  private render(time: number): void {
+    if (!this.latest) {
+      return;
+    }
+    this.lastRender = time;
+    this.dirty = false;
+    const line = formatProgressLine(this.latest, this.speed());
+    if (this.options.isTTY) {
+      this.options.write(`\r\x1b[2K${line}`);
+      this.lineOpen = true;
+    } else {
+      this.options.write(`${line}\n`);
+    }
+  }
+}
+
+export interface CliIO {
+  stdout: NodeJS.WritableStream & { isTTY?: boolean };
+  stderr: NodeJS.WritableStream;
+}
+
+const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
+
+/**
+ * Runs the CLI and resolves with the process exit code: 0 on success, 1 on
+ * error, 130/143 when interrupted by SIGINT/SIGTERM.
+ */
+export async function main(argv: string[], io: CliIO = process): Promise<number> {
+  let args: CliArgs;
+  try {
+    args = parseCliArgs(argv);
+  } catch (err) {
+    if (err instanceof UsageError) {
+      io.stderr.write(`Error: ${err.message}\n\nRun "bittorrent-ts --help" for usage.\n`);
+      return 1;
+    }
+    throw err;
+  }
+  if (args.help || args.torrentPath === undefined) {
+    io.stdout.write(USAGE);
+    return 0;
+  }
+
+  const controller = new AbortController();
+  let interrupted: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (interrupted) {
+      io.stderr.write('\nForcing exit.\n');
+      process.exit(SIGNAL_EXIT_CODES[signal] ?? 1);
+    }
+    interrupted = signal;
+    io.stderr.write(`\nReceived ${signal}, stopping (press Ctrl+C again to force)...\n`);
+    controller.abort();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  const display = new ProgressDisplay({
+    write: (text) => io.stdout.write(text),
+    isTTY: io.stdout.isTTY === true,
+  });
+  const onEvent = (event: ClientEvent): void => {
+    switch (event.type) {
+      case 'metadata': {
+        const { torrent } = event;
+        io.stdout.write(
+          `Torrent:   ${torrent.name}\n` +
+            `Size:      ${formatBytes(torrent.length)} (${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)})\n` +
+            `Saving to: ${event.outputPath}\n`,
+        );
+        break;
+      }
+      case 'peers':
+        io.stdout.write(`Tracker returned ${event.count} peer${event.count === 1 ? '' : 's'}\n`);
+        break;
+      case 'progress':
+        display.update(event.progress);
+        break;
+      case 'log':
+        if (args.verbose) {
+          display.finish();
+          io.stderr.write(`warning: ${event.message}\n`);
+        }
+        break;
+    }
+  };
+
+  try {
+    const result = await downloadFromTorrentFile(args.torrentPath, {
+      port: args.port,
+      signal: controller.signal,
+      onEvent,
+      ...(args.out !== undefined && { out: args.out }),
+    });
+    display.finish();
+    const seconds = Math.max(result.elapsedMs, 1) / 1000;
+    io.stdout.write(
+      `Done: saved ${result.outputPath} (${formatBytes(result.totalBytes)}) ` +
+        `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed(result.totalBytes / seconds)}\n`,
+    );
+    return 0;
+  } catch (err) {
+    display.finish();
+    if (interrupted) {
+      io.stderr.write('Download interrupted; partial file removed.\n');
+      return SIGNAL_EXIT_CODES[interrupted] ?? 1;
+    }
+    io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
 }
 
 if (require.main === module) {
-  main();
+  // Set exitCode rather than calling process.exit(), so a leaked socket or
+  // timer would show up as a hang instead of being masked.
+  void main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
 }

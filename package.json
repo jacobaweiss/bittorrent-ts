@@ -1,8 +1,11 @@
 {
   "name": "bittorrent-ts",
   "version": "1.0.0",
-  "description": "",
+  "description": "A minimal single-file BitTorrent client for Node.js",
   "main": "dist/cli.js",
+  "bin": {
+    "bittorrent-ts": "./dist/cli.js"
+  },
   "scripts": {
     "build": "tsc",
     "test": "jest",

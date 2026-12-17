@@ -1,7 +1,181 @@
-import { getWelcomeMessage } from '../src/cli';
+import {
+  formatBytes,
+  formatDuration,
+  formatProgressLine,
+  formatSpeed,
+  main,
+  parseCliArgs,
+  ProgressDisplay,
+  USAGE,
+  UsageError,
+} from '../src/cli';
+import { DownloadProgress } from '../src/downloader';
+import { captureIO } from './helpers/io';
 
-describe('cli smoke test', () => {
-  it('returns the ready message', () => {
-    expect(getWelcomeMessage()).toBe('bittorrent-ts CLI ready');
+describe('parseCliArgs', () => {
+  it('parses a torrent path with defaults', () => {
+    expect(parseCliArgs(['file.torrent'])).toEqual({
+      help: false,
+      verbose: false,
+      port: 6881,
+      torrentPath: 'file.torrent',
+    });
+  });
+
+  it('parses short and long options', () => {
+    expect(parseCliArgs(['-o', 'out.iso', '-p', '7000', '-v', 'a.torrent'])).toEqual({
+      help: false,
+      verbose: true,
+      port: 7000,
+      torrentPath: 'a.torrent',
+      out: 'out.iso',
+    });
+    expect(parseCliArgs(['a.torrent', '--out=dir/', '--port', '1'])).toMatchObject({ out: 'dir/', port: 1 });
+  });
+
+  it('allows --help without a torrent path', () => {
+    expect(parseCliArgs(['--help']).help).toBe(true);
+    expect(parseCliArgs(['-h', 'x.torrent']).help).toBe(true);
+  });
+
+  it.each([
+    [[], /Missing <torrent-file>/],
+    [['a.torrent', 'b.torrent'], /Expected one <torrent-file>/],
+    [['a.torrent', '--bogus'], /bogus/],
+    [['a.torrent', '-p', '0'], /Invalid port "0"/],
+    [['a.torrent', '-p', '65536'], /Invalid port/],
+    [['a.torrent', '-p', '12.5'], /Invalid port/],
+    [['a.torrent', '-p', 'abc'], /Invalid port/],
+    [['a.torrent', '-o'], /out/],
+    [['a.torrent', '-o', ''], /--out must not be empty/],
+  ])('rejects %j', (argv, pattern) => {
+    expect(() => parseCliArgs(argv)).toThrow(UsageError);
+    expect(() => parseCliArgs(argv)).toThrow(pattern);
+  });
+});
+
+describe('formatting', () => {
+  it('formats bytes with binary units', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(1023)).toBe('1023 B');
+    expect(formatBytes(1024)).toBe('1.0 KiB');
+    expect(formatBytes(1.5 * 1024 * 1024)).toBe('1.5 MiB');
+    expect(formatBytes(3 * 1024 ** 3)).toBe('3.0 GiB');
+  });
+
+  it('formats durations', () => {
+    expect(formatDuration(0)).toBe('0:00');
+    expect(formatDuration(5_400)).toBe('0:05');
+    expect(formatDuration(754_000)).toBe('12:34');
+    expect(formatDuration(3_723_000)).toBe('1:02:03');
+  });
+
+  it('formats speed', () => {
+    expect(formatSpeed(2048)).toBe('2.0 KiB/s');
+  });
+
+  it('formats a progress line with percentage, sizes, speed, ETA, and peers', () => {
+    const progress: DownloadProgress = {
+      completedPieces: 1,
+      totalPieces: 4,
+      downloadedBytes: 1024 * 1024,
+      totalBytes: 4 * 1024 * 1024,
+      activePeers: 3,
+    };
+    expect(formatProgressLine(progress, 1024 * 1024)).toBe(
+      '[#####...............]  25.0%  1.0 MiB / 4.0 MiB  1.0 MiB/s  ETA 0:03  3 peers',
+    );
+    expect(formatProgressLine({ ...progress, activePeers: 1 }, 0)).toContain('ETA --:--  1 peer');
+  });
+});
+
+describe('ProgressDisplay', () => {
+  const progressAt = (bytes: number): DownloadProgress => ({
+    completedPieces: 0,
+    totalPieces: 10,
+    downloadedBytes: bytes,
+    totalBytes: 10_000,
+    activePeers: 2,
+  });
+
+  it('throttles updates and rewrites one line on a TTY', () => {
+    let now = 0;
+    const writes: string[] = [];
+    const display = new ProgressDisplay({ write: (s) => writes.push(s), isTTY: true, now: () => now });
+
+    display.update(progressAt(0));
+    now = 100;
+    display.update(progressAt(1000)); // throttled
+    now = 600;
+    display.update(progressAt(2000));
+    expect(writes).toHaveLength(2);
+    expect(writes.every((w) => w.startsWith('\r\x1b[2K'))).toBe(true);
+
+    now = 700;
+    display.update(progressAt(10_000)); // throttled, but shown by finish()
+    display.finish();
+    expect(writes.at(-2)).toContain('100.0%');
+    expect(writes.at(-1)).toBe('\n');
+  });
+
+  it('prints whole lines at a slower default rate when not a TTY', () => {
+    let now = 0;
+    const writes: string[] = [];
+    const display = new ProgressDisplay({ write: (s) => writes.push(s), isTTY: false, now: () => now });
+    for (now = 0; now <= 10_000; now += 500) {
+      display.update(progressAt(now));
+    }
+    expect(writes).toHaveLength(3); // t = 0, 5000, 10000
+    expect(writes.every((w) => w.endsWith('\n') && !w.includes('\r'))).toBe(true);
+    display.finish();
+    expect(writes).toHaveLength(3); // nothing new to show, no stray newline
+  });
+
+  it('computes speed over a moving window', () => {
+    let now = 0;
+    const display = new ProgressDisplay({ write: () => undefined, isTTY: true, now: () => now });
+    display.update(progressAt(0));
+    now = 1000;
+    display.update(progressAt(1000));
+    expect(display.speed()).toBe(1000);
+    now = 20_000;
+    display.update(progressAt(2000)); // old samples age out
+    now = 21_000;
+    display.update(progressAt(5000));
+    expect(display.speed()).toBe(3000);
+  });
+
+  it('writes nothing if no progress was ever reported', () => {
+    const writes: string[] = [];
+    new ProgressDisplay({ write: (s) => writes.push(s), isTTY: true }).finish();
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('main', () => {
+  it('prints usage to stdout and exits 0 for --help', async () => {
+    const io = captureIO();
+    await expect(main(['--help'], io)).resolves.toBe(0);
+    expect(io.out()).toBe(USAGE);
+    expect(io.err()).toBe('');
+  });
+
+  it('prints a usage error to stderr and exits 1', async () => {
+    const io = captureIO();
+    await expect(main([], io)).resolves.toBe(1);
+    expect(io.err()).toMatch(/Error: Missing <torrent-file>[\s\S]*--help/);
+    expect(io.out()).toBe('');
+  });
+
+  it('reports an unreadable torrent file and exits 1', async () => {
+    const io = captureIO();
+    await expect(main(['does-not-exist.torrent'], io)).resolves.toBe(1);
+    expect(io.err()).toBe('Error: Could not load torrent file "does-not-exist.torrent": file not found\n');
+  });
+
+  it('removes its signal handlers when done', async () => {
+    const before = process.listenerCount('SIGINT');
+    await main(['does-not-exist.torrent'], captureIO());
+    expect(process.listenerCount('SIGINT')).toBe(before);
   });
 });
