@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { setTimeout as sleep } from 'timers/promises';
 import { asDict, asList, asNumber, asString, decode } from './bencode';
 import { TorrentMetadata } from './torrent';
 
@@ -153,6 +154,12 @@ export function buildTrackerUrl(
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_TRACKER_TIMEOUT_MS = 15_000;
+/**
+ * Waits before each retry of a tracker that failed temporarily (HTTP 5xx/429,
+ * timeout, network error): 3 attempts in total by default. Busy public
+ * trackers such as torrent.ubuntu.com intermittently answer 503.
+ */
+export const DEFAULT_TRACKER_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
 export const DEFAULT_ANNOUNCE_INTERVAL = 1800;
 /** Generous cap: even 10k compact peers is only ~60 KB. */
 export const MAX_TRACKER_RESPONSE_BYTES = 1024 * 1024;
@@ -173,6 +180,24 @@ export interface RequestPeersOptions {
   timeoutMs?: number;
   /** Optional external abort signal (e.g. Ctrl+C), combined with the timeout. */
   signal?: AbortSignal;
+  /** Delays before retrying a temporarily failing tracker; `[]` disables retries. */
+  retryDelaysMs?: readonly number[];
+}
+
+/**
+ * A tracker request failed before a usable response arrived. `retryable` is
+ * true for temporary conditions worth retrying: HTTP 5xx/429, timeouts, and
+ * network errors.
+ */
+export class TrackerRequestError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = 'TrackerRequestError';
+  }
 }
 
 export type TrackerTorrent = Pick<
@@ -325,8 +350,18 @@ async function announceToTracker(
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-  const res = await fetch(url, { signal: combined });
-  const body = await readBodyLimited(res, MAX_TRACKER_RESPONSE_BYTES);
+  let res: Response;
+  let body: Buffer;
+  try {
+    res = await fetch(url, { signal: combined });
+    body = await readBodyLimited(res, MAX_TRACKER_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof TrackerRequestError) {
+      throw err;
+    }
+    // Connection refused/reset, DNS failure, or timeout: possibly temporary.
+    throw new TrackerRequestError(errorMessage(err), true);
+  }
 
   if (res.status < 200 || res.status >= 300) {
     // Many trackers send a Bencoded `failure reason` alongside a 4xx status.
@@ -339,7 +374,8 @@ async function announceToTracker(
       }
     }
     const status = `${res.status} ${res.statusText}`.trimEnd();
-    throw new Error(`Tracker responded with HTTP ${status}${detail}`);
+    const retryable = res.status >= 500 || res.status === 429;
+    throw new TrackerRequestError(`Tracker responded with HTTP ${status}${detail}`, retryable, res.status);
   }
   return parseTrackerResponse(body);
 }
@@ -363,7 +399,7 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<Buffer>
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
-      throw new Error(`Tracker response exceeds ${maxBytes} bytes`);
+      throw new TrackerRequestError(`Tracker response exceeds ${maxBytes} bytes`, false);
     }
     chunks.push(Buffer.from(value));
   }
@@ -373,7 +409,10 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<Buffer>
 /**
  * Announces to the torrent's HTTP(S) tracker(s) and returns the peer list.
  * Trackers are tried in the order given by `selectTrackerUrls`; the first
- * successful response wins. Throws if no HTTP(S) tracker exists or all fail.
+ * successful response wins. A tracker that fails temporarily (HTTP 5xx/429,
+ * timeout, network error) is retried after each of `retryDelaysMs`; permanent
+ * failures (a `failure reason`, other 4xx, malformed responses) move straight
+ * on to the next tracker. Throws if no HTTP(S) tracker exists or all fail.
  */
 export async function requestPeers(
   torrent: TrackerTorrent,
@@ -387,18 +426,32 @@ export async function requestPeers(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_TRACKER_RETRY_DELAYS_MS;
   const failures: string[] = [];
 
   for (const trackerUrl of trackerUrls) {
     // Validates infoHash/peerId/port; invalid inputs throw immediately.
     const url = buildTrackerUrl(torrent, peerId, { port, announceUrl: trackerUrl });
-    try {
-      return await announceToTracker(url, timeoutMs, options.signal);
-    } catch (err) {
-      if (options.signal?.aborted) {
-        throw new Error('Tracker request aborted');
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await announceToTracker(url, timeoutMs, options.signal);
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw new Error('Tracker request aborted');
+        }
+        const delay = retryDelays[attempt];
+        const retryable = err instanceof TrackerRequestError && err.retryable;
+        if (!retryable || delay === undefined) {
+          const attempts = attempt > 0 ? ` (after ${attempt + 1} attempts)` : '';
+          failures.push(`${trackerUrl}: ${errorMessage(err)}${attempts}`);
+          break;
+        }
+        try {
+          await sleep(delay, undefined, options.signal ? { signal: options.signal } : {});
+        } catch {
+          throw new Error('Tracker request aborted');
+        }
       }
-      failures.push(`${trackerUrl}: ${errorMessage(err)}`);
     }
   }
 

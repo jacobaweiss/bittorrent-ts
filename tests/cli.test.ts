@@ -33,6 +33,13 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['a.torrent', '--out=dir/', '--port', '1'])).toMatchObject({ out: 'dir/', port: 1 });
   });
 
+  it('still accepts short options with attached values', () => {
+    expect(parseCliArgs(['a.torrent', '-odir/x.iso', '-p6999'])).toMatchObject({ out: 'dir/x.iso', port: 6999 });
+    expect(parseCliArgs(['a.torrent', '-o', 'ut=weird-but-explicit.iso'])).toMatchObject({
+      out: 'ut=weird-but-explicit.iso',
+    });
+  });
+
   it('allows --help without a torrent path', () => {
     expect(parseCliArgs(['--help']).help).toBe(true);
     expect(parseCliArgs(['-h', 'x.torrent']).help).toBe(true);
@@ -48,6 +55,8 @@ describe('parseCliArgs', () => {
     [['a.torrent', '-p', 'abc'], /Invalid port/],
     [['a.torrent', '-o'], /out/],
     [['a.torrent', '-o', ''], /--out must not be empty/],
+    [['a.torrent', '-out=file.iso'], /"-out=file\.iso" was read as "-o ut=file\.iso"\. Use "--out=file\.iso" or "-o file\.iso"/],
+    [['a.torrent', '-port=6881'], /"-port=6881" was read as "-p ort=6881"\. Use "--port=6881" or "-p 6881"/],
   ])('rejects %j', (argv, pattern) => {
     expect(() => parseCliArgs(argv)).toThrow(UsageError);
     expect(() => parseCliArgs(argv)).toThrow(pattern);

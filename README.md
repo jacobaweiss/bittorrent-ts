@@ -17,24 +17,134 @@ npm run build
 
 ## Usage
 
-```sh
-node dist/cli.js <torrent-file> [options]
-# or, after `npm link`:
+```
 bittorrent-ts <torrent-file> [options]
 ```
 
-| Option | Description |
+### Running the CLI
+
+There are three ways to run it, all taking the same arguments:
+
+```sh
+# 1. Run the compiled build directly
+node dist/cli.js <torrent-file> [options]
+
+# 2. Install the `bittorrent-ts` command globally (from the repo root)
+npm link
+bittorrent-ts <torrent-file> [options]
+
+# 3. Run from source without building (slower start-up, uses ts-node)
+npm run dev -- <torrent-file> [options]
+```
+
+With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take them for itself. To remove the global command again, run `npm unlink -g bittorrent-ts`.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `<torrent-file>` | (required) | Path to a single-file `.torrent`. |
+| `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
+| `-p, --port <number>` | `6881` | Port reported to the tracker, an integer from 1 to 65535. The client doesn't accept incoming connections, so this value is informational. |
+| `-v, --verbose` | off | Print peer warnings to stderr: connection failures, timeouts, corrupt pieces. |
+| `-h, --help` | | Print usage and exit. |
+
+Options can come before or after the torrent path, and long options also take `--name=value` (for example `--out=downloads/`).
+
+### Choosing where the file is saved
+
+The file name comes from the torrent's `name` field, reduced to a plain file name: any directory parts are stripped, so a torrent named `../../.bashrc` is saved as `.bashrc` in the target directory.
+
+| `--out` value | Saved to |
 |---|---|
-| `-o, --out <path>` | Output file, or an existing directory to save into (default: `./<torrent name>`) |
-| `-p, --port <number>` | Port reported to the tracker (default: `6881`) |
-| `-v, --verbose` | Print peer warnings (connection failures, timeouts, hash mismatches) |
-| `-h, --help` | Show usage |
+| (not given) | `./<torrent name>` in the current directory |
+| `downloads/` (ends with `/`) | `downloads/<torrent name>`, creating `downloads/` if needed |
+| `downloads` (an existing directory) | `downloads/<torrent name>` |
+| `image.iso` (anything else) | exactly `image.iso`, creating parent directories if needed |
 
-While downloading, the CLI shows a progress line with the percentage, bytes done, speed, ETA, and the number of connected peers. The data is written to `<output>.part`, which is renamed to the final name once every piece is verified.
+While downloading, data goes to `<output>.part`. That file is renamed to the final name only after every piece has passed its SHA-1 check, so a file without the `.part` suffix is always complete. If a file already exists at the output path, it is overwritten when the download finishes.
 
-Press **Ctrl+C** to stop. The client closes its connections, deletes the partial file, and exits with code `130` (`143` for `SIGTERM`). Press Ctrl+C a second time to force an immediate exit.
+### Examples
 
-Exit codes: `0` success, `1` error (bad arguments, unreadable torrent, tracker failure, all peers failed), `130`/`143` interrupted.
+```sh
+# Download into the current directory
+bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent
+
+# Save into a downloads folder (created if missing)
+bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -o ~/Downloads/
+
+# Save under a specific file name
+bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -o ~/isos/debian.iso
+
+# Report a different port and show peer warnings
+bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -p 51413 -v
+
+# Keep a log of a long download (progress prints a line every 5 s when not on a terminal)
+bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent > download.log 2>&1
+```
+
+### What you'll see
+
+The CLI first prints the torrent details and how many peers the tracker returned, then a progress line, then a summary:
+
+```
+Torrent:   demo.iso
+Size:      8.0 MiB (32 pieces of 256.0 KiB)
+Saving to: /home/you/downloads/demo.iso
+Tracker returned 3 peers
+[#########...........]  46.9%  3.8 MiB / 8.0 MiB  1.9 MiB/s  ETA 0:02  2 peers
+Done: saved /home/you/downloads/demo.iso (8.0 MiB) in 0:05, average 1.6 MiB/s
+```
+
+The progress line shows a bar, the percentage, bytes done out of the total, the current speed (averaged over the last 5 seconds), the estimated time left, and the number of connected peers.
+
+- **In a terminal,** the line redraws in place every 500 ms.
+- **When output is redirected** to a file or pipe, a new line is printed every 5 seconds, so logs stay readable.
+
+With `-v`, warnings go to stderr as they happen, for example:
+
+```
+warning: Peer failed: 203.0.113.7:51413: Peer 203.0.113.7:51413 timed out after 30000ms on piece 812
+warning: Piece 1204 from 198.51.100.4:6881 failed SHA-1 verification (1/3)
+```
+
+Peer failures are normal in a real swarm. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that sends 3 corrupt pieces is disconnected.
+
+### Stopping a download
+
+Press **Ctrl+C** (or send `SIGTERM`). The client closes all peer connections, deletes the `.part` file, and exits:
+
+```
+Received SIGINT, stopping (press Ctrl+C again to force)...
+Download interrupted; partial file removed.
+```
+
+Pressing Ctrl+C a second time exits immediately, without cleaning up. Downloads can't be resumed, so running the same command again starts from the beginning.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Download finished and every piece verified. |
+| `1` | Error: invalid arguments, unreadable or invalid torrent, tracker failure, or every peer failed. |
+| `130` | Interrupted by Ctrl+C (`SIGINT`). |
+| `143` | Terminated by `SIGTERM`. |
+
+### Common errors
+
+Errors are printed to stderr, prefixed with `Error:`.
+
+| Message | What it means |
+|---|---|
+| `Missing <torrent-file> argument` | No torrent path was given. Run with `--help` for usage. |
+| `Invalid port "<value>": must be an integer from 1 to 65535` | The `--port` value isn't a valid port. |
+| `"-out=<path>" was read as "-o ut=<path>"` | A long option was written with one dash. Use `--out=<path>` or `-o <path>` (likewise `--port`/`-p`). |
+| `Could not load torrent file "<path>": file not found` | The path is wrong. You may also see `is a directory` or `permission denied`. |
+| `Could not load torrent file "<path>": Multi-file torrents are not yet supported` | The torrent contains several files. Only single-file torrents work. |
+| `No HTTP(S) tracker found (UDP trackers are not supported)` | The torrent lists only UDP trackers, which this client can't use. |
+| `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. If it still fails, the tracker is probably overloaded or down; try again later. |
+| `Tracker returned no peers` | The tracker answered but knows no peers for this torrent. |
+| `All peers disconnected with N of M pieces remaining` | Every peer failed before the download finished. The last few peer errors are listed; run with `-v` to see them all. The tracker is only asked once, so running the command again fetches a fresh peer list. |
 
 ## Development
 

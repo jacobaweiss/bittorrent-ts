@@ -6,6 +6,7 @@ import {
   DEFAULT_ANNOUNCE_INTERVAL,
   DEFAULT_PEER_ID_PREFIX,
   DEFAULT_PORT,
+  DEFAULT_TRACKER_RETRY_DELAYS_MS,
   generatePeerId,
   MAX_TRACKER_RESPONSE_BYTES,
   parseCompactPeers,
@@ -381,6 +382,8 @@ describe('requestPeers (HTTP tracker client)', () => {
   }
 
   const peerId = Buffer.from('-BT0001-abcdefghijkl', 'ascii');
+  const NO_RETRY = { retryDelaysMs: [] };
+  const FAST_RETRY = { retryDelaysMs: [10, 10] };
 
   it('sends the announce query and returns interval + compact peers', async () => {
     let requestedUrl = '';
@@ -433,7 +436,7 @@ describe('requestPeers (HTTP tracker client)', () => {
     const announce = await startTracker(() => undefined);
     const server = servers.pop();
     await new Promise<void>((resolve) => server?.close(() => resolve()));
-    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(
+    await expect(requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, NO_RETRY)).rejects.toThrow(
       /All trackers failed[\s\S]*fetch failed/,
     );
   });
@@ -458,7 +461,7 @@ describe('requestPeers (HTTP tracker client)', () => {
       /* never respond */
     });
     await expect(
-      requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, { timeoutMs: 100 }),
+      requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, { timeoutMs: 100, ...NO_RETRY }),
     ).rejects.toThrow(/timed out/);
   });
 
@@ -488,7 +491,7 @@ describe('requestPeers (HTTP tracker client)', () => {
       res.end(encode({ peers: compactPeers(['9.9.9.9', 1234]) }));
     });
 
-    const result = await requestPeers(torrentFor(broken, [[broken], [working]]), peerId);
+    const result = await requestPeers(torrentFor(broken, [[broken], [working]]), peerId, DEFAULT_PORT, NO_RETRY);
     expect(result.peers).toEqual([{ ip: '9.9.9.9', port: 1234 }]);
   });
 
@@ -499,9 +502,100 @@ describe('requestPeers (HTTP tracker client)', () => {
     });
     const b = await startTracker((_req, res) => res.end(encode({ 'failure reason': 'nope' })));
 
-    await expect(requestPeers(torrentFor(a, [[b]]), peerId)).rejects.toThrow(
+    await expect(requestPeers(torrentFor(a, [[b]]), peerId, DEFAULT_PORT, NO_RETRY)).rejects.toThrow(
       /All trackers failed[\s\S]*HTTP 500[\s\S]*nope/,
     );
+  });
+
+  it('retries a tracker that answers 503, as torrent.ubuntu.com intermittently does', async () => {
+    let calls = 0;
+    const announce = await startTracker((_req, res) => {
+      calls += 1;
+      if (calls < 3) {
+        res.statusCode = 503;
+        res.end('<html>Service Unavailable</html>');
+        return;
+      }
+      res.end(encode({ peers: compactPeers(['7.7.7.7', 7777]) }));
+    });
+
+    const result = await requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, FAST_RETRY);
+
+    expect(result.peers).toEqual([{ ip: '7.7.7.7', port: 7777 }]);
+    expect(calls).toBe(3);
+  });
+
+  it('retries 429 responses, timeouts, and connection failures', async () => {
+    let calls = 0;
+    const rateLimited = await startTracker((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.statusCode = 429;
+        res.end();
+        return;
+      }
+      res.end(encode({ peers: Buffer.alloc(0) }));
+    });
+    await expect(requestPeers(torrentFor(rateLimited), peerId, DEFAULT_PORT, FAST_RETRY)).resolves.toBeDefined();
+    expect(calls).toBe(2);
+
+    let slowCalls = 0;
+    const slowOnce = await startTracker((_req, res) => {
+      slowCalls += 1;
+      if (slowCalls > 1) res.end(encode({ peers: Buffer.alloc(0) }));
+    });
+    await expect(
+      requestPeers(torrentFor(slowOnce), peerId, DEFAULT_PORT, { timeoutMs: 100, ...FAST_RETRY }),
+    ).resolves.toBeDefined();
+    expect(slowCalls).toBe(2);
+  });
+
+  it('gives up after the last retry and reports the number of attempts', async () => {
+    let calls = 0;
+    const announce = await startTracker((_req, res) => {
+      calls += 1;
+      res.statusCode = 503;
+      res.end();
+    });
+
+    await expect(requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, FAST_RETRY)).rejects.toThrow(
+      /HTTP 503 Service Unavailable \(after 3 attempts\)/,
+    );
+    expect(calls).toBe(3);
+  });
+
+  it.each([
+    ['a 404', (res: http.ServerResponse) => ((res.statusCode = 404), res.end())],
+    ['a failure reason', (res: http.ServerResponse) => res.end(encode({ 'failure reason': 'nope' }))],
+    ['malformed bencode', (res: http.ServerResponse) => res.end('garbage')],
+  ])('does not retry %s', async (_name, respond) => {
+    let calls = 0;
+    const announce = await startTracker((_req, res) => {
+      calls += 1;
+      respond(res);
+    });
+    await expect(requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, FAST_RETRY)).rejects.toThrow();
+    expect(calls).toBe(1);
+  });
+
+  it('stops promptly when aborted while waiting to retry', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.statusCode = 503;
+      res.end();
+    });
+    const controller = new AbortController();
+    const pending = requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, {
+      signal: controller.signal,
+      retryDelaysMs: [60_000],
+    });
+    setTimeout(() => controller.abort(), 50);
+    const started = Date.now();
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('uses 2 s and 5 s retry delays by default', () => {
+    expect(DEFAULT_TRACKER_RETRY_DELAYS_MS).toEqual([2_000, 5_000]);
   });
 
   it('stops immediately when the caller aborts', async () => {

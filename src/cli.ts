@@ -36,6 +36,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       args: argv,
       allowPositionals: true,
       strict: true,
+      tokens: true,
       options: {
         out: { type: 'string', short: 'o' },
         port: { type: 'string', short: 'p' },
@@ -46,7 +47,24 @@ export function parseCliArgs(argv: string[]): CliArgs {
   } catch (err) {
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
-  const { values, positionals } = parsed;
+  const { values, positionals, tokens } = parsed;
+
+  // `-out=x` is valid short-option syntax for `-o` with the value `ut=x`, which
+  // silently produces a nonsense output name. Catch the single-dash long form.
+  for (const token of tokens) {
+    if (token.kind !== 'option' || !token.inlineValue || token.value === undefined) {
+      continue;
+    }
+    const longName = token.name === 'out' ? 'out' : token.name === 'port' ? 'port' : undefined;
+    const rest = longName?.slice(1);
+    if (longName && token.rawName === `-${longName[0]}` && token.value.startsWith(`${rest}=`)) {
+      const value = token.value.slice(`${rest}=`.length);
+      throw new UsageError(
+        `"-${longName}=${value}" was read as "-${longName[0]} ${token.value}". ` +
+          `Use "--${longName}=${value}" or "-${longName[0]} ${value}"`,
+      );
+    }
+  }
   const help = values.help === true;
   const verbose = values.verbose === true;
 
