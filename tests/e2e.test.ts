@@ -1,0 +1,208 @@
+/**
+ * End-to-end tests: a real `.torrent` file, a mock HTTP tracker, and mock TCP
+ * peers on 127.0.0.1, driven through the CLI both in-process and as a child
+ * process. Fully offline.
+ */
+import { ChildProcess, spawn } from 'child_process';
+import * as crypto from 'crypto';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { main } from '../src/cli';
+import { PART_SUFFIX } from '../src/piece-writer';
+import { PeerAddress, percentEncodeBuffer } from '../src/tracker';
+import { captureIO } from './helpers/io';
+import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
+import { makeTorrentFile, MockTracker, startMockTracker } from './helpers/swarm';
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'cli.ts');
+// Absolute path: the child runs in a temp directory where 'ts-node' isn't resolvable.
+const TS_NODE_REGISTER = require.resolve('ts-node/register/transpile-only');
+const TORRENT_NAME = 'e2e-payload.bin';
+const LENGTH = 100_000; // 4 pieces: 3 x 32768 + a 1696-byte final piece
+const PIECE_LENGTH = 32_768;
+
+/** Deterministic pseudo-random bytes (SHA-256 counter stream). */
+function deterministicPayload(length: number, seed: string): Buffer {
+  const chunks: Buffer[] = [];
+  for (let i = 0; chunks.length * 32 < length; i += 1) {
+    chunks.push(crypto.createHash('sha256').update(`${seed}:${i}`).digest());
+  }
+  return Buffer.concat(chunks).subarray(0, length);
+}
+
+interface RunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+describe('end-to-end', () => {
+  let dir: string;
+  let cleanups: Array<() => Promise<void>> = [];
+  const children: ChildProcess[] = [];
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bt-e2e-'));
+  });
+
+  afterEach(async () => {
+    children.splice(0).forEach((child) => child.exitCode === null && child.kill('SIGKILL'));
+    await Promise.all(cleanups.map((fn) => fn()));
+    cleanups = [];
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * Writes a `.torrent` for a deterministic payload, starts a tracker that
+   * returns one mock peer per entry in `peerOptions`, and returns the paths.
+   */
+  async function setupSwarm(
+    peerOptions: MockPeerOptions[],
+    trackerOptions: { failureReason?: string } = {},
+  ): Promise<{ torrentPath: string; payload: Buffer; tracker: MockTracker; peers: MockPeer[]; infoHash: Buffer }> {
+    const payload = deterministicPayload(LENGTH, 'e2e');
+    const addresses: PeerAddress[] = [];
+    const tracker = await startMockTracker(addresses, trackerOptions);
+    cleanups.push(() => tracker.close());
+
+    const { file, torrent } = makeTorrentFile(payload, PIECE_LENGTH, tracker.announceUrl, TORRENT_NAME);
+    const torrentPath = path.join(dir, 'test.torrent');
+    await fs.writeFile(torrentPath, file);
+
+    const peers: MockPeer[] = [];
+    for (const options of peerOptions) {
+      const peer = await MockPeer.start(torrent, options);
+      cleanups.push(() => peer.close());
+      peers.push(peer);
+      addresses.push(peer.address);
+    }
+    return { torrentPath, payload, tracker, peers, infoHash: torrent.infoHash };
+  }
+
+  /** Runs the CLI as a separate Node process (TypeScript via ts-node). */
+  function runCli(args: string[]): { child: ChildProcess; result: Promise<RunResult>; output: () => string } {
+    const child = spawn(process.execPath, ['-r', TS_NODE_REGISTER, CLI_ENTRY, ...args], {
+      cwd: dir,
+      env: { ...process.env, TS_NODE_PROJECT: path.join(REPO_ROOT, 'tsconfig.json') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d: Buffer) => (stdout += d.toString()));
+    child.stderr?.on('data', (d: Buffer) => (stderr += d.toString()));
+    const result = new Promise<RunResult>((resolve) =>
+      child.on('close', (code) => resolve({ code, stdout, stderr })),
+    );
+    return { child, result, output: () => stdout + stderr };
+  }
+
+  async function waitFor(condition: () => boolean, timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for condition');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  const exists = (p: string) =>
+    fs.access(p).then(
+      () => true,
+      () => false,
+    );
+
+  it('downloads a torrent from a mixed mock swarm through the CLI', async () => {
+    const { torrentPath, payload, tracker, peers, infoHash } = await setupSwarm([
+      { pieces: [0, 1] }, // first half, via Bitfield
+      { pieces: [2, 3], announceAfterMs: 20 }, // second half, via late Have messages
+      { closeAfterBlocks: 1 }, // has everything but drops mid-transfer
+    ]);
+    const io = captureIO();
+
+    const code = await main([torrentPath, '-o', `${dir}/downloads/`], io);
+
+    expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
+    const outputPath = path.join(dir, 'downloads', TORRENT_NAME);
+    expect((await fs.readFile(outputPath)).equals(payload)).toBe(true);
+    expect(await exists(outputPath + PART_SUFFIX)).toBe(false);
+
+    expect(io.out()).toContain(`Torrent:   ${TORRENT_NAME}`);
+    expect(io.out()).toContain('Size:      97.7 KiB (4 pieces of 32.0 KiB)');
+    expect(io.out()).toContain('Tracker returned 3 peers');
+    expect(io.out()).toMatch(new RegExp(`Done: saved .*${TORRENT_NAME} \\(97\\.7 KiB\\) in \\d+:\\d\\d, average`));
+
+    // The announce carried the real info_hash and the torrent's size.
+    expect(tracker.requests).toHaveLength(1);
+    expect(tracker.requests[0]).toContain(`info_hash=${percentEncodeBuffer(infoHash)}`);
+    expect(tracker.requests[0]).toContain('&port=6881&uploaded=0&downloaded=0&left=100000&compact=1');
+
+    // Pieces came from both partial peers.
+    expect(peers[0]?.stats.blocksServed).toBeGreaterThan(0);
+    expect(peers[1]?.stats.blocksServed).toBeGreaterThan(0);
+  });
+
+  it('runs as a standalone process and exits 0', async () => {
+    const { torrentPath, payload, tracker } = await setupSwarm([{}, { pieces: [1, 3] }]);
+
+    const { result } = runCli([torrentPath, '--port', '6999']);
+    const { code, stdout, stderr } = await result;
+
+    expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
+    expect(stdout).toContain('Done: saved');
+    expect((await fs.readFile(path.join(dir, TORRENT_NAME))).equals(payload)).toBe(true);
+    expect(tracker.requests[0]).toContain('&port=6999&');
+  }, 20_000);
+
+  it('stops cleanly on Ctrl+C (SIGINT), exits 130, and removes the partial file', async () => {
+    const { torrentPath, peers } = await setupSwarm([{ stall: true }]);
+
+    const { child, result, output } = runCli([torrentPath]);
+    await waitFor(() => output().includes('Tracker returned 1 peer') && (peers[0]?.stats.requests ?? 0) > 0);
+    const signalledAt = Date.now();
+    child.kill('SIGINT');
+    const { code, stderr } = await result;
+
+    expect(code).toBe(130);
+    expect(Date.now() - signalledAt).toBeLessThan(3000); // no hanging sockets or timers
+    expect(stderr).toContain('Received SIGINT, stopping');
+    expect(stderr).toContain('Download interrupted; partial file removed.');
+    expect(await exists(path.join(dir, TORRENT_NAME))).toBe(false);
+    expect(await exists(path.join(dir, TORRENT_NAME + PART_SUFFIX))).toBe(false);
+  }, 20_000);
+
+  it('exits 143 on SIGTERM', async () => {
+    const { torrentPath, peers } = await setupSwarm([{ stall: true }]);
+    const { child, result } = runCli([torrentPath]);
+    await waitFor(() => (peers[0]?.stats.requests ?? 0) > 0);
+    child.kill('SIGTERM');
+    expect((await result).code).toBe(143);
+  }, 20_000);
+
+  it('prints --help and exits 0 as a standalone process', async () => {
+    const { code, stdout } = await runCli(['--help']).result;
+    expect(code).toBe(0);
+    expect(stdout).toContain('Usage: bittorrent-ts <torrent-file> [options]');
+  }, 20_000);
+
+  it('reports a tracker failure on stderr and exits 1 without creating files', async () => {
+    const { torrentPath } = await setupSwarm([], { failureReason: 'torrent not registered' });
+    const io = captureIO();
+
+    const code = await main([torrentPath], io);
+
+    expect(code).toBe(1);
+    expect(io.err()).toMatch(/^Error: All trackers failed:[\s\S]*torrent not registered/);
+    expect(await fs.readdir(dir)).toEqual(['test.torrent']);
+  });
+
+  it('reports when every peer fails and exits 1', async () => {
+    const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);
+    const io = captureIO();
+    const code = await main([torrentPath, '-o', path.join(dir, 'out.bin')], io);
+    expect(code).toBe(1);
+    expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining/);
+    expect(await exists(path.join(dir, 'out.bin' + PART_SUFFIX))).toBe(false);
+  });
+});
