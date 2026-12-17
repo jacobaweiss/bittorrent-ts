@@ -1,9 +1,19 @@
+import * as http from 'http';
+import { AddressInfo } from 'net';
+import { encode } from '../src/bencode';
 import {
   buildTrackerUrl,
+  DEFAULT_ANNOUNCE_INTERVAL,
   DEFAULT_PEER_ID_PREFIX,
   DEFAULT_PORT,
   generatePeerId,
+  MAX_TRACKER_RESPONSE_BYTES,
+  parseCompactPeers,
+  parseTrackerResponse,
   percentEncodeBuffer,
+  requestPeers,
+  selectTrackerUrls,
+  TrackerTorrent,
 } from '../src/tracker';
 import { TorrentMetadata } from '../src/torrent';
 
@@ -219,5 +229,296 @@ describe('tracker URL & peer_id helpers', () => {
         ),
       ).toThrow();
     });
+  });
+});
+
+function compactPeers(...peers: Array<[string, number]>): Buffer {
+  return Buffer.concat(
+    peers.map(([ip, port]) => {
+      const buf = Buffer.alloc(6);
+      ip.split('.').forEach((octet, i) => buf.writeUInt8(Number(octet), i));
+      buf.writeUInt16BE(port, 4);
+      return buf;
+    }),
+  );
+}
+
+describe('tracker response parsing', () => {
+  describe('parseCompactPeers', () => {
+    it('decodes 6-byte IPv4 + big-endian port entries', () => {
+      const buf = compactPeers(['192.168.1.10', 6881], ['10.0.0.255', 65535], ['1.2.3.4', 1]);
+      expect(parseCompactPeers(buf)).toEqual([
+        { ip: '192.168.1.10', port: 6881 },
+        { ip: '10.0.0.255', port: 65535 },
+        { ip: '1.2.3.4', port: 1 },
+      ]);
+    });
+
+    it('returns an empty list for an empty buffer', () => {
+      expect(parseCompactPeers(Buffer.alloc(0))).toEqual([]);
+    });
+
+    it('rejects lengths that are not a multiple of 6', () => {
+      expect(() => parseCompactPeers(Buffer.alloc(7))).toThrow(/multiple of 6/);
+    });
+  });
+
+  describe('parseTrackerResponse', () => {
+    it('parses interval and compact peers', () => {
+      const body = encode({ interval: 900, peers: compactPeers(['127.0.0.1', 6881]) });
+      expect(parseTrackerResponse(body)).toEqual({
+        interval: 900,
+        peers: [{ ip: '127.0.0.1', port: 6881 }],
+      });
+    });
+
+    it('parses the dictionary peer format', () => {
+      const body = encode({
+        interval: 60,
+        peers: [
+          { ip: '10.1.2.3', port: 51413, 'peer id': Buffer.alloc(20, 1) },
+          { ip: 'peer.example.com', port: 6882 },
+        ],
+      });
+      expect(parseTrackerResponse(body).peers).toEqual([
+        { ip: '10.1.2.3', port: 51413 },
+        { ip: 'peer.example.com', port: 6882 },
+      ]);
+    });
+
+    it('defaults interval when omitted', () => {
+      const body = encode({ peers: Buffer.alloc(0) });
+      expect(parseTrackerResponse(body).interval).toBe(DEFAULT_ANNOUNCE_INTERVAL);
+    });
+
+    it('drops duplicate and port-0 peers', () => {
+      const body = encode({
+        peers: compactPeers(['1.1.1.1', 80], ['1.1.1.1', 80], ['2.2.2.2', 0]),
+      });
+      expect(parseTrackerResponse(body).peers).toEqual([{ ip: '1.1.1.1', port: 80 }]);
+    });
+
+    it('throws with the tracker failure reason', () => {
+      const body = encode({ 'failure reason': 'torrent not registered' });
+      expect(() => parseTrackerResponse(body)).toThrow(/torrent not registered/);
+    });
+
+    it('throws on malformed bencode, missing peers, and bad interval', () => {
+      expect(() => parseTrackerResponse(Buffer.from('d8:intervali'))).toThrow(/Malformed/);
+      expect(() => parseTrackerResponse(encode({ interval: 10 }))).toThrow(/peers/);
+      expect(() =>
+        parseTrackerResponse(encode({ interval: 0, peers: Buffer.alloc(0) })),
+      ).toThrow(/interval/);
+      expect(() =>
+        parseTrackerResponse(encode({ peers: [{ ip: '1.2.3.4' }] })),
+      ).toThrow(/peers\[0\]/);
+    });
+  });
+
+  describe('selectTrackerUrls', () => {
+    it('prefers an HTTP(S) announce, then HTTP(S) announce-list entries, de-duplicated', () => {
+      expect(
+        selectTrackerUrls({
+          announce: 'http://a.example/announce',
+          announceList: [
+            ['udp://b.example:80/announce', 'http://a.example/announce'],
+            ['https://c.example/announce', 'not a url'],
+          ],
+        }),
+      ).toEqual(['http://a.example/announce', 'https://c.example/announce']);
+    });
+
+    it('skips a UDP announce in favour of announce-list HTTP trackers', () => {
+      expect(
+        selectTrackerUrls({
+          announce: 'udp://tracker.example:1337/announce',
+          announceList: [['udp://x.example:1/a'], ['http://y.example/announce']],
+        }),
+      ).toEqual(['http://y.example/announce']);
+    });
+
+    it('returns an empty list when only UDP trackers exist', () => {
+      expect(selectTrackerUrls({ announce: 'udp://tracker.example:1337/announce' })).toEqual([]);
+    });
+  });
+});
+
+describe('requestPeers (HTTP tracker client)', () => {
+  type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
+
+  const servers: http.Server[] = [];
+
+  async function startTracker(handler: Handler): Promise<string> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return `http://127.0.0.1:${port}/announce`;
+  }
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      ),
+    );
+  });
+
+  function torrentFor(announce: string, announceList?: string[][]): TrackerTorrent {
+    const torrent: TrackerTorrent = {
+      announce,
+      infoHash: Buffer.from('00112233445566778899aabbccddeeff0080feff', 'hex'),
+      length: 12345,
+    };
+    if (announceList) {
+      torrent.announceList = announceList;
+    }
+    return torrent;
+  }
+
+  const peerId = Buffer.from('-BT0001-abcdefghijkl', 'ascii');
+
+  it('sends the announce query and returns interval + compact peers', async () => {
+    let requestedUrl = '';
+    const announce = await startTracker((req, res) => {
+      requestedUrl = req.url ?? '';
+      res.end(encode({ interval: 1200, peers: compactPeers(['127.0.0.1', 6881], ['8.8.4.4', 51413]) }));
+    });
+
+    const result = await requestPeers(torrentFor(announce), peerId, 6889);
+
+    expect(result).toEqual({
+      interval: 1200,
+      peers: [
+        { ip: '127.0.0.1', port: 6881 },
+        { ip: '8.8.4.4', port: 51413 },
+      ],
+    });
+    expect(requestedUrl).toBe(
+      '/announce?info_hash=%00%11%223DUfw%88%99%aa%bb%cc%dd%ee%ff%00%80%fe%ff' +
+        '&peer_id=-BT0001-abcdefghijkl&port=6889&uploaded=0&downloaded=0&left=12345&compact=1',
+    );
+  });
+
+  it('throws on non-2xx HTTP responses', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.statusCode = 404;
+      res.end('not found');
+    });
+    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(/HTTP 404/);
+  });
+
+  it('includes a Bencoded failure reason sent with a non-2xx status', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.statusCode = 400;
+      res.end(encode({ 'failure reason': 'unregistered torrent' }));
+    });
+    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(
+      /HTTP 400 Bad Request: unregistered torrent/,
+    );
+  });
+
+  it('rejects oversized tracker responses', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.end(Buffer.alloc(MAX_TRACKER_RESPONSE_BYTES + 1));
+    });
+    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(/exceeds/);
+  });
+
+  it('reports unreachable trackers', async () => {
+    const announce = await startTracker(() => undefined);
+    const server = servers.pop();
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(
+      /All trackers failed[\s\S]*fetch failed/,
+    );
+  });
+
+  it('throws with the tracker failure reason', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.end(encode({ 'failure reason': 'invalid info_hash' }));
+    });
+    await expect(requestPeers(torrentFor(announce), peerId)).rejects.toThrow(/invalid info_hash/);
+  });
+
+  it('throws on malformed bencode and invalid compact peer lengths', async () => {
+    const malformed = await startTracker((_req, res) => res.end('this is not bencode'));
+    await expect(requestPeers(torrentFor(malformed), peerId)).rejects.toThrow(/Malformed/);
+
+    const badPeers = await startTracker((_req, res) => res.end(encode({ peers: Buffer.alloc(10) })));
+    await expect(requestPeers(torrentFor(badPeers), peerId)).rejects.toThrow(/multiple of 6/);
+  });
+
+  it('times out a tracker that never responds', async () => {
+    const announce = await startTracker(() => {
+      /* never respond */
+    });
+    await expect(
+      requestPeers(torrentFor(announce), peerId, DEFAULT_PORT, { timeoutMs: 100 }),
+    ).rejects.toThrow(/timed out/);
+  });
+
+  it('uses an HTTP tracker from announce-list when announce is UDP', async () => {
+    const announce = await startTracker((_req, res) => {
+      res.end(encode({ interval: 30, peers: compactPeers(['5.6.7.8', 9000]) }));
+    });
+    const result = await requestPeers(
+      torrentFor('udp://tracker.example:1337/announce', [['udp://other.example:6969'], [announce]]),
+      peerId,
+    );
+    expect(result.peers).toEqual([{ ip: '5.6.7.8', port: 9000 }]);
+  });
+
+  it('fails clearly when only UDP trackers exist', async () => {
+    await expect(
+      requestPeers(torrentFor('udp://tracker.example:1337/announce'), peerId),
+    ).rejects.toThrow(/No HTTP\(S\) tracker found/);
+  });
+
+  it('falls back to the next HTTP tracker when one fails', async () => {
+    const broken = await startTracker((_req, res) => {
+      res.statusCode = 500;
+      res.end();
+    });
+    const working = await startTracker((_req, res) => {
+      res.end(encode({ peers: compactPeers(['9.9.9.9', 1234]) }));
+    });
+
+    const result = await requestPeers(torrentFor(broken, [[broken], [working]]), peerId);
+    expect(result.peers).toEqual([{ ip: '9.9.9.9', port: 1234 }]);
+  });
+
+  it('reports every tracker failure when all fail', async () => {
+    const a = await startTracker((_req, res) => {
+      res.statusCode = 500;
+      res.end();
+    });
+    const b = await startTracker((_req, res) => res.end(encode({ 'failure reason': 'nope' })));
+
+    await expect(requestPeers(torrentFor(a, [[b]]), peerId)).rejects.toThrow(
+      /All trackers failed[\s\S]*HTTP 500[\s\S]*nope/,
+    );
+  });
+
+  it('stops immediately when the caller aborts', async () => {
+    const announce = await startTracker(() => {
+      /* never respond */
+    });
+    let secondContacted = false;
+    const second = await startTracker((_req, res) => {
+      secondContacted = true;
+      res.end(encode({ peers: Buffer.alloc(0) }));
+    });
+    const controller = new AbortController();
+    const pending = requestPeers(torrentFor(announce, [[second]]), peerId, DEFAULT_PORT, {
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(secondContacted).toBe(false);
   });
 });
