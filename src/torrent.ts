@@ -12,13 +12,31 @@ import {
 } from './bencode';
 
 /**
- * Parsed metadata for a single-file `.torrent` file.
+ * One file in a torrent. Pieces are hashed over every file joined end to end
+ * in list order; `offset` is where this file starts in that joined stream.
+ */
+export interface TorrentFileEntry {
+  /** Path components below the torrent's root directory (`[name]` for a single-file torrent). */
+  path: string[];
+  length: number;
+  offset: number;
+  /** A BEP 47 padding file (`attr` contains `p`): its bytes are zeros and it is never written to disk. */
+  padding: boolean;
+}
+
+/**
+ * Parsed metadata for a single-file or multi-file `.torrent` file.
  */
 export interface TorrentMetadata {
   announce: string;
   announceList?: string[][];
+  /** The file name (single-file) or the root directory name (multi-file). */
   name: string;
+  /** Total size in bytes: the sum of every file's length. */
   length: number;
+  /** Every file in order. A single-file torrent has one entry, `{ path: [name], offset: 0 }`. */
+  files: TorrentFileEntry[];
+  isMultiFile: boolean;
   pieceLength: number;
   pieceHashes: Buffer[];
   infoHash: Buffer;
@@ -61,6 +79,56 @@ function readPositiveInteger(
   return value;
 }
 
+function readNonNegativeInteger(raw: unknown, label: string): number {
+  if (raw === undefined) {
+    throw new Error(`Missing required field "${label}"`);
+  }
+  const value = asNumber(raw, label);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid "${label}": must be a non-negative integer`);
+  }
+  return value;
+}
+
+/** Reads `key`, preferring the `<key>.utf-8` variant some clients add. */
+function preferUtf8(dict: BencodeDict, key: string): { raw: unknown; label: string } {
+  const utf8Key = `${key}.utf-8`;
+  if (dict[utf8Key] !== undefined) {
+    return { raw: dict[utf8Key], label: utf8Key };
+  }
+  return { raw: dict[key], label: key };
+}
+
+function parseFileList(raw: unknown): TorrentFileEntry[] {
+  const list = asList(raw, 'info.files');
+  if (list.length === 0) {
+    throw new Error('Invalid "info.files": must not be empty');
+  }
+  let offset = 0;
+  return list.map((item, i) => {
+    const prefix = `info.files[${i}]`;
+    const entry = asDict(item, prefix);
+    const length = readNonNegativeInteger(entry['length'], `${prefix}.length`);
+    const { raw: rawPath, label } = preferUtf8(entry, 'path');
+    if (rawPath === undefined) {
+      throw new Error(`Missing required field "${prefix}.path"`);
+    }
+    const components = asList(rawPath, `${prefix}.${label}`).map((c, j) =>
+      asString(c, `${prefix}.${label}[${j}]`),
+    );
+    if (components.length === 0 || components.some((c) => c.length === 0)) {
+      throw new Error(`Invalid "${prefix}.${label}": must be a non-empty list of non-empty names`);
+    }
+    const attr = entry['attr'] === undefined ? '' : asString(entry['attr'], `${prefix}.attr`);
+    const file: TorrentFileEntry = { path: components, length, offset, padding: attr.includes('p') };
+    offset += length;
+    if (!Number.isSafeInteger(offset)) {
+      throw new Error('Invalid "info.files": total length is too large');
+    }
+    return file;
+  });
+}
+
 function parseAnnounceList(raw: unknown): string[][] {
   const tiers = asList(raw, 'announce-list');
   return tiers.map((tier, tierIdx) => {
@@ -97,7 +165,9 @@ export function computeInfoHash(info: BencodeDict): Buffer {
 }
 
 /**
- * Parses and validates a single-file `.torrent` Bencoded buffer.
+ * Parses and validates a single-file or multi-file (v1) `.torrent` buffer.
+ * File paths are checked for structure only; see `validateFilePaths` in
+ * `client.ts` for the safety checks done before writing to disk.
  */
 export function parseTorrent(buf: Buffer): TorrentMetadata {
   const root = asDict(decode(buf), 'torrent');
@@ -113,26 +183,51 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
   }
   const info = asDict(root['info'], 'info');
 
-  if (Array.isArray(info['files'])) {
-    throw new Error('Multi-file torrents are not yet supported');
+  // BitTorrent v2 and hybrid torrents hash files differently (`file tree`, SHA-256).
+  if (info['meta version'] !== undefined || info['file tree'] !== undefined) {
+    throw new Error('BitTorrent v2 and hybrid torrents are not supported');
   }
 
-  if (info['name'] === undefined) {
+  const { raw: rawName, label: nameLabel } = preferUtf8(info, 'name');
+  if (rawName === undefined) {
     throw new Error('Missing required field "info.name"');
   }
-  const name = asString(info['name'], 'info.name');
+  const name = asString(rawName, `info.${nameLabel}`);
   if (name.length === 0) {
-    throw new Error('Invalid "info.name": must not be empty');
+    throw new Error(`Invalid "info.${nameLabel}": must not be empty`);
   }
 
   const pieceLength = readPositiveInteger(info, 'piece length', 'info');
-  const length = readPositiveInteger(info, 'length', 'info');
+
+  const isMultiFile = info['files'] !== undefined;
+  let files: TorrentFileEntry[];
+  let length: number;
+  if (isMultiFile) {
+    if (info['length'] !== undefined) {
+      throw new Error('Invalid "info": must not have both "length" and "files"');
+    }
+    files = parseFileList(info['files']);
+    length = files.reduce((sum, f) => sum + f.length, 0);
+    if (length === 0) {
+      throw new Error('Invalid "info.files": total length must be positive');
+    }
+  } else {
+    length = readPositiveInteger(info, 'length', 'info');
+    files = [{ path: [name], length, offset: 0, padding: false }];
+  }
 
   if (info['pieces'] === undefined) {
     throw new Error('Missing required field "info.pieces"');
   }
   const pieces = asBuffer(info['pieces'], 'info.pieces');
   const pieceHashes = slicePieceHashes(pieces);
+  const expectedPieces = Math.ceil(length / pieceLength);
+  if (pieceHashes.length !== expectedPieces) {
+    throw new Error(
+      `Invalid "info.pieces": has ${pieceHashes.length} hashes, but ${length} bytes in ` +
+        `${pieceLength}-byte pieces needs ${expectedPieces}`,
+    );
+  }
 
   const infoHash = computeInfoHash(info);
   const infoHashHex = infoHash.toString('hex');
@@ -141,6 +236,8 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
     announce,
     name,
     length,
+    files,
+    isMultiFile,
     pieceLength,
     pieceHashes,
     infoHash,

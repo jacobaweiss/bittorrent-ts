@@ -55,6 +55,14 @@ describe('resolveOutputPath', () => {
     );
   });
 
+  it('always saves a multi-file torrent in a <name> directory', async () => {
+    const multiFile = { multiFile: true };
+    await expect(resolveOutputPath('dataset', undefined, dir, multiFile)).resolves.toBe(path.join(dir, 'dataset'));
+    await expect(resolveOutputPath('dataset', 'out', dir, multiFile)).resolves.toBe(path.join(dir, 'out', 'dataset'));
+    await expect(resolveOutputPath('dataset', 'out/', dir, multiFile)).resolves.toBe(path.join(dir, 'out', 'dataset'));
+    await expect(resolveOutputPath('../../dataset', '/abs', dir, multiFile)).resolves.toBe('/abs/dataset');
+  });
+
   it('sanitizes the torrent name in every case', async () => {
     await expect(resolveOutputPath('../escape.iso', undefined, dir)).resolves.toBe(path.join(dir, 'escape.iso'));
   });

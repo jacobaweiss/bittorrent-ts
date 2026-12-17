@@ -1,6 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { DownloadProgress, DownloadResult, downloadTorrent } from './downloader';
+import { validateFilePaths } from './file-layout';
 import { parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, requestPeers } from './tracker';
 
@@ -11,7 +12,11 @@ export type ClientEvent =
   | { type: 'log'; message: string };
 
 export interface ClientOptions {
-  /** Output file, or an existing directory to place `torrent.name` in. Default: `./<torrent.name>`. */
+  /**
+   * Output file, or an existing directory to place `torrent.name` in. Default:
+   * `./<torrent.name>`. For a multi-file torrent, `torrent.name` is the root
+   * directory the files are saved under.
+   */
   out?: string;
   /** Port reported to the tracker. Default 6881. */
   port?: number;
@@ -25,6 +30,8 @@ export interface ClientOptions {
 
 export interface ClientResult extends DownloadResult {
   name: string;
+  /** `outputPath` is a directory holding the torrent's files. */
+  isMultiFile: boolean;
   elapsedMs: number;
 }
 
@@ -45,13 +52,24 @@ export function safeFileName(name: string): string {
 /**
  * Resolves where to save the download: `out` itself, or `out/<name>` when
  * `out` is an existing directory (or ends with a path separator).
+ *
+ * A multi-file torrent always saves into a `<name>` directory: `./<name>` by
+ * default, or `<out>/<name>`.
  */
-export async function resolveOutputPath(torrentName: string, out: string | undefined, cwd: string): Promise<string> {
+export async function resolveOutputPath(
+  torrentName: string,
+  out: string | undefined,
+  cwd: string,
+  options: { multiFile?: boolean } = {},
+): Promise<string> {
   const fileName = safeFileName(torrentName);
   if (out === undefined) {
     return path.resolve(cwd, fileName);
   }
   const target = path.resolve(cwd, out);
+  if (options.multiFile) {
+    return path.join(target, fileName);
+  }
   if (/[\\/]$/.test(out)) {
     return path.join(target, fileName);
   }
@@ -68,8 +86,8 @@ function describeLoadError(err: unknown): string {
 }
 
 /**
- * Downloads a single-file torrent: parse `.torrent` -> announce to tracker ->
- * download from peers -> verified file on disk.
+ * Downloads a torrent: parse `.torrent` -> check file paths -> announce to
+ * tracker -> download from peers -> verified file(s) on disk.
  */
 export async function downloadFromTorrentFile(
   torrentPath: string,
@@ -82,10 +100,13 @@ export async function downloadFromTorrentFile(
   let torrent: TorrentMetadata;
   try {
     torrent = await parseTorrentFile(path.resolve(cwd, torrentPath));
+    if (torrent.isMultiFile) {
+      validateFilePaths(torrent.files);
+    }
   } catch (err) {
     throw new Error(`Could not load torrent file "${torrentPath}": ${describeLoadError(err)}`);
   }
-  const outputPath = await resolveOutputPath(torrent.name, options.out, cwd);
+  const outputPath = await resolveOutputPath(torrent.name, options.out, cwd, { multiFile: torrent.isMultiFile });
   emit({ type: 'metadata', torrent, outputPath });
 
   const peerId = generatePeerId();
@@ -107,5 +128,5 @@ export async function downloadFromTorrentFile(
     ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
   });
 
-  return { ...result, name: torrent.name, elapsedMs: Date.now() - started };
+  return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
 }

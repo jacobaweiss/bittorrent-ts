@@ -13,7 +13,8 @@ import { PART_SUFFIX } from '../src/piece-writer';
 import { PeerAddress, percentEncodeBuffer } from '../src/tracker';
 import { captureIO } from './helpers/io';
 import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
-import { makeTorrentFile, MockTracker, startMockTracker } from './helpers/swarm';
+import { encode } from '../src/bencode';
+import { makeMultiFileTorrent, makeTorrentFile, MultiFileEntry, MockTracker, startMockTracker } from './helpers/swarm';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'cli.ts');
@@ -81,6 +82,39 @@ describe('end-to-end', () => {
     return { torrentPath, payload, tracker, peers, infoHash: torrent.infoHash };
   }
 
+  const MULTI_NAME = 'e2e-dataset';
+  const MULTI_PIECE_LENGTH = 16_384;
+  /** 6 files, 75107 bytes, 5 pieces: nested dirs, files smaller than a piece and a block, one empty. */
+  const multiFiles = (): MultiFileEntry[] => [
+    { path: 'docs/readme.txt', content: deterministicPayload(100, 'readme') },
+    { path: 'docs/empty.txt', content: Buffer.alloc(0) },
+    { path: 'data/part1.bin', content: deterministicPayload(40_000, 'part1') },
+    { path: 'data/nested/tiny.bin', content: deterministicPayload(7, 'tiny') },
+    { path: 'data/nested/part2.bin', content: deterministicPayload(30_000, 'part2') },
+    { path: 'z.bin', content: deterministicPayload(5_000, 'z') },
+  ];
+
+  /** Like `setupSwarm`, for the multi-file torrent from `multiFiles()`. */
+  async function setupMultiFileSwarm(
+    peerOptions: MockPeerOptions[],
+  ): Promise<{ torrentPath: string; files: MultiFileEntry[]; peers: MockPeer[]; tracker: MockTracker }> {
+    const files = multiFiles();
+    const addresses: PeerAddress[] = [];
+    const tracker = await startMockTracker(addresses);
+    cleanups.push(() => tracker.close());
+    const { file, torrent } = makeMultiFileTorrent(files, MULTI_PIECE_LENGTH, tracker.announceUrl, MULTI_NAME);
+    const torrentPath = path.join(dir, 'multi.torrent');
+    await fs.writeFile(torrentPath, file);
+    const peers: MockPeer[] = [];
+    for (const options of peerOptions) {
+      const peer = await MockPeer.start(torrent, options);
+      cleanups.push(() => peer.close());
+      peers.push(peer);
+      addresses.push(peer.address);
+    }
+    return { torrentPath, files, peers, tracker };
+  }
+
   /** Runs the CLI as a separate Node process (TypeScript via ts-node). */
   function runCli(args: string[]): { child: ChildProcess; result: Promise<RunResult>; output: () => string } {
     const child = spawn(process.execPath, ['-r', TS_NODE_REGISTER, CLI_ENTRY, ...args], {
@@ -143,6 +177,87 @@ describe('end-to-end', () => {
     expect(peers[1]?.stats.blocksServed).toBeGreaterThan(0);
   });
 
+  it('downloads a multi-file torrent into a directory tree', async () => {
+    const { torrentPath, files, peers, tracker } = await setupMultiFileSwarm([
+      { pieces: [0, 2, 4] },
+      { pieces: [1, 3], announceAfterMs: 20 },
+      { closeAfterBlocks: 1 },
+    ]);
+    const io = captureIO();
+
+    const code = await main([torrentPath, '-o', path.join(dir, 'downloads')], io);
+
+    expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
+    const root = path.join(dir, 'downloads', MULTI_NAME);
+    for (const file of files) {
+      const written = await fs.readFile(path.join(root, ...file.path.split('/')));
+      expect({ path: file.path, equal: written.equals(file.content) }).toEqual({ path: file.path, equal: true });
+    }
+    const tree = (await fs.readdir(root, { recursive: true })).map((p) => p.split(path.sep).join('/')).sort();
+    expect(tree).toEqual([
+      'data',
+      'data/nested',
+      'data/nested/part2.bin',
+      'data/nested/tiny.bin',
+      'data/part1.bin',
+      'docs',
+      'docs/empty.txt',
+      'docs/readme.txt',
+      'z.bin',
+    ]);
+    expect(await fs.readdir(path.join(dir, 'downloads'))).toEqual([MULTI_NAME]); // no .part left
+
+    expect(io.out()).toContain('Size:      73.3 KiB (5 pieces of 16.0 KiB)');
+    expect(io.out()).toContain('Files:     6\n');
+    expect(io.out()).toContain(`Saving to: ${root}${path.sep}\n`);
+    expect(io.out()).toContain(`Done: saved ${root}${path.sep} (73.3 KiB)`);
+    expect(tracker.requests[0]).toContain('&left=75107&');
+    expect(peers[0]?.stats.blocksServed).toBeGreaterThan(0);
+    expect(peers[1]?.stats.blocksServed).toBeGreaterThan(0);
+  });
+
+  it('removes the partial directory when a multi-file download is interrupted', async () => {
+    const { torrentPath, peers } = await setupMultiFileSwarm([{ pieces: [0, 1, 2, 3] }, { stall: true }]);
+
+    const { child, result, output } = runCli([torrentPath]);
+    await waitFor(() => output().includes('Tracker returned 2 peers') && (peers[1]?.stats.requests ?? 0) > 0);
+    child.kill('SIGINT');
+    const { code, stderr } = await result;
+
+    expect(code).toBe(130);
+    expect(stderr).toContain('Download interrupted; partial download removed.');
+    expect((await fs.readdir(dir)).sort()).toEqual(['multi.torrent']);
+  }, 20_000);
+
+  it('rejects a multi-file torrent with an unsafe path before contacting the tracker', async () => {
+    const tracker = await startMockTracker([]);
+    cleanups.push(() => tracker.close());
+    const torrentPath = path.join(dir, 'evil.torrent');
+    await fs.writeFile(
+      torrentPath,
+      encode({
+        announce: tracker.announceUrl,
+        info: {
+          name: 'innocent',
+          'piece length': 16_384,
+          pieces: Buffer.alloc(20),
+          files: [
+            { length: 5, path: ['ok.txt'] },
+            { length: 5, path: ['..', '..', 'evil.sh'] },
+          ],
+        },
+      }),
+    );
+    const io = captureIO();
+
+    const code = await main([torrentPath], io);
+
+    expect(code).toBe(1);
+    expect(io.err()).toMatch(/^Error: Could not load torrent file .*Unsafe file path "\.\.\/\.\.\/evil\.sh"/);
+    expect(tracker.requests).toHaveLength(0);
+    expect(await fs.readdir(dir)).toEqual(['evil.torrent']);
+  });
+
   it('runs as a standalone process and exits 0', async () => {
     const { torrentPath, payload, tracker } = await setupSwarm([{}, { pieces: [1, 3] }]);
 
@@ -167,7 +282,7 @@ describe('end-to-end', () => {
     expect(code).toBe(130);
     expect(Date.now() - signalledAt).toBeLessThan(3000); // no hanging sockets or timers
     expect(stderr).toContain('Received SIGINT, stopping');
-    expect(stderr).toContain('Download interrupted; partial file removed.');
+    expect(stderr).toContain('Download interrupted; partial download removed.');
     expect(await exists(path.join(dir, TORRENT_NAME))).toBe(false);
     expect(await exists(path.join(dir, TORRENT_NAME + PART_SUFFIX))).toBe(false);
   }, 20_000);

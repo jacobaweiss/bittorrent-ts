@@ -14,22 +14,48 @@ export interface TorrentFixture {
   torrent: TestTorrent;
 }
 
-/** Bencodes a real single-file `.torrent` for `payload`, announcing to `announce`. */
-export function makeTorrentFile(payload: Buffer, pieceLength: number, announce: string, name: string): TorrentFixture {
+function pieceHashes(payload: Buffer, pieceLength: number): Buffer {
   const hashes: Buffer[] = [];
   for (let i = 0; i < pieceCount(payload.length, pieceLength); i += 1) {
     const piece = payload.subarray(i * pieceLength, (i + 1) * pieceLength);
     hashes.push(crypto.createHash('sha1').update(piece).digest());
   }
-  const file = encode({
-    announce,
-    info: {
-      length: payload.length,
-      name,
-      'piece length': pieceLength,
-      pieces: Buffer.concat(hashes),
-    },
-  });
+  return Buffer.concat(hashes);
+}
+
+/** Bencodes a real single-file `.torrent` for `payload`, announcing to `announce`. */
+export function makeTorrentFile(payload: Buffer, pieceLength: number, announce: string, name: string): TorrentFixture {
+  const info = { length: payload.length, name, 'piece length': pieceLength, pieces: pieceHashes(payload, pieceLength) };
+  return fixture(encode({ announce, info }), payload);
+}
+
+export interface MultiFileEntry {
+  /** Path below the torrent's root directory, `/`-separated. */
+  path: string;
+  content: Buffer;
+}
+
+/**
+ * Bencodes a real multi-file `.torrent` named `name` (the root directory).
+ * Pieces are hashed over every file's content joined in order.
+ */
+export function makeMultiFileTorrent(
+  files: MultiFileEntry[],
+  pieceLength: number,
+  announce: string,
+  name: string,
+): TorrentFixture & { payload: Buffer } {
+  const payload = Buffer.concat(files.map((f) => f.content));
+  const info = {
+    files: files.map((f) => ({ length: f.content.length, path: f.path.split('/') })),
+    name,
+    'piece length': pieceLength,
+    pieces: pieceHashes(payload, pieceLength),
+  };
+  return { ...fixture(encode({ announce, info }), payload), payload };
+}
+
+function fixture(file: Buffer, payload: Buffer): TorrentFixture {
   const meta = parseTorrent(file);
   return {
     file,

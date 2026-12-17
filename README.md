@@ -1,6 +1,6 @@
 # bittorrent-ts
 
-A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads **single-file** torrents from **HTTP(S) trackers**.
+A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents from **HTTP(S) trackers**.
 
 It parses the `.torrent` file and asks the tracker for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 5 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
 
@@ -43,7 +43,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 
 | Option | Default | Description |
 |---|---|---|
-| `<torrent-file>` | (required) | Path to a single-file `.torrent`. |
+| `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
 | `-p, --port <number>` | `6881` | Port reported to the tracker, an integer from 1 to 65535. The client doesn't accept incoming connections, so this value is informational. |
 | `-v, --verbose` | off | Print peer warnings to stderr: connection failures, timeouts, corrupt pieces. |
@@ -63,6 +63,21 @@ The file name comes from the torrent's `name` field, reduced to a plain file nam
 | `image.iso` (anything else) | exactly `image.iso`, creating parent directories if needed |
 
 While downloading, data goes to `<output>.part`. That file is renamed to the final name only after every piece has passed its SHA-1 check, so a file without the `.part` suffix is always complete. If a file already exists at the output path, it is overwritten when the download finishes.
+
+#### Multi-file torrents
+
+A multi-file torrent's `name` is a directory, and the files are saved inside it at the paths the torrent lists:
+
+| `--out` value | Saved to |
+|---|---|
+| (not given) | `./<torrent name>/` |
+| `downloads` or `downloads/` | `downloads/<torrent name>/`, creating `downloads/` if needed |
+
+Files download into `<torrent name>.part/`, which is renamed to `<torrent name>/` once every piece has been verified. Unlike a single file, an existing download is never overwritten: if `<torrent name>` already exists and is anything but an empty directory, the client stops before downloading. Remove it or choose another `--out`.
+
+The `.part/` directory holds a `.bittorrent-ts-partial` marker file. A later run deletes a leftover `.part/` directory only if the marker is there, so a folder of your own with that name is never removed. If the final rename fails, the verified files are kept in `.part/` and the error says where they are.
+
+File paths come from the `.torrent` file, so they are checked before anything is written. The client refuses a torrent with a path that is absolute, contains `..`, `.`, an empty part, a `/` or `\` inside a name, or control characters. It also refuses two files with the same path (ignoring case and Unicode normalization on macOS and Windows), and a path that is used both as a file and as a directory. On Windows it also refuses names that Windows treats specially: names with `:` or other reserved characters, names ending in `.` or a space, and device names such as `CON` or `NUL`. Empty files are created. Padding files (BEP 47) are not written.
 
 ### Examples
 
@@ -112,11 +127,11 @@ Peer failures are normal in a real swarm. Many peers are unreachable or slow, an
 
 ### Stopping a download
 
-Press **Ctrl+C** (or send `SIGTERM`). The client closes all peer connections, deletes the `.part` file, and exits:
+Press **Ctrl+C** (or send `SIGTERM`). The client closes all peer connections, deletes the `.part` file (or `.part/` directory), and exits:
 
 ```
 Received SIGINT, stopping (press Ctrl+C again to force)...
-Download interrupted; partial file removed.
+Download interrupted; partial download removed.
 ```
 
 Pressing Ctrl+C a second time exits immediately, without cleaning up. Downloads can't be resumed, so running the same command again starts from the beginning.
@@ -140,7 +155,11 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `Invalid port "<value>": must be an integer from 1 to 65535` | The `--port` value isn't a valid port. |
 | `"-out=<path>" was read as "-o ut=<path>"` | A long option was written with one dash. Use `--out=<path>` or `-o <path>` (likewise `--port`/`-p`). |
 | `Could not load torrent file "<path>": file not found` | The path is wrong. You may also see `is a directory` or `permission denied`. |
-| `Could not load torrent file "<path>": Multi-file torrents are not yet supported` | The torrent contains several files. Only single-file torrents work. |
+| `Could not load torrent file "<path>": Unsafe file path ...` or `Conflicting file paths: ...` | A multi-file torrent lists a path that could write outside its directory, or two paths that would collide. Nothing is downloaded. See [Multi-file torrents](#multi-file-torrents). |
+| `Could not load torrent file "<path>": BitTorrent v2 and hybrid torrents are not supported` | The torrent uses the v2 format (`meta version` 2), which this client can't read. |
+| `Output path "<path>" already exists and is not a directory` or `Output directory "<path>" already exists and is not empty` | A multi-file torrent is saved only into a new or empty directory. Remove what's there or choose another `--out`. |
+| `"<path>.part" already exists and was not created by this client` | Something of yours has the name the client uses for its partial download. Rename it or choose another `--out`. |
+| `Download complete, but it could not be moved to "<path>" ...` | Every piece was verified, but the final rename failed (for example, something was created at the output path meanwhile). The files are kept in the `.part` path the message names. |
 | `No HTTP(S) tracker found (UDP trackers are not supported)` | The torrent lists only UDP trackers, which this client can't use. |
 | `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. If it still fails, the tracker is probably overloaded or down; try again later. |
 | `Tracker returned no peers` | The tracker answered but knows no peers for this torrent. |
@@ -195,7 +214,8 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 
 ## Limitations
 
-- Single-file torrents only (multi-file torrents are rejected with a clear error).
+- Every file in a torrent is downloaded; you can't choose a subset.
+- BitTorrent v2 and hybrid torrents are rejected.
 - HTTP(S) trackers only. UDP trackers, DHT, and magnet links aren't supported. If `announce` is a UDP tracker, the client uses an HTTP(S) tracker from `announce-list` when there is one.
 - Download only: the client never uploads to peers.
 - No resuming. An interrupted download starts over.

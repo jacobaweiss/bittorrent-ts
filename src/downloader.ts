@@ -27,7 +27,8 @@ export const MAX_HASH_FAILURES_PER_PEER = 3;
 export type DownloadTorrent = Pick<
   TorrentMetadata,
   'infoHash' | 'length' | 'pieceLength' | 'pieceHashes'
->;
+> &
+  Partial<Pick<TorrentMetadata, 'files' | 'isMultiFile'>>;
 
 export interface DownloadProgress {
   completedPieces: number;
@@ -38,6 +39,7 @@ export interface DownloadProgress {
 }
 
 export interface DownloadOptions {
+  /** The output file, or the root directory for a multi-file torrent. */
   outputPath: string;
   peerId: Buffer;
   signal?: AbortSignal;
@@ -408,13 +410,14 @@ async function downloadPiece(
 }
 
 /**
- * Downloads a single-file torrent from `peers` into `options.outputPath`.
+ * Downloads a torrent from `peers` into `options.outputPath` (a file, or a
+ * directory for a multi-file torrent).
  *
  * Up to `maxConnections` peer workers run at once; when one exits, the next
  * unused peer is tried. Verified pieces are written by a single serialized
  * writer (the Go plan's `results` channel + main loop). Rejects if every peer
  * fails with pieces remaining, on a disk error, or when aborted; the partial
- * file is deleted in those cases.
+ * output is deleted in those cases.
  */
 export async function downloadTorrent(
   torrent: DownloadTorrent,
@@ -430,6 +433,7 @@ export async function downloadTorrent(
   const writer = await PieceWriter.open(options.outputPath, {
     totalLength: torrent.length,
     pieceLength: torrent.pieceLength,
+    ...(torrent.isMultiFile && torrent.files !== undefined && { files: torrent.files }),
     ...(options.usePartFile !== undefined && { usePartFile: options.usePartFile }),
   });
 

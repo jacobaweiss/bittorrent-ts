@@ -80,23 +80,79 @@ describe('torrent metadata parser', () => {
       ]);
     });
 
-    it('rejects multi-file torrents with a clear error', () => {
-      const rawTorrent = encode({
-        announce: 'http://tracker.example.com/announce',
-        info: {
-          name: 'multi-file-folder',
-          'piece length': 262144,
-          pieces: Buffer.alloc(20, 0xab),
-          files: [
-            { length: 100, path: ['a.txt'] },
-            { length: 200, path: ['sub', 'b.txt'] },
-          ],
-        },
+    describe('multi-file torrents', () => {
+      const multi = (info: Record<string, unknown> = {}) =>
+        encode({
+          announce: 'http://tracker.example.com/announce',
+          info: {
+            name: 'multi-file-folder',
+            'piece length': 256,
+            pieces: Buffer.alloc(40, 0xab), // 2 pieces for 300 bytes
+            files: [
+              { length: 100, path: ['a.txt'] },
+              { length: 0, path: ['empty'] },
+              { length: 200, path: ['sub', 'b.txt'] },
+            ],
+            ...info,
+          },
+        });
+
+      it('parses files with running offsets and a total length', () => {
+        const parsed = parseTorrent(multi());
+        expect(parsed.isMultiFile).toBe(true);
+        expect(parsed.name).toBe('multi-file-folder');
+        expect(parsed.length).toBe(300);
+        expect(parsed.files).toEqual([
+          { path: ['a.txt'], length: 100, offset: 0, padding: false },
+          { path: ['empty'], length: 0, offset: 100, padding: false },
+          { path: ['sub', 'b.txt'], length: 200, offset: 100, padding: false },
+        ]);
       });
 
-      expect(() => parseTorrent(rawTorrent)).toThrow(
-        'Multi-file torrents are not yet supported',
-      );
+      it('gives single-file torrents a one-entry file list', () => {
+        const parsed = parseTorrent(encode(makeValidTorrentDict()));
+        expect(parsed.isMultiFile).toBe(false);
+        expect(parsed.files).toEqual([{ path: ['ubuntu-mini.iso'], length: 700000, offset: 0, padding: false }]);
+      });
+
+      it('prefers path.utf-8 and name.utf-8, and marks BEP 47 padding files', () => {
+        const parsed = parseTorrent(
+          multi({
+            'name.utf-8': 'dossier-é',
+            pieces: Buffer.alloc(20, 0xab),
+            files: [
+              { length: 10, path: ['raw'], 'path.utf-8': ['café.txt'] },
+              { length: 6, path: ['.pad', '6'], attr: 'p' },
+            ],
+          }),
+        );
+        expect(parsed.name).toBe('dossier-é');
+        expect(parsed.files.map((f) => [f.path, f.padding])).toEqual([
+          [['café.txt'], false],
+          [['.pad', '6'], true],
+        ]);
+      });
+
+      it.each<[string, Record<string, unknown>, RegExp]>([
+        ['both length and files', { length: 300 }, /both "length" and "files"/],
+        ['an empty file list', { files: [] }, /info\.files.*must not be empty/],
+        ['a negative file length', { files: [{ length: -1, path: ['a'] }] }, /files\[0\]\.length/],
+        ['a missing path', { files: [{ length: 300 }] }, /files\[0\]\.path/],
+        ['an empty path', { files: [{ length: 300, path: [] }] }, /files\[0\]\.path/],
+        ['an empty path component', { files: [{ length: 300, path: ['a', ''] }] }, /files\[0\]\.path/],
+        ['only empty files', { files: [{ length: 0, path: ['a'] }] }, /total length must be positive/],
+        ['too few piece hashes', { pieces: Buffer.alloc(20) }, /has 1 hashes.*needs 2/],
+        ['too many piece hashes', { pieces: Buffer.alloc(60) }, /has 3 hashes.*needs 2/],
+        ['a v2 torrent', { 'meta version': 2 }, /v2 and hybrid torrents are not supported/],
+        ['a v2 file tree', { 'file tree': {} }, /v2 and hybrid torrents are not supported/],
+      ])('rejects %s', (_label, info, error) => {
+        expect(() => parseTorrent(multi(info))).toThrow(error);
+      });
+    });
+
+    it('rejects a single-file torrent whose piece count does not match its length', () => {
+      const raw = encode(makeValidTorrentDict({ info: { length: 2_000_000 } }));
+      expect(() => parseTorrent(raw)).toThrow(/needs 4/);
     });
 
     it('rejects invalid pieces length (not divisible by 20 or empty)', () => {

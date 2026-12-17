@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as path from 'path';
 import { parseArgs } from 'util';
 import { ClientEvent, downloadFromTorrentFile } from './client';
 import { DownloadProgress } from './downloader';
@@ -6,16 +7,17 @@ import { DEFAULT_PORT } from './tracker';
 
 export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
 
-Download a single-file torrent using HTTP(S) trackers.
+Download a single-file or multi-file torrent using HTTP(S) trackers.
 
 Options:
   -o, --out <path>     Output file, or an existing directory to save into
-                       (default: ./<torrent name>)
+                       (default: ./<torrent name>). A multi-file torrent is
+                       always saved in a <torrent name> directory inside it.
   -p, --port <number>  Port reported to the tracker (default: ${DEFAULT_PORT})
   -v, --verbose        Print peer warnings (failures, hash mismatches)
   -h, --help           Show this help
 
-Press Ctrl+C to stop; the partial file is removed.
+Press Ctrl+C to stop; the partial download is removed.
 `;
 
 export class UsageError extends Error {}
@@ -265,10 +267,12 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     switch (event.type) {
       case 'metadata': {
         const { torrent } = event;
+        const fileCount = torrent.files.filter((f) => !f.padding).length;
         io.stdout.write(
           `Torrent:   ${torrent.name}\n` +
             `Size:      ${formatBytes(torrent.length)} (${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)})\n` +
-            `Saving to: ${event.outputPath}\n`,
+            (torrent.isMultiFile ? `Files:     ${fileCount}\n` : '') +
+            `Saving to: ${event.outputPath}${torrent.isMultiFile ? path.sep : ''}\n`,
         );
         break;
       }
@@ -297,14 +301,14 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     display.finish();
     const seconds = Math.max(result.elapsedMs, 1) / 1000;
     io.stdout.write(
-      `Done: saved ${result.outputPath} (${formatBytes(result.totalBytes)}) ` +
+      `Done: saved ${result.outputPath}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
         `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed(result.totalBytes / seconds)}\n`,
     );
     return 0;
   } catch (err) {
     display.finish();
     if (interrupted) {
-      io.stderr.write('Download interrupted; partial file removed.\n');
+      io.stderr.write('Download interrupted; partial download removed.\n');
       return SIGNAL_EXIT_CODES[interrupted] ?? 1;
     }
     io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
