@@ -1,15 +1,25 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { DownloadProgress, DownloadResult, downloadTorrent } from './downloader';
+import { Announcer } from './announcer';
+import { DEFAULT_LOW_PEER_THRESHOLD, DownloadProgress, DownloadResult, downloadTorrent } from './downloader';
 import { validateFilePaths } from './file-layout';
+import { PeerPool, PeerPoolOptions } from './peer-pool';
 import { parseTorrentFile, TorrentMetadata } from './torrent';
-import { DEFAULT_PORT, generatePeerId, requestPeers } from './tracker';
+import { DEFAULT_PORT, generatePeerId, PeerAddress } from './tracker';
+
+/** Download progress plus, while no peer is connected, when the next tracker announce is due. */
+export interface ClientProgress extends DownloadProgress {
+  nextAnnounceInMs?: number;
+}
 
 export type ClientEvent =
   | { type: 'metadata'; torrent: TorrentMetadata; outputPath: string }
   | { type: 'peers'; count: number }
-  | { type: 'progress'; progress: DownloadProgress }
+  | { type: 'progress'; progress: ClientProgress }
   | { type: 'log'; message: string };
+
+/** How often progress is re-emitted while nothing else changes (e.g. waiting for peers). */
+const PROGRESS_TICK_MS = 1000;
 
 export interface ClientOptions {
   /**
@@ -23,6 +33,16 @@ export interface ClientOptions {
   signal?: AbortSignal;
   onEvent?: (event: ClientEvent) => void;
   trackerTimeoutMs?: number;
+  /** Retries for the first tracker announce (tracker defaults when omitted). */
+  trackerRetryDelaysMs?: readonly number[];
+  /** Never announce more often than this. Default 30 s. */
+  minAnnounceGapMs?: number;
+  /** Retry delay for a tracker that fails mid-download (doubles each time). Default 30 s. */
+  trackerFailureBackoffMs?: number;
+  /** Fail after this long with no connected peer. Default 5 minutes. */
+  peerTimeoutMs?: number;
+  /** Reconnect backoff for peers that disconnect. */
+  reconnect?: Omit<PeerPoolOptions, 'now'>;
   maxConnections?: number;
   /** Working directory used to resolve relative paths. Default `process.cwd()`. */
   cwd?: string;
@@ -110,23 +130,69 @@ export async function downloadFromTorrentFile(
   emit({ type: 'metadata', torrent, outputPath });
 
   const peerId = generatePeerId();
-  const { peers } = await requestPeers(torrent, peerId, options.port ?? DEFAULT_PORT, {
-    ...(options.signal !== undefined && { signal: options.signal }),
-    ...(options.trackerTimeoutMs !== undefined && { timeoutMs: options.trackerTimeoutMs }),
-  });
-  emit({ type: 'peers', count: peers.length });
-  if (peers.length === 0) {
-    throw new Error('Tracker returned no peers');
-  }
+  const port = options.port ?? DEFAULT_PORT;
+  // A tracker may list us back to ourselves; skip our own address on loopback.
+  const notSelf = (peers: PeerAddress[]): PeerAddress[] =>
+    peers.filter((p) => !(p.port === port && /^(127\.|::1$|localhost$)/.test(p.ip)));
 
-  const result = await downloadTorrent(torrent, peers, {
-    outputPath,
-    peerId,
-    onProgress: (progress) => emit({ type: 'progress', progress }),
+  const pool = new PeerPool(options.reconnect);
+  let verifiedBytes = 0;
+  let activePeers = 0;
+  const announcer = new Announcer(torrent, peerId, {
+    port,
+    stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
+    onPeers: (peers, url) => {
+      const added = pool.add(notSelf(peers));
+      emit({ type: 'log', message: `Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)` });
+    },
+    wantMorePeers: () => activePeers < DEFAULT_LOW_PEER_THRESHOLD,
     log: (message) => emit({ type: 'log', message }),
-    ...(options.signal !== undefined && { signal: options.signal }),
-    ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
+    ...(options.trackerTimeoutMs !== undefined && { timeoutMs: options.trackerTimeoutMs }),
+    ...(options.trackerRetryDelaysMs !== undefined && { firstRetryDelaysMs: options.trackerRetryDelaysMs }),
+    ...(options.minAnnounceGapMs !== undefined && { minAnnounceGapMs: options.minAnnounceGapMs }),
+    ...(options.trackerFailureBackoffMs !== undefined && { failureBackoffMs: options.trackerFailureBackoffMs }),
   });
 
-  return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
+  let completed = false;
+  let tick: NodeJS.Timeout | undefined;
+  try {
+    const peers = notSelf(await announcer.start(options.signal));
+    emit({ type: 'peers', count: peers.length });
+    if (peers.length === 0) {
+      throw new Error('Tracker returned no peers');
+    }
+
+    let latest: DownloadProgress | undefined;
+    const emitProgress = (): void => {
+      if (!latest) return;
+      const next = latest.activePeers === 0 ? announcer.nextAnnounceAt() : undefined;
+      emit({
+        type: 'progress',
+        progress: next === undefined ? latest : { ...latest, nextAnnounceInMs: Math.max(0, next - Date.now()) },
+      });
+    };
+    tick = setInterval(emitProgress, PROGRESS_TICK_MS);
+
+    const result = await downloadTorrent(torrent, peers, {
+      outputPath,
+      peerId,
+      pool,
+      onPeersLow: () => announcer.requestMorePeers(),
+      onProgress: (progress) => {
+        latest = progress;
+        verifiedBytes = progress.downloadedBytes;
+        activePeers = progress.activePeers;
+        emitProgress();
+      },
+      log: (message) => emit({ type: 'log', message }),
+      ...(options.signal !== undefined && { signal: options.signal }),
+      ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
+      ...(options.peerTimeoutMs !== undefined && { peerTimeoutMs: options.peerTimeoutMs }),
+    });
+    completed = true;
+    return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
+  } finally {
+    clearInterval(tick);
+    await announcer.stop(completed ? 'completed' : 'stopped');
+  }
 }

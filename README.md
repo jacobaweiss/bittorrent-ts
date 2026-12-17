@@ -46,6 +46,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
 | `-p, --port <number>` | `6881` | Port reported to the tracker, an integer from 1 to 65535. The client doesn't accept incoming connections, so this value is informational. |
+| `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
 | `-v, --verbose` | off | Print peer warnings to stderr: connection failures, timeouts, corrupt pieces. |
 | `-h, --help` | | Print usage and exit. |
 
@@ -100,7 +101,7 @@ bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent > download.log 2>&1
 
 ### What you'll see
 
-The CLI first prints the torrent details and how many peers the tracker returned, then a progress line, then a summary:
+The CLI first prints the torrent details and how many peers the trackers returned, then a progress line, then a summary:
 
 ```
 Torrent:   demo.iso
@@ -115,6 +116,18 @@ The progress line shows a bar, the percentage, bytes done out of the total, the 
 
 - **In a terminal,** the line redraws in place every 500 ms.
 - **When output is redirected** to a file or pipe, a new line is printed every 5 seconds, so logs stay readable.
+
+While no peer is connected, the peer count is replaced by when the client will next ask the trackers for peers, for example `waiting for peers (next announce in 0:42)`.
+
+### How the client finds peers
+
+The client announces to **every** HTTP(S) tracker in the torrent at once and merges their peer lists, including IPv6 peers. After that:
+
+- **Re-announces:** each tracker is asked again on the `interval` it asked for, and never more often than its `min interval` or every 30 seconds. Announces report how much has been downloaded and how much is left. The tracker hears `started` first, `completed` when the download finishes, and `stopped` if you interrupt it. The last announce is best effort and never delays exit by more than 1.5 seconds.
+- **Short of peers:** when fewer than 5 peers are connected, the client announces early, as soon as the tracker allows. While it's still short, it keeps announcing early with a doubling gap (30 s, 60 s, 120 s, ...) up to the tracker's interval.
+- **Reconnects:** a peer that drops the connection is tried again after 15 s, then 30 s, 60 s, ... up to 5 minutes. After 5 failures in a row it's dropped until a tracker lists it again. A peer that sends corrupt data is never retried.
+- **Tracker failures** after the first announce are warnings (shown with `-v`). The tracker is retried after 30 s, then 60 s, 120 s, ... up to 5 minutes, and the download carries on with the peers it has.
+- **Giving up:** the download fails only after `--peer-timeout` (5 minutes by default) with no connected peer.
 
 With `-v`, warnings go to stderr as they happen, for example:
 
@@ -163,7 +176,7 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `No HTTP(S) tracker found (UDP trackers are not supported)` | The torrent lists only UDP trackers, which this client can't use. |
 | `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. If it still fails, the tracker is probably overloaded or down; try again later. |
 | `Tracker returned no peers` | The tracker answered but knows no peers for this torrent. |
-| `All peers disconnected with N of M pieces remaining` | Every peer failed before the download finished. The last few peer errors are listed; run with `-v` to see them all. The tracker is only asked once, so running the command again fetches a fresh peer list. |
+| `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-v` to see them all, along with what each tracker returned. The trackers may simply have no reachable peers: some, like Ubuntu's, return only one peer, and other clients find the rest through DHT and peer exchange, which this client doesn't have yet. |
 
 ## Development
 
@@ -219,5 +232,5 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - HTTP(S) trackers only. UDP trackers, DHT, and magnet links aren't supported. If `announce` is a UDP tracker, the client uses an HTTP(S) tracker from `announce-list` when there is one.
 - Download only: the client never uploads to peers.
 - No resuming. An interrupted download starts over.
-- The tracker is contacted once. If every returned peer fails, the download stops instead of asking the tracker again.
+- Peers come only from HTTP(S) trackers. Torrents whose trackers return few peers (Ubuntu's returns one) download slowly or not at all, because there's no DHT or peer exchange yet.
 - An unchoked peer that has nothing we still need keeps its connection slot. No keep-alives are sent, so idle peers may disconnect.

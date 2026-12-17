@@ -13,6 +13,14 @@ import { DownloadProgress } from '../src/downloader';
 import { captureIO } from './helpers/io';
 
 describe('parseCliArgs', () => {
+  it('parses --peer-timeout in seconds and rejects bad values', () => {
+    expect(parseCliArgs(['f.torrent', '--peer-timeout', '90'])).toMatchObject({ peerTimeout: 90 });
+    expect(parseCliArgs(['f.torrent', '--peer-timeout=1'])).toMatchObject({ peerTimeout: 1 });
+    for (const bad of ['0', '-5', '1.5', 'soon', '']) {
+      expect(() => parseCliArgs(['f.torrent', `--peer-timeout=${bad}`])).toThrow(/Invalid peer timeout/);
+    }
+  });
+
   it('parses a torrent path with defaults', () => {
     expect(parseCliArgs(['file.torrent'])).toEqual({
       help: false,
@@ -95,6 +103,15 @@ describe('formatting', () => {
       '[#####...............]  25.0%  1.0 MiB / 4.0 MiB  1.0 MiB/s  ETA 0:03  3 peers',
     );
     expect(formatProgressLine({ ...progress, activePeers: 1 }, 0)).toContain('ETA --:--  1 peer');
+  });
+
+  it('says when it is waiting for peers and when the next announce is due', () => {
+    const waiting = { completedPieces: 0, totalPieces: 4, downloadedBytes: 0, totalBytes: 4096, activePeers: 0 };
+    expect(formatProgressLine({ ...waiting, nextAnnounceInMs: 42_000 }, 0)).toMatch(
+      /ETA --:--  waiting for peers \(next announce in 0:42\)$/,
+    );
+    expect(formatProgressLine(waiting, 0)).toMatch(/0 peers$/); // nothing scheduled: plain count
+    expect(formatProgressLine({ ...waiting, activePeers: 2, nextAnnounceInMs: 5000 }, 0)).toMatch(/2 peers$/);
   });
 });
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import * as path from 'path';
 import { parseArgs } from 'util';
-import { ClientEvent, downloadFromTorrentFile } from './client';
-import { DownloadProgress } from './downloader';
+import { ClientEvent, ClientProgress, downloadFromTorrentFile } from './client';
+import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { DEFAULT_PORT } from './tracker';
 
 export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
@@ -14,6 +14,8 @@ Options:
                        (default: ./<torrent name>). A multi-file torrent is
                        always saved in a <torrent name> directory inside it.
   -p, --port <number>  Port reported to the tracker (default: ${DEFAULT_PORT})
+  --peer-timeout <s>   Give up after this many seconds with no connected peer
+                       (default: ${DEFAULT_PEER_TIMEOUT_MS / 1000})
   -v, --verbose        Print peer warnings (failures, hash mismatches)
   -h, --help           Show this help
 
@@ -28,6 +30,8 @@ export interface CliArgs {
   torrentPath?: string;
   out?: string;
   port: number;
+  /** Seconds; undefined means the default. */
+  peerTimeout?: number;
 }
 
 /** Parses command-line arguments (without the `node script` prefix). */
@@ -42,6 +46,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       options: {
         out: { type: 'string', short: 'o' },
         port: { type: 'string', short: 'p' },
+        'peer-timeout': { type: 'string' },
         verbose: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -77,6 +82,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
       throw new UsageError(`Invalid port "${values.port}": must be an integer from 1 to 65535`);
     }
   }
+  let peerTimeout: number | undefined;
+  const rawTimeout = values['peer-timeout'];
+  if (rawTimeout !== undefined) {
+    peerTimeout = Number(rawTimeout);
+    if (!/^\d+$/.test(rawTimeout) || peerTimeout < 1) {
+      throw new UsageError(`Invalid peer timeout "${rawTimeout}": must be a whole number of seconds, at least 1`);
+    }
+  }
   if (help) {
     return { help, verbose, port };
   }
@@ -95,6 +108,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port,
     torrentPath: positionals[0] as string,
     ...(values.out !== undefined && { out: values.out }),
+    ...(peerTimeout !== undefined && { peerTimeout }),
   };
 }
 
@@ -127,13 +141,16 @@ export function formatSpeed(bytesPerSecond: number): string {
 const BAR_WIDTH = 20;
 
 /** One progress line, e.g. `[#####...] 45.2%  12.3 MiB / 27.2 MiB  1.2 MiB/s  ETA 0:12  6 peers`. */
-export function formatProgressLine(progress: DownloadProgress, bytesPerSecond: number): string {
+export function formatProgressLine(progress: ClientProgress, bytesPerSecond: number): string {
   const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
   const filled = Math.round(fraction * BAR_WIDTH);
   const bar = `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`;
   const remaining = progress.totalBytes - progress.downloadedBytes;
   const eta = bytesPerSecond > 0 ? formatDuration((remaining / bytesPerSecond) * 1000) : '--:--';
-  const peers = `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
+  const peers =
+    progress.activePeers === 0 && progress.nextAnnounceInMs !== undefined
+      ? `waiting for peers (next announce in ${formatDuration(progress.nextAnnounceInMs)})`
+      : `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
   return (
     `${bar} ${(fraction * 100).toFixed(1).padStart(5)}%  ` +
     `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
@@ -157,7 +174,7 @@ export class ProgressDisplay {
   private readonly samples: Array<{ time: number; bytes: number }> = [];
   private lastRender = -Infinity;
   private lineOpen = false;
-  private latest: DownloadProgress | undefined;
+  private latest: ClientProgress | undefined;
   /** Whether `latest` has changed since it was last rendered. */
   private dirty = false;
   private readonly intervalMs: number;
@@ -168,7 +185,7 @@ export class ProgressDisplay {
     this.now = options.now ?? Date.now;
   }
 
-  update(progress: DownloadProgress): void {
+  update(progress: ClientProgress): void {
     const time = this.now();
     this.latest = progress;
     this.dirty = true;
@@ -295,6 +312,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     const result = await downloadFromTorrentFile(args.torrentPath, {
       port: args.port,
       signal: controller.signal,
+      ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
       onEvent,
       ...(args.out !== undefined && { out: args.out }),
     });

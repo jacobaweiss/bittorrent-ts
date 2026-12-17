@@ -1,12 +1,14 @@
 import * as crypto from 'crypto';
 import { setTimeout as sleep } from 'timers/promises';
-import { asDict, asList, asNumber, asString, decode } from './bencode';
+import { asBuffer, asDict, asList, asNumber, asString, decode } from './bencode';
 import { TorrentMetadata } from './torrent';
 
 export const PEER_ID_LENGTH = 20;
 export const INFO_HASH_LENGTH = 20;
 export const DEFAULT_PEER_ID_PREFIX = '-BT0001-';
 export const DEFAULT_PORT = 6881;
+
+export type AnnounceEvent = 'started' | 'completed' | 'stopped';
 
 export interface BuildTrackerUrlOptions {
   port?: number;
@@ -15,6 +17,12 @@ export interface BuildTrackerUrlOptions {
   left?: number;
   compact?: boolean | 0 | 1;
   announceUrl?: string;
+  /** `started` on the first announce, `completed`/`stopped` at the end; omitted for regular announces. */
+  event?: AnnounceEvent;
+  /** How many peers to ask for. Omitted when undefined. */
+  numwant?: number;
+  /** Echoed back to a tracker that sent a `tracker id`. */
+  trackerId?: string;
 }
 
 /**
@@ -119,7 +127,7 @@ export function buildTrackerUrl(
           : 0
         : options.compact;
 
-  const queryParams = [
+  const params = [
     `info_hash=${percentEncodeBuffer(torrent.infoHash)}`,
     `peer_id=${percentEncodeBuffer(peerId)}`,
     `port=${port}`,
@@ -127,7 +135,18 @@ export function buildTrackerUrl(
     `downloaded=${downloaded}`,
     `left=${left}`,
     `compact=${compactValue}`,
-  ].join('&');
+  ];
+  if (options.numwant !== undefined) {
+    assertNonNegativeInteger(options.numwant, 'numwant');
+    params.push(`numwant=${options.numwant}`);
+  }
+  if (options.event !== undefined) {
+    params.push(`event=${options.event}`);
+  }
+  if (options.trackerId !== undefined) {
+    params.push(`trackerid=${percentEncodeBuffer(Buffer.from(options.trackerId, 'latin1'))}`);
+  }
+  const queryParams = params.join('&');
 
   const hashIndex = baseUrl.indexOf('#');
   const urlWithoutFragment =
@@ -161,18 +180,98 @@ export const DEFAULT_TRACKER_TIMEOUT_MS = 15_000;
  */
 export const DEFAULT_TRACKER_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
 export const DEFAULT_ANNOUNCE_INTERVAL = 1800;
+/** Peers to ask each tracker for. */
+export const DEFAULT_NUMWANT = 50;
+/** Trackers announced to at the same time. */
+export const MAX_CONCURRENT_ANNOUNCES = 8;
 /** Generous cap: even 10k compact peers is only ~60 KB. */
 export const MAX_TRACKER_RESPONSE_BYTES = 1024 * 1024;
 const COMPACT_PEER_LENGTH = 6;
+const COMPACT_PEER6_LENGTH = 18;
 
 export interface PeerAddress {
+  /** IPv4 dotted quad, IPv6 address (no brackets), or a host name from a dictionary peer list. */
   ip: string;
   port: number;
 }
 
 export interface TrackerResponse {
   interval: number;
+  /** The tracker's `min interval` in seconds: never announce more often than this. */
+  minInterval?: number;
+  /** Echo back as `trackerid` on later announces. */
+  trackerId?: string;
+  /** A `warning message` the tracker sent alongside a successful response. */
+  warning?: string;
   peers: PeerAddress[];
+}
+
+/** `ip:port`, or `[ip]:port` for IPv6: a display label and a de-duplication key. */
+export function formatPeer(peer: PeerAddress): string {
+  return peer.ip.includes(':') ? `[${peer.ip}]:${peer.port}` : `${peer.ip}:${peer.port}`;
+}
+
+/** Formats 16 bytes as an IPv6 address (RFC 5952: lowercase, longest zero run as `::`). */
+function formatIPv6(bytes: Buffer): string {
+  const groups: number[] = [];
+  for (let i = 0; i < 16; i += 2) {
+    groups.push(bytes.readUInt16BE(i));
+  }
+  let bestStart = -1;
+  let bestLength = 1; // only compress runs of 2+ groups
+  for (let i = 0; i < 8; ) {
+    if (groups[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && groups[j] === 0) j += 1;
+    if (j - i > bestLength) {
+      bestStart = i;
+      bestLength = j - i;
+    }
+    i = j;
+  }
+  const hex = groups.map((g) => g.toString(16));
+  if (bestStart === -1) {
+    return hex.join(':');
+  }
+  return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLength).join(':')}`;
+}
+
+/** Rewrites an IPv4-mapped IPv6 address (`::ffff:1.2.3.4`) to plain IPv4; other values are unchanged. */
+export function normalizePeerIp(ip: string): string {
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (dotted) {
+    return dotted[1] as string;
+  }
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+  if (hex) {
+    const hi = parseInt(hex[1] as string, 16);
+    const lo = parseInt(hex[2] as string, 16);
+    return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  }
+  return ip.toLowerCase();
+}
+
+/**
+ * Whether a peer address could be a real remote peer: rejects port 0, the
+ * unspecified address, broadcast, and multicast.
+ */
+export function isConnectablePeer(peer: PeerAddress): boolean {
+  if (!Number.isInteger(peer.port) || peer.port < 1 || peer.port > 65535) {
+    return false;
+  }
+  const ip = peer.ip;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const first = Number(v4[1]);
+    return first !== 0 && !(first >= 224 && first <= 239) && ip !== '255.255.255.255';
+  }
+  if (ip.includes(':')) {
+    return ip !== '::' && !/^ff[0-9a-f]{2}:/i.test(ip);
+  }
+  return ip.length > 0; // a host name
 }
 
 export interface RequestPeersOptions {
@@ -251,6 +350,25 @@ export function parseCompactPeers(peers: Buffer): PeerAddress[] {
   return result;
 }
 
+/**
+ * Decodes a compact IPv6 peer list (`peers6`): every 18 bytes is a 16-byte
+ * address followed by a 2-byte big-endian port. IPv4-mapped addresses come
+ * back as plain IPv4.
+ */
+export function parseCompactPeers6(peers: Buffer): PeerAddress[] {
+  if (peers.length % COMPACT_PEER6_LENGTH !== 0) {
+    throw new Error(
+      `Invalid compact "peers6": byte length ${peers.length} is not a multiple of ${COMPACT_PEER6_LENGTH}`,
+    );
+  }
+  const result: PeerAddress[] = [];
+  for (let offset = 0; offset < peers.length; offset += COMPACT_PEER6_LENGTH) {
+    const ip = normalizePeerIp(formatIPv6(peers.subarray(offset, offset + 16)));
+    result.push({ ip, port: peers.readUInt16BE(offset + 16) });
+  }
+  return result;
+}
+
 function parseDictionaryPeers(peers: unknown[]): PeerAddress[] {
   return peers.map((entry, idx) => {
     const dict = asDict(entry, `peers[${idx}]`);
@@ -262,7 +380,7 @@ function parseDictionaryPeers(peers: unknown[]): PeerAddress[] {
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
       throw new Error(`Invalid "peers[${idx}].port": ${port}`);
     }
-    return { ip, port };
+    return { ip: normalizePeerIp(ip), port };
   });
 }
 
@@ -299,25 +417,44 @@ export function parseTrackerResponse(body: Buffer): TrackerResponse {
   }
 
   const rawPeers = response['peers'];
-  if (rawPeers === undefined) {
+  const rawPeers6 = response['peers6'];
+  if (rawPeers === undefined && rawPeers6 === undefined) {
     throw new Error('Missing required field "peers" in tracker response');
   }
-  const parsed = Buffer.isBuffer(rawPeers)
-    ? parseCompactPeers(rawPeers)
-    : parseDictionaryPeers(asList(rawPeers, 'peers'));
+  const parsed: PeerAddress[] = [];
+  if (rawPeers !== undefined) {
+    parsed.push(
+      ...(Buffer.isBuffer(rawPeers) ? parseCompactPeers(rawPeers) : parseDictionaryPeers(asList(rawPeers, 'peers'))),
+    );
+  }
+  if (rawPeers6 !== undefined) {
+    parsed.push(...parseCompactPeers6(asBuffer(rawPeers6, 'peers6')));
+  }
 
-  // Drop unconnectable entries (port 0) and duplicates.
+  // Drop unconnectable entries (port 0, multicast, ...) and duplicates.
   const seen = new Set<string>();
   const peers = parsed.filter((peer) => {
-    const key = `${peer.ip}:${peer.port}`;
-    if (peer.port === 0 || seen.has(key)) {
+    const key = formatPeer(peer);
+    if (!isConnectablePeer(peer) || seen.has(key)) {
       return false;
     }
     seen.add(key);
     return true;
   });
 
-  return { interval, peers };
+  const result: TrackerResponse = { interval, peers };
+  // Optional fields are informational: ignore malformed values rather than reject the peers.
+  const minInterval = response['min interval'];
+  if (typeof minInterval === 'number' && Number.isInteger(minInterval) && minInterval > 0) {
+    result.minInterval = minInterval;
+  }
+  if (Buffer.isBuffer(response['tracker id']) && response['tracker id'].length > 0) {
+    result.trackerId = response['tracker id'].toString('latin1');
+  }
+  if (Buffer.isBuffer(response['warning message'])) {
+    result.warning = response['warning message'].toString('utf8');
+  }
+  return result;
 }
 
 interface ErrorLike {
@@ -406,54 +543,147 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<Buffer>
   return Buffer.concat(chunks, total);
 }
 
+export interface AnnounceOptions extends RequestPeersOptions {
+  uploaded?: number;
+  downloaded?: number;
+  left?: number;
+  event?: AnnounceEvent;
+  /** Default `DEFAULT_NUMWANT`. */
+  numwant?: number;
+  trackerId?: string;
+}
+
 /**
- * Announces to the torrent's HTTP(S) tracker(s) and returns the peer list.
- * Trackers are tried in the order given by `selectTrackerUrls`; the first
- * successful response wins. A tracker that fails temporarily (HTTP 5xx/429,
- * timeout, network error) is retried after each of `retryDelaysMs`; permanent
- * failures (a `failure reason`, other 4xx, malformed responses) move straight
- * on to the next tracker. Throws if no HTTP(S) tracker exists or all fail.
+ * Announces to one tracker URL. A temporary failure (HTTP 5xx/429, timeout,
+ * network error) is retried after each of `retryDelaysMs`; permanent failures
+ * (a `failure reason`, other 4xx, malformed responses) throw straight away.
+ * The error message says how many attempts were made.
+ */
+export async function announce(
+  torrent: Pick<TorrentMetadata, 'infoHash' | 'length'>,
+  peerId: Buffer,
+  trackerUrl: string,
+  port: number = DEFAULT_PORT,
+  options: AnnounceOptions = {},
+): Promise<TrackerResponse> {
+  // Validates infoHash/peerId/port; invalid inputs throw immediately.
+  const url = buildTrackerUrl({ ...torrent, announce: trackerUrl }, peerId, {
+    port,
+    numwant: options.numwant ?? DEFAULT_NUMWANT,
+    ...(options.uploaded !== undefined && { uploaded: options.uploaded }),
+    ...(options.downloaded !== undefined && { downloaded: options.downloaded }),
+    ...(options.left !== undefined && { left: options.left }),
+    ...(options.event !== undefined && { event: options.event }),
+    ...(options.trackerId !== undefined && { trackerId: options.trackerId }),
+  });
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_TRACKER_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await announceToTracker(url, timeoutMs, options.signal);
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw new Error('Tracker request aborted');
+      }
+      const delay = retryDelays[attempt];
+      const retryable = err instanceof TrackerRequestError && err.retryable;
+      if (!retryable || delay === undefined) {
+        const attempts = attempt > 0 ? ` (after ${attempt + 1} attempts)` : '';
+        throw new Error(`${errorMessage(err)}${attempts}`);
+      }
+      try {
+        await sleep(delay, undefined, options.signal ? { signal: options.signal } : {});
+      } catch {
+        throw new Error('Tracker request aborted');
+      }
+    }
+  }
+}
+
+/** Runs `fn` over `items` with at most `limit` running at once, keeping result order. */
+export async function mapWithLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const run = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next;
+      next += 1;
+      results[i] = await fn(items[i] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+}
+
+/** The outcome of announcing to one tracker. */
+export type TrackerResult = { url: string; response: TrackerResponse } | { url: string; error: string };
+
+/**
+ * Announces to every HTTP(S) tracker the torrent lists (`selectTrackerUrls`),
+ * up to `MAX_CONCURRENT_ANNOUNCES` at once, and returns each one's outcome
+ * in that order. Throws only if no HTTP(S) tracker exists.
+ */
+export async function announceToAll(
+  torrent: TrackerTorrent,
+  peerId: Buffer,
+  port: number = DEFAULT_PORT,
+  options: AnnounceOptions = {},
+): Promise<TrackerResult[]> {
+  const trackerUrls = selectTrackerUrls(torrent);
+  if (trackerUrls.length === 0) {
+    throw new Error('No HTTP(S) tracker found (UDP trackers are not supported)');
+  }
+  return mapWithLimit(trackerUrls, MAX_CONCURRENT_ANNOUNCES, async (url): Promise<TrackerResult> => {
+    try {
+      return { url, response: await announce(torrent, peerId, url, port, options) };
+    } catch (err) {
+      return { url, error: errorMessage(err) };
+    }
+  });
+}
+
+/** Merges peers from several responses, de-duplicated, in response order. */
+export function mergePeers(lists: readonly PeerAddress[][]): PeerAddress[] {
+  const seen = new Set<string>();
+  const merged: PeerAddress[] = [];
+  for (const peer of lists.flat()) {
+    const key = formatPeer(peer);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(peer);
+    }
+  }
+  return merged;
+}
+
+/** Combines per-tracker failures into the error thrown when every tracker failed. */
+export function allTrackersFailedError(results: readonly TrackerResult[]): Error {
+  const lines = results.map((r) => ('error' in r ? `${r.url}: ${r.error}` : `${r.url}: ok`));
+  return new Error(`All trackers failed:\n  ${lines.join('\n  ')}`);
+}
+
+/**
+ * Announces to every HTTP(S) tracker and returns their peers merged and
+ * de-duplicated, with the shortest `interval`. Succeeds if at least one
+ * tracker answers; throws with every tracker's error if all fail (or if the
+ * torrent has no HTTP(S) tracker).
  */
 export async function requestPeers(
   torrent: TrackerTorrent,
   peerId: Buffer,
   port: number = DEFAULT_PORT,
-  options: RequestPeersOptions = {},
+  options: AnnounceOptions = {},
 ): Promise<TrackerResponse> {
-  const trackerUrls = selectTrackerUrls(torrent);
-  if (trackerUrls.length === 0) {
-    throw new Error('No HTTP(S) tracker found (UDP trackers are not supported)');
+  const results = await announceToAll(torrent, peerId, port, options);
+  if (options.signal?.aborted) {
+    throw new Error('Tracker request aborted');
   }
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
-  const retryDelays = options.retryDelaysMs ?? DEFAULT_TRACKER_RETRY_DELAYS_MS;
-  const failures: string[] = [];
-
-  for (const trackerUrl of trackerUrls) {
-    // Validates infoHash/peerId/port; invalid inputs throw immediately.
-    const url = buildTrackerUrl(torrent, peerId, { port, announceUrl: trackerUrl });
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await announceToTracker(url, timeoutMs, options.signal);
-      } catch (err) {
-        if (options.signal?.aborted) {
-          throw new Error('Tracker request aborted');
-        }
-        const delay = retryDelays[attempt];
-        const retryable = err instanceof TrackerRequestError && err.retryable;
-        if (!retryable || delay === undefined) {
-          const attempts = attempt > 0 ? ` (after ${attempt + 1} attempts)` : '';
-          failures.push(`${trackerUrl}: ${errorMessage(err)}${attempts}`);
-          break;
-        }
-        try {
-          await sleep(delay, undefined, options.signal ? { signal: options.signal } : {});
-        } catch {
-          throw new Error('Tracker request aborted');
-        }
-      }
-    }
+  const responses = results.flatMap((r) => ('response' in r ? [r.response] : []));
+  if (responses.length === 0) {
+    throw allTrackersFailedError(results);
   }
-
-  throw new Error(`All trackers failed:\n  ${failures.join('\n  ')}`);
+  return {
+    interval: Math.min(...responses.map((r) => r.interval)),
+    peers: mergePeers(responses.map((r) => r.peers)),
+  };
 }

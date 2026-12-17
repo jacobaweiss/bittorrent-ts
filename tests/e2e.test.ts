@@ -14,7 +14,14 @@ import { PeerAddress, percentEncodeBuffer } from '../src/tracker';
 import { captureIO } from './helpers/io';
 import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
 import { encode } from '../src/bencode';
-import { makeMultiFileTorrent, makeTorrentFile, MultiFileEntry, MockTracker, startMockTracker } from './helpers/swarm';
+import {
+  makeMultiFileTorrent,
+  makeTorrentFile,
+  MockTracker,
+  MockTrackerOptions,
+  MultiFileEntry,
+  startMockTracker,
+} from './helpers/swarm';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'cli.ts');
@@ -61,7 +68,7 @@ describe('end-to-end', () => {
    */
   async function setupSwarm(
     peerOptions: MockPeerOptions[],
-    trackerOptions: { failureReason?: string } = {},
+    trackerOptions: MockTrackerOptions = {},
   ): Promise<{ torrentPath: string; payload: Buffer; tracker: MockTracker; peers: MockPeer[]; infoHash: Buffer }> {
     const payload = deterministicPayload(LENGTH, 'e2e');
     const addresses: PeerAddress[] = [];
@@ -167,10 +174,11 @@ describe('end-to-end', () => {
     expect(io.out()).toContain('Tracker returned 3 peers');
     expect(io.out()).toMatch(new RegExp(`Done: saved .*${TORRENT_NAME} \\(97\\.7 KiB\\) in \\d+:\\d\\d, average`));
 
-    // The announce carried the real info_hash and the torrent's size.
-    expect(tracker.requests).toHaveLength(1);
+    // The first announce carried the real info_hash and the torrent's size; the last reported completion.
+    expect(tracker.requests).toHaveLength(2);
     expect(tracker.requests[0]).toContain(`info_hash=${percentEncodeBuffer(infoHash)}`);
-    expect(tracker.requests[0]).toContain('&port=6881&uploaded=0&downloaded=0&left=100000&compact=1');
+    expect(tracker.requests[0]).toContain('&port=6881&uploaded=0&downloaded=0&left=100000&compact=1&numwant=50&event=started');
+    expect(tracker.requests[1]).toContain('&downloaded=100000&left=0&compact=1&numwant=50&event=completed');
 
     // Pieces came from both partial peers.
     expect(peers[0]?.stats.blocksServed).toBeGreaterThan(0);
@@ -271,7 +279,7 @@ describe('end-to-end', () => {
   }, 20_000);
 
   it('stops cleanly on Ctrl+C (SIGINT), exits 130, and removes the partial file', async () => {
-    const { torrentPath, peers } = await setupSwarm([{ stall: true }]);
+    const { torrentPath, peers, tracker } = await setupSwarm([{ stall: true }]);
 
     const { child, result, output } = runCli([torrentPath]);
     await waitFor(() => output().includes('Tracker returned 1 peer') && (peers[0]?.stats.requests ?? 0) > 0);
@@ -283,8 +291,21 @@ describe('end-to-end', () => {
     expect(Date.now() - signalledAt).toBeLessThan(3000); // no hanging sockets or timers
     expect(stderr).toContain('Received SIGINT, stopping');
     expect(stderr).toContain('Download interrupted; partial download removed.');
+    expect(tracker.requests.at(-1)).toContain('&event=stopped');
     expect(await exists(path.join(dir, TORRENT_NAME))).toBe(false);
     expect(await exists(path.join(dir, TORRENT_NAME + PART_SUFFIX))).toBe(false);
+  }, 20_000);
+
+  it('exits promptly on Ctrl+C even when the tracker never answers the stopped announce', async () => {
+    const { torrentPath, peers } = await setupSwarm([{ stall: true }], {
+      respond: (url) => (url.includes('event=stopped') ? 'hang' : undefined),
+    });
+    const { child, result } = runCli([torrentPath]);
+    await waitFor(() => (peers[0]?.stats.requests ?? 0) > 0);
+    const signalledAt = Date.now();
+    child.kill('SIGINT');
+    expect((await result).code).toBe(130);
+    expect(Date.now() - signalledAt).toBeLessThan(3000);
   }, 20_000);
 
   it('exits 143 on SIGTERM', async () => {
@@ -315,9 +336,9 @@ describe('end-to-end', () => {
   it('reports when every peer fails and exits 1', async () => {
     const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);
     const io = captureIO();
-    const code = await main([torrentPath, '-o', path.join(dir, 'out.bin')], io);
+    const code = await main([torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
     expect(code).toBe(1);
-    expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining/);
+    expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining \(no peer connected for 1 s\)/);
     expect(await exists(path.join(dir, 'out.bin' + PART_SUFFIX))).toBe(false);
   });
 });

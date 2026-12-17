@@ -10,9 +10,10 @@ import {
   PieceWorkQueue,
   verifyPiece,
 } from './piece-queue';
+import { PeerOutcome, PeerPool, PeerPoolOptions } from './peer-pool';
 import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
-import { PeerAddress } from './tracker';
+import { formatPeer, PeerAddress } from './tracker';
 
 /** Maximum `Request` messages in flight per peer (pipelining depth). */
 export const MAX_BACKLOG = 5;
@@ -23,6 +24,10 @@ export const DEFAULT_UNCHOKE_TIMEOUT_MS = 60_000;
 export const DEFAULT_MAX_CONNECTIONS = 30;
 /** Disconnect a peer after this many pieces from it fail SHA-1 verification. */
 export const MAX_HASH_FAILURES_PER_PEER = 3;
+/** Fail the download after this long with no connected peer. */
+export const DEFAULT_PEER_TIMEOUT_MS = 5 * 60_000;
+/** Ask for more peers (`onPeersLow`) when fewer than this many are connected. */
+export const DEFAULT_LOW_PEER_THRESHOLD = 5;
 
 export type DownloadTorrent = Pick<
   TorrentMetadata,
@@ -54,6 +59,23 @@ export interface DownloadOptions {
   onProgress?: (progress: DownloadProgress) => void;
   /** Receives warnings such as peer failures and hash mismatches. */
   log?: (message: string) => void;
+  /**
+   * Where peers come from. Pass one to add peers during the download (for
+   * example from tracker re-announces); `peers` are added to it too. Default:
+   * a new pool built from `reconnect`.
+   */
+  pool?: PeerPool;
+  /** Reconnect backoff for the default pool. */
+  reconnect?: Omit<PeerPoolOptions, 'now'>;
+  /** Fail after this long with no connected peer. Default 5 minutes. */
+  peerTimeoutMs?: number;
+  /**
+   * Called when fewer than `lowPeerThreshold` peers are connected, so the
+   * caller can find more (it should rate-limit itself). Without it, the
+   * download fails as soon as no peer is connected and none is left to retry.
+   */
+  onPeersLow?: () => void;
+  lowPeerThreshold?: number;
 }
 
 export interface DownloadResult {
@@ -72,6 +94,14 @@ export class PeerChokedError extends Error {
 
 /** The download finished or was aborted while this worker was busy. */
 class QueueFinishedError extends Error {}
+
+/** The peer sent too many corrupt pieces; it should not be retried. */
+export class CorruptPeerError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CorruptPeerError';
+  }
+}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -170,7 +200,7 @@ export interface PeerWorkerContext {
  * pieces); any piece in progress is requeued first.
  */
 export async function runPeerWorker(peer: PeerAddress, ctx: PeerWorkerContext): Promise<void> {
-  const label = `${peer.ip}:${peer.port}`;
+  const label = formatPeer(peer);
   const conn = await PeerConnection.connect({
     host: peer.ip,
     port: peer.port,
@@ -226,7 +256,7 @@ export async function runPeerWorker(peer: PeerAddress, ctx: PeerWorkerContext): 
         hashFailures += 1;
         ctx.log?.(`Piece ${task.index} from ${label} failed SHA-1 verification (${hashFailures}/${MAX_HASH_FAILURES_PER_PEER})`);
         if (hashFailures >= MAX_HASH_FAILURES_PER_PEER) {
-          throw new Error(`Peer ${label} sent ${hashFailures} corrupt pieces`);
+          throw new CorruptPeerError(`Peer ${label} sent ${hashFailures} corrupt pieces`);
         }
         continue;
       }
@@ -485,14 +515,6 @@ export async function downloadTorrent(
     numPieces: tasks.length,
     signal,
     onPiece,
-    onConnected: () => {
-      activePeers += 1;
-      report();
-    },
-    onDisconnected: () => {
-      activePeers -= 1;
-      report();
-    },
     ...(options.connectTimeoutMs !== undefined && { connectTimeoutMs: options.connectTimeoutMs }),
     ...(options.handshakeTimeoutMs !== undefined && { handshakeTimeoutMs: options.handshakeTimeoutMs }),
     ...(options.requestTimeoutMs !== undefined && { requestTimeoutMs: options.requestTimeoutMs }),
@@ -500,15 +522,69 @@ export async function downloadTorrent(
     ...(options.log !== undefined && { log: options.log }),
   };
 
+  const pool = options.pool ?? new PeerPool(options.reconnect);
+  pool.add(peers);
+  const peerTimeoutMs = options.peerTimeoutMs ?? DEFAULT_PEER_TIMEOUT_MS;
+  let noPeersFor: string | undefined;
+  let peerTimer: NodeJS.Timeout | undefined;
+  const armPeerTimer = (): void => {
+    clearTimeout(peerTimer);
+    peerTimer = setTimeout(() => {
+      noPeersFor = `no peer connected for ${formatMs(peerTimeoutMs)}`;
+      internal.abort();
+    }, peerTimeoutMs);
+  };
+  ctx.onConnected = () => {
+    activePeers += 1;
+    clearTimeout(peerTimer);
+    report();
+  };
+  ctx.onDisconnected = () => {
+    activePeers -= 1;
+    if (activePeers === 0 && !queue.isFinished) {
+      armPeerTimer();
+    }
+    report();
+  };
+  armPeerTimer();
+  report(); // an initial state, so a display has something to show before any peer connects
+
   const peerErrors: string[] = [];
   try {
-    await runPeerPool(dedupePeers(peers), options.maxConnections ?? DEFAULT_MAX_CONNECTIONS, queue, (peer) =>
-      runPeerWorker(peer, ctx).catch((err: unknown) => {
-        const message = `${peer.ip}:${peer.port}: ${errorMessage(err)}`;
-        peerErrors.push(message);
-        options.log?.(`Peer failed: ${message}`);
-      }),
-    );
+    await runPeerPool({
+      pool,
+      queue,
+      limit: options.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
+      lowPeerThreshold: options.lowPeerThreshold ?? DEFAULT_LOW_PEER_THRESHOLD,
+      connectedCount: () => activePeers,
+      ...(options.onPeersLow !== undefined && { onPeersLow: options.onPeersLow }),
+      onExhausted: () => {
+        noPeersFor = peerErrors.length === 0 && pool.size === 0 ? 'no peers' : undefined;
+        internal.abort();
+      },
+      worker: async (peer): Promise<PeerOutcome> => {
+        let delivered = 0;
+        const peerCtx: PeerWorkerContext = {
+          ...ctx,
+          onPiece: async (task, data) => {
+            await ctx.onPiece(task, data);
+            delivered += 1;
+          },
+        };
+        try {
+          await runPeerWorker(peer, peerCtx);
+          return delivered > 0 ? 'productive' : 'failed';
+        } catch (err) {
+          const message = `${formatPeer(peer)}: ${errorMessage(err)}`;
+          peerErrors.push(message);
+          options.log?.(`Peer failed: ${message}`);
+          if (err instanceof CorruptPeerError) {
+            return 'banned';
+          }
+          return delivered > 0 ? 'productive' : 'failed';
+        }
+      },
+    });
     await writeChain;
 
     if (fatalError) {
@@ -522,61 +598,110 @@ export async function downloadTorrent(
       const details = peerErrors.slice(-3).map((e) => `\n  ${e}`).join('');
       throw new Error(
         `All peers disconnected with ${remaining} of ${queue.total} pieces remaining` +
-          (peers.length === 0 ? ' (no peers)' : details),
+          (noPeersFor !== undefined ? ` (${noPeersFor})` : '') +
+          details,
       );
     }
 
     await writer.finish();
     return { outputPath: options.outputPath, totalBytes: torrent.length, totalPieces: queue.total };
   } finally {
+    clearTimeout(peerTimer);
     signal.removeEventListener('abort', onAbort);
     queue.abort(); // release any waiters if we exit early
     await writer.abort(); // no-op after a successful finish()
   }
 }
 
-function dedupePeers(peers: PeerAddress[]): PeerAddress[] {
-  const seen = new Set<string>();
-  return peers.filter((p) => {
-    const key = `${p.ip}:${p.port}`;
-    if (seen.has(key)) {
-      return false;
-    }
-    seen.add(key);
-    return true;
-  });
+function formatMs(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : `${ms / 1000} s`;
+}
+
+interface PeerPoolRun {
+  pool: PeerPool;
+  queue: PieceWorkQueue;
+  limit: number;
+  lowPeerThreshold: number;
+  connectedCount: () => number;
+  onPeersLow?: () => void;
+  /** No worker is running, no peer is left to retry, and no new peers can arrive. */
+  onExhausted: () => void;
+  /** Runs one peer and reports how it ended. Must not reject. */
+  worker: (peer: PeerAddress) => Promise<PeerOutcome>;
 }
 
 /**
- * Runs `worker` for each peer with at most `limit` running at once, starting
- * the next unused peer whenever one exits. Resolves when no workers remain
- * (all done, or the queue finished). `worker` must not reject.
+ * Keeps up to `limit` peer workers running, taking ready peers from the pool
+ * as slots free up, when backoffs expire, and when new peers are added.
+ * Resolves once the queue has finished and every worker has exited.
  */
-function runPeerPool(
-  peers: PeerAddress[],
-  limit: number,
-  queue: PieceWorkQueue,
-  worker: (peer: PeerAddress) => Promise<void>,
-): Promise<void> {
+function runPeerPool(run: PeerPoolRun): Promise<void> {
+  const { pool, queue, limit } = run;
   if (!Number.isInteger(limit) || limit < 1) {
     throw new RangeError(`Invalid maxConnections: ${limit}`);
   }
-  const remaining = [...peers];
-  let running = 0;
   return new Promise((resolve) => {
-    const launch = (): void => {
-      while (running < limit && remaining.length > 0 && !queue.isFinished) {
-        const peer = remaining.shift() as PeerAddress;
+    let running = 0;
+    let retryTimer: NodeJS.Timeout | undefined;
+    let done = false;
+    let lowSignalled = false;
+
+    const finish = (): void => {
+      if (done) {
+        return;
+      }
+      done = true;
+      clearTimeout(retryTimer);
+      unsubscribe();
+      queue.finishedSignal.removeEventListener('abort', launch);
+      resolve();
+    };
+
+    function launch(): void {
+      if (done) {
+        return;
+      }
+      if (queue.isFinished) {
+        if (running === 0) {
+          finish();
+        }
+        return;
+      }
+      while (running < limit) {
+        const peer = pool.take();
+        if (!peer) {
+          break;
+        }
         running += 1;
-        void worker(peer).finally(() => {
+        void run.worker(peer).then((outcome) => {
+          pool.release(peer, outcome);
           running -= 1;
           launch();
         });
       }
-      if (running === 0) {
-        resolve();
+
+      clearTimeout(retryTimer);
+      const next = pool.nextRetryAt();
+      if (running < limit && next !== undefined) {
+        retryTimer = setTimeout(launch, Math.max(0, next - Date.now()));
       }
-    };
+
+      // Ask for more peers once each time the count falls below the threshold
+      // (and again whenever it has recovered and fallen again).
+      const low = run.connectedCount() < run.lowPeerThreshold && running < limit;
+      if (low && !lowSignalled) {
+        run.onPeersLow?.();
+      }
+      lowSignalled = low;
+
+      if (running === 0 && !pool.hasRetryable() && !run.onPeersLow) {
+        run.onExhausted();
+      }
+    }
+
+    const unsubscribe = pool.onChange(launch);
+    queue.finishedSignal.addEventListener('abort', launch, { once: true });
     launch();
   });
 }

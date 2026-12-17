@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { DownloadOptions, DownloadProgress, downloadTorrent, MAX_BACKLOG } from '../src/downloader';
+import { PeerPool } from '../src/peer-pool';
 import { PART_SUFFIX } from '../src/piece-writer';
 import { PeerAddress } from '../src/tracker';
 import { makeTestTorrent, MockPeer, MockPeerOptions, TestTorrent } from './helpers/mock-peer';
@@ -200,16 +201,99 @@ describe('downloadTorrent', () => {
     expect(Math.max(...progress.map((p) => p.activePeers))).toBe(1);
   });
 
-  it('fails clearly when every peer disconnects, leaving no partial file', async () => {
+  it('retries a failing peer with backoff, then fails clearly, leaving no partial file', async () => {
     const torrent = makeTestTorrent(16384 * 4, 16384 * 4);
     const peer = await startPeer(torrent, { closeAfterBlocks: 1 });
     const outputPath = path.join(dir, 'out.bin');
 
     await expect(
-      downloadTorrent(torrent, [peer.address], { outputPath, peerId: PEER_ID }),
+      downloadTorrent(torrent, [peer.address], {
+        outputPath,
+        peerId: PEER_ID,
+        reconnect: { reconnectBaseMs: 10, maxFailures: 3 },
+      }),
     ).rejects.toThrow(/All peers disconnected with 1 of 1 pieces remaining/);
+    expect(peer.stats.connections).toBe(3);
     expect(await exists(outputPath)).toBe(false);
     expect(await exists(outputPath + PART_SUFFIX)).toBe(false);
+  });
+
+  it('reconnects to a peer that dropped the connection and finishes the download', async () => {
+    const torrent = makeTestTorrent(16384 * 6, 16384); // 6 one-block pieces
+    const peer = await startPeer(torrent, { closeAfterBlocks: 2 });
+
+    const { output } = await download(torrent, [peer.address], { reconnect: { reconnectBaseMs: 20 } });
+
+    expect(output.equals(torrent.payload)).toBe(true);
+    expect(peer.stats.connections).toBeGreaterThanOrEqual(3);
+  });
+
+  it('uses peers added to the pool during the download', async () => {
+    const torrent = makeTestTorrent(16384 * 4, 16384);
+    const first = await startPeer(torrent, { closeAfterBlocks: 1 });
+    const second = await startPeer(torrent);
+    const pool = new PeerPool(); // default 15 s reconnect delay: the first peer won't be back in time
+    let lowCalls = 0;
+
+    const { output } = await download(torrent, [first.address], {
+      pool,
+      onPeersLow: () => {
+        lowCalls += 1;
+        // Like a tracker re-announce that returns a new peer, after the first has gone.
+        setTimeout(() => pool.add([second.address]), 200);
+      },
+    });
+
+    expect(output.equals(torrent.payload)).toBe(true);
+    expect(lowCalls).toBe(1); // called when the count fell below the threshold, not on every event
+    expect(first.stats.connections).toBe(1);
+    expect(second.stats.blocksServed).toBe(3);
+  });
+
+  it('waits for new peers while it can get more, then fails after the peer timeout', async () => {
+    const torrent = makeTestTorrent(16384, 16384);
+    const dead = await startPeer(torrent);
+    const deadAddress = dead.address;
+    await dead.close();
+    peers = peers.filter((p) => p !== dead);
+    const started = Date.now();
+
+    await expect(
+      download(torrent, [deadAddress], {
+        reconnect: { maxFailures: 1 },
+        onPeersLow: () => undefined, // a source that never finds anyone
+        peerTimeoutMs: 300,
+      }),
+    ).rejects.toThrow(/All peers disconnected with 1 of 1 pieces remaining \(no peer connected for 0\.3 s\)/);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(280);
+  });
+
+  it('downloads from an IPv6 peer', async () => {
+    const torrent = makeTestTorrent(40000, 16384);
+    let peer: MockPeer;
+    try {
+      peer = await startPeer(torrent, { host: '::1' });
+    } catch {
+      console.warn('Skipping IPv6 test: cannot listen on ::1');
+      return;
+    }
+    const logs: string[] = [];
+    const { output } = await download(torrent, [peer.address], { log: (m) => logs.push(m) });
+    expect(output.equals(torrent.payload)).toBe(true);
+    expect(peer.address.ip).toBe('::1');
+  });
+
+  it('never retries a peer that sent corrupt data', async () => {
+    const torrent = makeTestTorrent(16384 * 4, 16384);
+    const corrupt = await startPeer(torrent, { corruptPieces: [0, 1, 2, 3] });
+    const good = await startPeer(torrent, { announceAfterMs: 300 });
+
+    const { output } = await download(torrent, [corrupt.address, good.address], {
+      reconnect: { reconnectBaseMs: 5 },
+    });
+
+    expect(output.equals(torrent.payload)).toBe(true);
+    expect(corrupt.stats.connections).toBe(1);
   });
 
   it('fails clearly with no peers', async () => {

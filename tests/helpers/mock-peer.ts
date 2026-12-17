@@ -53,6 +53,8 @@ export interface MockPeerOptions {
   closeAfterMs?: number;
   /** Flip a byte in every block served for these pieces. */
   corruptPieces?: number[];
+  /** Address to listen on. Default `127.0.0.1`. */
+  host?: string;
 }
 
 export interface MockPeerStats {
@@ -72,16 +74,21 @@ export class MockPeer {
   private constructor(
     private readonly server: net.Server,
     readonly port: number,
+    private readonly host: string,
   ) {}
 
   get address(): { ip: string; port: number } {
-    return { ip: '127.0.0.1', port: this.port };
+    return { ip: this.host, port: this.port };
   }
 
   static async start(torrent: TestTorrent, options: MockPeerOptions = {}): Promise<MockPeer> {
+    const host = options.host ?? '127.0.0.1';
     const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const peer = new MockPeer(server, (server.address() as AddressInfo).port);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, host, resolve);
+    });
+    const peer = new MockPeer(server, (server.address() as AddressInfo).port, host);
     server.on('connection', (socket) => peer.handle(socket, torrent, options));
     return peer;
   }

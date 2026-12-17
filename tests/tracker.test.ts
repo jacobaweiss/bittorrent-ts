@@ -2,7 +2,13 @@ import * as http from 'http';
 import { AddressInfo } from 'net';
 import { encode } from '../src/bencode';
 import {
+  announce,
+  announceToAll,
   buildTrackerUrl,
+  formatPeer,
+  isConnectablePeer,
+  normalizePeerIp,
+  parseCompactPeers6,
   DEFAULT_ANNOUNCE_INTERVAL,
   DEFAULT_PEER_ID_PREFIX,
   DEFAULT_PORT,
@@ -264,6 +270,41 @@ describe('tracker response parsing', () => {
     });
   });
 
+  describe('IPv6 helpers', () => {
+    it('formats peers for display and de-duplication', () => {
+      expect(formatPeer({ ip: '1.2.3.4', port: 5 })).toBe('1.2.3.4:5');
+      expect(formatPeer({ ip: '2001:db8::1', port: 5 })).toBe('[2001:db8::1]:5');
+    });
+
+    it('compresses only the longest run of zero groups', () => {
+      expect(parseCompactPeers6(Buffer.concat([Buffer.alloc(16), Buffer.from([0, 1])]))[0]?.ip).toBe('::');
+      const addr = Buffer.from('20010db8000000010000000000000001', 'hex');
+      expect(parseCompactPeers6(Buffer.concat([addr, Buffer.from([0, 1])]))[0]?.ip).toBe('2001:db8:0:1::1');
+      const noRun = Buffer.from('00010002000300040005000600070008', 'hex');
+      expect(parseCompactPeers6(Buffer.concat([noRun, Buffer.from([0, 1])]))[0]?.ip).toBe('1:2:3:4:5:6:7:8');
+    });
+
+    it('normalizes IPv4-mapped and upper-case addresses', () => {
+      expect(normalizePeerIp('::FFFF:192.168.1.1')).toBe('192.168.1.1');
+      expect(normalizePeerIp('::ffff:c0a8:101')).toBe('192.168.1.1');
+      expect(normalizePeerIp('2001:DB8::1')).toBe('2001:db8::1');
+    });
+
+    it.each<[string, number, boolean]>([
+      ['8.8.8.8', 6881, true],
+      ['8.8.8.8', 0, false],
+      ['0.0.0.0', 6881, false],
+      ['239.1.1.1', 6881, false],
+      ['255.255.255.255', 6881, false],
+      ['2001:db8::1', 6881, true],
+      ['::', 6881, false],
+      ['ff02::1', 6881, false],
+      ['peer.example.com', 6881, true],
+    ])('isConnectablePeer(%s:%i) is %s', (ip, port, expected) => {
+      expect(isConnectablePeer({ ip, port })).toBe(expected);
+    });
+  });
+
   describe('parseTrackerResponse', () => {
     it('parses interval and compact peers', () => {
       const body = encode({ interval: 900, peers: compactPeers(['127.0.0.1', 6881]) });
@@ -297,6 +338,52 @@ describe('tracker response parsing', () => {
         peers: compactPeers(['1.1.1.1', 80], ['1.1.1.1', 80], ['2.2.2.2', 0]),
       });
       expect(parseTrackerResponse(body).peers).toEqual([{ ip: '1.1.1.1', port: 80 }]);
+    });
+
+    it('parses compact IPv6 peers from peers6, merged after IPv4 peers', () => {
+      const peers6 = Buffer.concat([
+        Buffer.from('20010db800000000000000000000000100c8', 'hex'), // 2001:db8::1 port 200
+        Buffer.from('00000000000000000000ffff0a0000011a0b', 'hex'), // ::ffff:10.0.0.1 port 6667
+        Buffer.from('fe800000000000000202b3fffe1e83291f90', 'hex'), // fe80::202:b3ff:fe1e:8329 port 8080
+      ]);
+      const body = encode({ peers: compactPeers(['1.1.1.1', 80]), peers6 });
+      expect(parseTrackerResponse(body).peers).toEqual([
+        { ip: '1.1.1.1', port: 80 },
+        { ip: '2001:db8::1', port: 200 },
+        { ip: '10.0.0.1', port: 6667 },
+        { ip: 'fe80::202:b3ff:fe1e:8329', port: 8080 },
+      ]);
+    });
+
+    it('accepts a response with only peers6, and rejects a bad peers6 length', () => {
+      const one = Buffer.from('20010db800000000000000000000000100c8', 'hex');
+      expect(parseTrackerResponse(encode({ peers6: one })).peers).toEqual([{ ip: '2001:db8::1', port: 200 }]);
+      expect(() => parseTrackerResponse(encode({ peers6: Buffer.alloc(17) }))).toThrow(/multiple of 18/);
+    });
+
+    it('reads min interval, tracker id, and warning message', () => {
+      const body = encode({
+        interval: 1800,
+        'min interval': 300,
+        'tracker id': 'xyz',
+        'warning message': 'slow down',
+        peers: Buffer.alloc(0),
+      });
+      expect(parseTrackerResponse(body)).toEqual({
+        interval: 1800,
+        minInterval: 300,
+        trackerId: 'xyz',
+        warning: 'slow down',
+        peers: [],
+      });
+    });
+
+    it('drops unconnectable addresses', () => {
+      const body = encode({
+        peers: compactPeers(['0.0.0.0', 80], ['224.0.0.1', 80], ['255.255.255.255', 80], ['5.5.5.5', 80]),
+        peers6: Buffer.concat([Buffer.alloc(16), Buffer.from([0, 80])]), // ::
+      });
+      expect(parseTrackerResponse(body).peers).toEqual([{ ip: '5.5.5.5', port: 80 }]);
     });
 
     it('throws with the tracker failure reason', () => {
@@ -403,7 +490,7 @@ describe('requestPeers (HTTP tracker client)', () => {
     });
     expect(requestedUrl).toBe(
       '/announce?info_hash=%00%11%223DUfw%88%99%aa%bb%cc%dd%ee%ff%00%80%fe%ff' +
-        '&peer_id=-BT0001-abcdefghijkl&port=6889&uploaded=0&downloaded=0&left=12345&compact=1',
+        '&peer_id=-BT0001-abcdefghijkl&port=6889&uploaded=0&downloaded=0&left=12345&compact=1&numwant=50',
     );
   });
 
@@ -598,21 +685,71 @@ describe('requestPeers (HTTP tracker client)', () => {
     expect(DEFAULT_TRACKER_RETRY_DELAYS_MS).toEqual([2_000, 5_000]);
   });
 
-  it('stops immediately when the caller aborts', async () => {
+  it('stops immediately when the caller aborts, even if another tracker answered', async () => {
     const announce = await startTracker(() => {
       /* never respond */
     });
-    let secondContacted = false;
-    const second = await startTracker((_req, res) => {
-      secondContacted = true;
-      res.end(encode({ peers: Buffer.alloc(0) }));
-    });
+    const second = await startTracker((_req, res) => res.end(encode({ peers: Buffer.alloc(0) })));
     const controller = new AbortController();
+    const started = Date.now();
     const pending = requestPeers(torrentFor(announce, [[second]]), peerId, DEFAULT_PORT, {
       signal: controller.signal,
     });
     setTimeout(() => controller.abort(), 20);
     await expect(pending).rejects.toThrow(/aborted/);
-    expect(secondContacted).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('announces to every tracker at once and merges their peers', async () => {
+    const urls: string[] = [];
+    const a = await startTracker((req, res) => {
+      urls.push(req.url ?? '');
+      res.end(encode({ interval: 900, peers: compactPeers(['1.1.1.1', 1000], ['2.2.2.2', 2000]) }));
+    });
+    const b = await startTracker((req, res) => {
+      urls.push(req.url ?? '');
+      res.end(encode({ interval: 600, peers: compactPeers(['2.2.2.2', 2000], ['3.3.3.3', 3000]) }));
+    });
+
+    const result = await requestPeers(torrentFor(a, [[a], [b]]), peerId, DEFAULT_PORT, NO_RETRY);
+
+    expect(result).toEqual({
+      interval: 600,
+      peers: [
+        { ip: '1.1.1.1', port: 1000 },
+        { ip: '2.2.2.2', port: 2000 },
+        { ip: '3.3.3.3', port: 3000 },
+      ],
+    });
+    expect(urls).toHaveLength(2);
+  });
+
+  it('sends event, numwant, and trackerid when asked', async () => {
+    let url = '';
+    const tracker = await startTracker((req, res) => {
+      url = req.url ?? '';
+      res.end(encode({ peers: Buffer.alloc(0) }));
+    });
+    await announce(torrentFor(tracker), peerId, tracker, 7000, {
+      event: 'started',
+      numwant: 80,
+      trackerId: 'abc 1',
+      downloaded: 5,
+      left: 7,
+    });
+    expect(url).toContain('&port=7000&uploaded=0&downloaded=5&left=7&compact=1&numwant=80&event=started&trackerid=abc%201');
+  });
+});
+
+describe('announceToAll', () => {
+  it('reports each tracker outcome in announce-list order', async () => {
+    const torrent: TrackerTorrent = {
+      announce: 'http://127.0.0.1:1/announce', // nothing listens on port 1
+      infoHash: Buffer.alloc(20),
+      length: 1,
+    };
+    const results = await announceToAll(torrent, Buffer.alloc(20), DEFAULT_PORT, { retryDelaysMs: [] });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ url: 'http://127.0.0.1:1/announce', error: expect.any(String) });
   });
 });

@@ -1,0 +1,157 @@
+import { formatPeer, PeerAddress } from './tracker';
+
+/** Wait before reconnecting to a peer after its N-th failure in a row: 15 s, 30 s, 60 s, ... */
+export const DEFAULT_RECONNECT_BASE_MS = 15_000;
+export const DEFAULT_RECONNECT_MAX_MS = 5 * 60_000;
+/** Stop retrying a peer after this many failures in a row, until a tracker lists it again. */
+export const DEFAULT_MAX_PEER_FAILURES = 5;
+
+export type PeerState = 'new' | 'connecting' | 'backoff' | 'gave-up' | 'banned';
+
+export interface PeerPoolOptions {
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  maxFailures?: number;
+  now?: () => number;
+}
+
+/** How a peer's worker ended. */
+export type PeerOutcome =
+  /** Connected and delivered at least one verified piece: failures reset, retry after the base delay. */
+  | 'productive'
+  /** Failed to connect, or connected but delivered nothing. */
+  | 'failed'
+  /** Sent corrupt data: never retried this session. */
+  | 'banned';
+
+interface Entry {
+  address: PeerAddress;
+  state: PeerState;
+  failures: number;
+  retryAt: number;
+}
+
+/**
+ * Every peer address the session knows about, and when each may be tried
+ * (again). Addresses can be added at any time (tracker re-announces); the
+ * downloader takes ready peers with `take()` and reports back with
+ * `release()`. Listeners added with `onChange` hear about new addresses.
+ */
+export class PeerPool {
+  private readonly entries = new Map<string, Entry>();
+  private readonly listeners = new Set<() => void>();
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly maxFailures: number;
+  private readonly now: () => number;
+
+  constructor(options: PeerPoolOptions = {}) {
+    this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
+    this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+    this.maxFailures = options.maxFailures ?? DEFAULT_MAX_PEER_FAILURES;
+    this.now = options.now ?? Date.now;
+  }
+
+  /** Total addresses known, in any state. */
+  get size(): number {
+    return this.entries.size;
+  }
+
+  /**
+   * Adds addresses. New ones become ready to try; one we had given up on
+   * becomes ready again (the tracker still lists it). Others are unchanged.
+   * Returns how many became ready.
+   */
+  add(peers: readonly PeerAddress[]): number {
+    let added = 0;
+    for (const address of peers) {
+      const key = formatPeer(address);
+      const entry = this.entries.get(key);
+      if (!entry) {
+        this.entries.set(key, { address, state: 'new', failures: 0, retryAt: 0 });
+        added += 1;
+      } else if (entry.state === 'gave-up') {
+        entry.state = 'new';
+        entry.failures = 0;
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      this.listeners.forEach((listener) => listener());
+    }
+    return added;
+  }
+
+  /** Calls `listener` whenever `add()` makes a peer ready. Returns an unsubscribe function. */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Returns a peer that may be tried now, marking it `connecting`: never-tried
+   * peers first (in the order added), then peers whose backoff has expired.
+   */
+  take(): PeerAddress | undefined {
+    const now = this.now();
+    let best: Entry | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.state === 'new') {
+        best = entry;
+        break;
+      }
+      if (entry.state === 'backoff' && entry.retryAt <= now && (!best || entry.retryAt < best.retryAt)) {
+        best = entry;
+      }
+    }
+    if (best) {
+      best.state = 'connecting';
+    }
+    return best?.address;
+  }
+
+  /** Reports how a peer taken with `take()` ended, and schedules any retry. */
+  release(peer: PeerAddress, outcome: PeerOutcome): void {
+    const entry = this.entries.get(formatPeer(peer));
+    if (!entry || entry.state !== 'connecting') {
+      return;
+    }
+    if (outcome === 'banned') {
+      entry.state = 'banned';
+      return;
+    }
+    entry.failures = outcome === 'productive' ? 0 : entry.failures + 1;
+    if (entry.failures >= this.maxFailures) {
+      entry.state = 'gave-up';
+      return;
+    }
+    const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** Math.max(0, entry.failures - 1));
+    entry.state = 'backoff';
+    entry.retryAt = this.now() + delay;
+  }
+
+  /** When the next peer in backoff becomes ready, or `undefined` if none is waiting. */
+  nextRetryAt(): number | undefined {
+    let next: number | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.state === 'backoff' && (next === undefined || entry.retryAt < next)) {
+        next = entry.retryAt;
+      }
+    }
+    return next;
+  }
+
+  /** Whether any peer is ready now or will be after a backoff. */
+  hasRetryable(): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.state === 'new' || entry.state === 'backoff') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  stateOf(peer: PeerAddress): PeerState | undefined {
+    return this.entries.get(formatPeer(peer))?.state;
+  }
+}

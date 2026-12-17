@@ -87,21 +87,44 @@ export interface MockTracker {
   close(): Promise<void>;
 }
 
+/** What a scripted tracker does with one announce: a body to bencode, an HTTP status, or no answer. */
+export type TrackerReply = Record<string, unknown> | { status: number } | 'hang';
+
+export interface MockTrackerOptions {
+  failureReason?: string;
+  /** `interval` in the response, in seconds. Default 1800. */
+  interval?: number;
+  /** Overrides the default reply. `n` counts announces from 0. */
+  respond?: (url: string, n: number) => TrackerReply | undefined;
+}
+
 /**
  * Starts an HTTP tracker on 127.0.0.1 answering every announce with `peers`
- * in compact form, or with `failureReason` if given.
+ * in compact form (read at request time, so the array can change), with
+ * `failureReason` if given, or with whatever `respond` returns.
  */
 export async function startMockTracker(
   peers: PeerAddress[],
-  options: { failureReason?: string } = {},
+  options: MockTrackerOptions = {},
 ): Promise<MockTracker> {
   const requests: string[] = [];
   const server = http.createServer((req, res) => {
-    requests.push(req.url ?? '');
-    const body = options.failureReason
-      ? { 'failure reason': options.failureReason }
-      : { interval: 1800, peers: compactPeers(peers) };
-    res.end(encode(body));
+    const url = req.url ?? '';
+    const n = requests.length;
+    requests.push(url);
+    const reply: TrackerReply = options.respond?.(url, n) ??
+      (options.failureReason
+        ? { 'failure reason': options.failureReason }
+        : { interval: options.interval ?? 1800, peers: compactPeers(peers) });
+    if (reply === 'hang') {
+      return; // never answer; closeAllConnections() ends it
+    }
+    if ('status' in reply && typeof reply.status === 'number' && Object.keys(reply).length === 1) {
+      res.statusCode = reply.status;
+      res.end();
+      return;
+    }
+    res.end(encode(reply));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -115,3 +138,5 @@ export async function startMockTracker(
       }),
   };
 }
+
+export { compactPeers };
