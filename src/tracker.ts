@@ -274,6 +274,11 @@ export function isConnectablePeer(peer: PeerAddress): boolean {
   return ip.length > 0; // a host name
 }
 
+/** Whether an address can only mean this machine. */
+export function isLoopbackIp(ip: string): boolean {
+  return ip.startsWith('127.') || ip === '::1' || ip.toLowerCase() === 'localhost';
+}
+
 export interface RequestPeersOptions {
   /** Per-tracker request timeout in milliseconds. */
   timeoutMs?: number;

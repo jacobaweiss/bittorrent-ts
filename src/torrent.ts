@@ -41,6 +41,8 @@ export interface TorrentMetadata {
   pieceHashes: Buffer[];
   infoHash: Buffer;
   infoHashHex: string;
+  /** `info.private` is 1 (BEP 27): peers may come only from the torrent's trackers. */
+  isPrivate?: true;
 }
 
 export type TorrentFile = TorrentMetadata;
@@ -246,6 +248,10 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
 
   if (root['announce-list'] !== undefined) {
     metadata.announceList = parseAnnounceList(root['announce-list']);
+  }
+
+  if (info['private'] === 1) {
+    metadata.isPrivate = true;
   }
 
   return metadata;

@@ -29,6 +29,13 @@ function makeValidTorrentDict(overrides: {
 
 describe('torrent metadata parser', () => {
   describe('parseTorrent', () => {
+    it('marks private torrents (BEP 27)', () => {
+      const parse = (info: Record<string, unknown>) => parseTorrent(encode(makeValidTorrentDict({ info })));
+      expect(parse({ private: 1 }).isPrivate).toBe(true);
+      expect(parse({ private: 0 }).isPrivate).toBeUndefined();
+      expect(parse({}).isPrivate).toBeUndefined();
+    });
+
     it('parses a valid single-file torrent buffer with multiple pieces and non-UTF-8 hashes', () => {
       const hash1 = Buffer.from('00112233445566778899aabbccddeeff00112233', 'hex');
       const hash2 = Buffer.from('fffe003a658099112233445566778899aabbccdd', 'hex');
