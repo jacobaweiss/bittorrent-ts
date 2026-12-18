@@ -5,6 +5,8 @@ export const DEFAULT_RECONNECT_BASE_MS = 15_000;
 export const DEFAULT_RECONNECT_MAX_MS = 5 * 60_000;
 /** Stop retrying a peer after this many failures in a row, until a tracker lists it again. */
 export const DEFAULT_MAX_PEER_FAILURES = 5;
+/** Most addresses remembered, so peer exchange and the DHT can't grow the pool without bound. */
+export const DEFAULT_MAX_POOL_SIZE = 2_000;
 
 export type PeerState = 'new' | 'connecting' | 'backoff' | 'gave-up' | 'banned';
 
@@ -12,6 +14,9 @@ export interface PeerPoolOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   maxFailures?: number;
+  maxSize?: number;
+  /** Addresses for which this returns `false` are never added. */
+  accept?: (peer: PeerAddress) => boolean;
   now?: () => number;
 }
 
@@ -33,9 +38,10 @@ interface Entry {
 
 /**
  * Every peer address the session knows about, and when each may be tried
- * (again). Addresses can be added at any time (tracker re-announces); the
- * downloader takes ready peers with `take()` and reports back with
- * `release()`. Listeners added with `onChange` hear about new addresses.
+ * (again). Addresses can be added at any time (tracker re-announces, peer
+ * exchange, the DHT); the downloader takes ready peers with `take()` and
+ * reports back with `release()`. Listeners added with `onChange` hear about
+ * new addresses.
  */
 export class PeerPool {
   private readonly entries = new Map<string, Entry>();
@@ -43,12 +49,17 @@ export class PeerPool {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly maxFailures: number;
+  private readonly maxSize: number;
+  private readonly accept: (peer: PeerAddress) => boolean;
+  private readonly bannedIps = new Set<string>();
   private readonly now: () => number;
 
   constructor(options: PeerPoolOptions = {}) {
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.maxFailures = options.maxFailures ?? DEFAULT_MAX_PEER_FAILURES;
+    this.maxSize = options.maxSize ?? DEFAULT_MAX_POOL_SIZE;
+    this.accept = options.accept ?? (() => true);
     this.now = options.now ?? Date.now;
   }
 
@@ -59,7 +70,8 @@ export class PeerPool {
 
   /**
    * Adds addresses. New ones become ready to try; one we had given up on
-   * becomes ready again (the tracker still lists it). Others are unchanged.
+   * becomes ready again (the source still lists it). Others are unchanged.
+   * When the pool is full, new addresses only replace ones we gave up on.
    * Returns how many became ready.
    */
   add(peers: readonly PeerAddress[]): number {
@@ -68,6 +80,9 @@ export class PeerPool {
       const key = formatPeer(address);
       const entry = this.entries.get(key);
       if (!entry) {
+        if (!this.accept(address) || !this.makeRoom()) {
+          continue;
+        }
         this.entries.set(key, { address, state: 'new', failures: 0, retryAt: 0 });
         added += 1;
       } else if (entry.state === 'gave-up') {
@@ -80,6 +95,28 @@ export class PeerPool {
       this.listeners.forEach((listener) => listener());
     }
     return added;
+  }
+
+  private makeRoom(): boolean {
+    if (this.entries.size < this.maxSize) {
+      return true;
+    }
+    for (const [key, entry] of this.entries) {
+      if (entry.state === 'gave-up') {
+        this.entries.delete(key);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Refuses incoming connections from `ip` for the rest of the session. */
+  banIp(ip: string): void {
+    this.bannedIps.add(ip);
+  }
+
+  isBannedIp(ip: string): boolean {
+    return this.bannedIps.has(ip);
   }
 
   /** Calls `listener` whenever `add()` makes a peer ready. Returns an unsubscribe function. */
@@ -118,6 +155,7 @@ export class PeerPool {
     }
     if (outcome === 'banned') {
       entry.state = 'banned';
+      this.banIp(peer.ip);
       return;
     }
     entry.failures = outcome === 'productive' ? 0 : entry.failures + 1;

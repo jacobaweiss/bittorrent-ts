@@ -1,4 +1,5 @@
 import { PeerPool } from '../src/peer-pool';
+import { PeerAddress } from '../src/tracker';
 
 const A = { ip: '10.0.0.1', port: 1 };
 const B = { ip: '10.0.0.2', port: 2 };
@@ -84,5 +85,30 @@ describe('PeerPool', () => {
     p.add([B]);
     expect(p.take()).toEqual(B);
     expect(p.take()).toEqual(A);
+  });
+
+  it('refuses addresses the accept option rejects', () => {
+    const pool = new PeerPool({ accept: (p) => p.port !== 1 });
+    expect(pool.add([{ ip: '1.1.1.1', port: 1 }, { ip: '1.1.1.1', port: 2 }])).toBe(1);
+    expect(pool.size).toBe(1);
+  });
+
+  it('stays within its maximum size, making room only by forgetting peers it gave up on', () => {
+    const at = (port: number) => ({ ip: '1.1.1.1', port });
+    const pool = new PeerPool({ maxSize: 2, maxFailures: 1 });
+    expect(pool.add([at(1), at(2), at(3)])).toBe(2);
+    pool.release(pool.take() as PeerAddress, 'failed'); // gives up on port 1
+    expect(pool.add([at(4), at(5)])).toBe(1);
+    expect(pool.size).toBe(2);
+    expect(pool.stateOf(at(1))).toBeUndefined();
+    expect(pool.stateOf(at(4))).toBe('new');
+  });
+
+  it('remembers the IP addresses of banned peers', () => {
+    const pool = new PeerPool();
+    pool.add([{ ip: '1.1.1.1', port: 1 }]);
+    pool.release(pool.take() as PeerAddress, 'banned');
+    expect(pool.isBannedIp('1.1.1.1')).toBe(true);
+    expect(pool.isBannedIp('1.1.1.2')).toBe(false);
   });
 });
