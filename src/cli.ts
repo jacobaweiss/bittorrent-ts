@@ -2,21 +2,29 @@
 import * as path from 'path';
 import { parseArgs } from 'util';
 import { ClientEvent, ClientProgress, downloadFromTorrentFile } from './client';
+import { parseHostPort } from './dht';
 import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { DEFAULT_PORT } from './tracker';
 
 export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
 
-Download a single-file or multi-file torrent using HTTP(S) trackers.
+Download a single-file or multi-file torrent. Peers come from HTTP(S)
+trackers, the DHT, peer exchange, and peers that connect to you.
 
 Options:
   -o, --out <path>     Output file, or an existing directory to save into
                        (default: ./<torrent name>). A multi-file torrent is
                        always saved in a <torrent name> directory inside it.
-  -p, --port <number>  Port reported to the tracker (default: ${DEFAULT_PORT})
+  -p, --port <number>  Port to accept peers on and report to trackers
+                       (default: ${DEFAULT_PORT}). If it's taken, the next free one
+                       of the 10 after it is used. 0 picks any free port.
+  --no-dht             Don't look for peers in the DHT
+  --dht-bootstrap <host:port>
+                       DHT node to start from instead of the well-known ones
+                       (can be repeated)
   --peer-timeout <s>   Give up after this many seconds with no connected peer
                        (default: ${DEFAULT_PEER_TIMEOUT_MS / 1000})
-  -v, --verbose        Print peer warnings (failures, hash mismatches)
+  -v, --verbose        Print details about peers, trackers, and the DHT
   -h, --help           Show this help
 
 Press Ctrl+C to stop; the partial download is removed.
@@ -30,6 +38,9 @@ export interface CliArgs {
   torrentPath?: string;
   out?: string;
   port: number;
+  dht: boolean;
+  /** `host:port` of DHT nodes to start from; undefined means the well-known ones. */
+  dhtBootstrap?: string[];
   /** Seconds; undefined means the default. */
   peerTimeout?: number;
 }
@@ -47,6 +58,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
         out: { type: 'string', short: 'o' },
         port: { type: 'string', short: 'p' },
         'peer-timeout': { type: 'string' },
+        'no-dht': { type: 'boolean' },
+        'dht-bootstrap': { type: 'string', multiple: true },
         verbose: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -78,8 +91,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let port = DEFAULT_PORT;
   if (values.port !== undefined) {
     port = Number(values.port);
-    if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) {
-      throw new UsageError(`Invalid port "${values.port}": must be an integer from 1 to 65535`);
+    if (!/^\d+$/.test(values.port) || port > 65535) {
+      throw new UsageError(`Invalid port "${values.port}": must be an integer from 0 to 65535`);
     }
   }
   let peerTimeout: number | undefined;
@@ -90,8 +103,15 @@ export function parseCliArgs(argv: string[]): CliArgs {
       throw new UsageError(`Invalid peer timeout "${rawTimeout}": must be a whole number of seconds, at least 1`);
     }
   }
+  const dht = values['no-dht'] !== true;
+  const dhtBootstrap = values['dht-bootstrap'];
+  try {
+    dhtBootstrap?.forEach(parseHostPort);
+  } catch (err) {
+    throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
+  }
   if (help) {
-    return { help, verbose, port };
+    return { help, verbose, port, dht };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument');
@@ -106,9 +126,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
     help,
     verbose,
     port,
+    dht,
     torrentPath: positionals[0] as string,
     ...(values.out !== undefined && { out: values.out }),
     ...(peerTimeout !== undefined && { peerTimeout }),
+    ...(dhtBootstrap !== undefined && { dhtBootstrap }),
   };
 }
 
@@ -294,6 +316,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
         break;
       }
       case 'peers':
+        display.finish(); // the download may already be running with peers from the DHT
         io.stdout.write(`Tracker returned ${event.count} peer${event.count === 1 ? '' : 's'}\n`);
         break;
       case 'progress':
@@ -311,6 +334,8 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   try {
     const result = await downloadFromTorrentFile(args.torrentPath, {
       port: args.port,
+      listen: true,
+      dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
       signal: controller.signal,
       ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
       onEvent,

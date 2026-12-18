@@ -1,8 +1,8 @@
 # bittorrent-ts
 
-A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents from **HTTP(S) trackers**.
+A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, finding peers through HTTP(S) trackers, the DHT, and peer exchange.
 
-It parses the `.torrent` file and asks the tracker for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 5 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
+It parses the `.torrent` file and looks for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 64 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
 
 ## Requirements
 
@@ -45,9 +45,11 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 |---|---|---|
 | `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
-| `-p, --port <number>` | `6881` | Port reported to the tracker, an integer from 1 to 65535. The client doesn't accept incoming connections, so this value is informational. |
+| `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
+| `--no-dht` | DHT on | Don't look for peers in the DHT, and send no UDP traffic. |
+| `--dht-bootstrap <host:port>` | well-known routers | DHT node to start from. Can be repeated. |
 | `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
-| `-v, --verbose` | off | Print peer warnings to stderr: connection failures, timeouts, corrupt pieces. |
+| `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, connection failures, timeouts, corrupt pieces. |
 | `-h, --help` | | Print usage and exit. |
 
 Options can come before or after the torrent path, and long options also take `--name=value` (for example `--out=downloads/`).
@@ -121,12 +123,22 @@ While no peer is connected, the peer count is replaced by when the client will n
 
 ### How the client finds peers
 
+Peers come from four places:
+
+- **Trackers.** See below.
+- **The DHT** (BEP 5), a network of peers that works without a tracker. The client only reads from it (BEP 43): it answers no queries and doesn't announce itself. It searches at the start, then again while fewer than 5 peers are connected, after 1, 2, 4, and then every 5 minutes. If every tracker is down, or the torrent has only UDP trackers, the DHT alone is enough.
+- **Peer exchange** (BEP 11). Connected peers tell the client about others, at most once a minute each.
+- **Peers that connect to you.** See [Letting peers connect to you](#letting-peers-connect-to-you).
+
+For a torrent marked private (BEP 27), the DHT and peer exchange are never used.
+
 The client announces to **every** HTTP(S) tracker in the torrent at once and merges their peer lists, including IPv6 peers. After that:
 
 - **Re-announces:** each tracker is asked again on the `interval` it asked for, and never more often than its `min interval` or every 30 seconds. Announces report how much has been downloaded and how much is left. The tracker hears `started` first, `completed` when the download finishes, and `stopped` if you interrupt it. The last announce is best effort and never delays exit by more than 1.5 seconds.
 - **Short of peers:** when fewer than 5 peers are connected, the client announces early, as soon as the tracker allows. While it's still short, it keeps announcing early with a doubling gap (30 s, 60 s, 120 s, ...) up to the tracker's interval.
 - **Reconnects:** a peer that drops the connection is tried again after 15 s, then 30 s, 60 s, ... up to 5 minutes. After 5 failures in a row it's dropped until a tracker lists it again. A peer that sends corrupt data is never retried.
 - **Tracker failures** after the first announce are warnings (shown with `-v`). The tracker is retried after 30 s, then 60 s, 120 s, ... up to 5 minutes, and the download carries on with the peers it has.
+- **Idle peers:** a peer that has nothing the client still needs is disconnected after 60 seconds, which frees its slot. At most 30 peers are connected at once.
 - **Giving up:** the download fails only after `--peer-timeout` (5 minutes by default) with no connected peer.
 
 With `-v`, warnings go to stderr as they happen, for example:
@@ -137,6 +149,12 @@ warning: Piece 1204 from 198.51.100.4:6881 failed SHA-1 verification (1/3)
 ```
 
 Peer failures are normal in a real swarm. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that sends 3 corrupt pieces is disconnected.
+
+#### Letting peers connect to you
+
+The client listens on `--port` (6881 by default). Many peers are behind a router that blocks incoming connections, and those can only send you data if they can connect to you.
+
+If you're behind a router too, forward that TCP port to your computer in the router's settings (often called "port forwarding"), and allow it in your firewall. The client doesn't do this for you (no UPnP or NAT-PMP). Without it, downloads still work through the peers you can connect to.
 
 ### Stopping a download
 
@@ -165,7 +183,7 @@ Errors are printed to stderr, prefixed with `Error:`.
 | Message | What it means |
 |---|---|
 | `Missing <torrent-file> argument` | No torrent path was given. Run with `--help` for usage. |
-| `Invalid port "<value>": must be an integer from 1 to 65535` | The `--port` value isn't a valid port. |
+| `Invalid port "<value>": must be an integer from 0 to 65535` | The `--port` value isn't a valid port. |
 | `"-out=<path>" was read as "-o ut=<path>"` | A long option was written with one dash. Use `--out=<path>` or `-o <path>` (likewise `--port`/`-p`). |
 | `Could not load torrent file "<path>": file not found` | The path is wrong. You may also see `is a directory` or `permission denied`. |
 | `Could not load torrent file "<path>": Unsafe file path ...` or `Conflicting file paths: ...` | A multi-file torrent lists a path that could write outside its directory, or two paths that would collide. Nothing is downloaded. See [Multi-file torrents](#multi-file-torrents). |
@@ -173,10 +191,11 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `Output path "<path>" already exists and is not a directory` or `Output directory "<path>" already exists and is not empty` | A multi-file torrent is saved only into a new or empty directory. Remove what's there or choose another `--out`. |
 | `"<path>.part" already exists and was not created by this client` | Something of yours has the name the client uses for its partial download. Rename it or choose another `--out`. |
 | `Download complete, but it could not be moved to "<path>" ...` | Every piece was verified, but the final rename failed (for example, something was created at the output path meanwhile). The files are kept in the `.part` path the message names. |
-| `No HTTP(S) tracker found (UDP trackers are not supported)` | The torrent lists only UDP trackers, which this client can't use. |
-| `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. If it still fails, the tracker is probably overloaded or down; try again later. |
-| `Tracker returned no peers` | The tracker answered but knows no peers for this torrent. |
-| `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-v` to see them all, along with what each tracker returned. The trackers may simply have no reachable peers: some, like Ubuntu's, return only one peer, and other clients find the rest through DHT and peer exchange, which this client doesn't have yet. |
+| `No HTTP(S) tracker found (UDP trackers are not supported)` | The torrent lists only UDP trackers, which this client can't use, and the DHT is off or the torrent is private. |
+| `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. If it still fails, the tracker is probably overloaded or down; try again later. This is only fatal at once with `--no-dht` or a private torrent. |
+| `No peers found (the DHT found none either). ...` | Neither the trackers nor the DHT gave a single peer within `--peer-timeout`. If `-v` shows `no DHT node answered`, your network may block UDP. |
+| `Tracker returned no peers` | The tracker answered but knows no peers for this torrent, and the client can neither use the DHT nor accept connections. |
+| `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-v` to see them all, along with what each tracker returned. |
 
 ## Development
 
@@ -186,7 +205,7 @@ npm run typecheck
 npm run dev -- <torrent-file>   # run from source via ts-node
 ```
 
-`tests/e2e.test.ts` builds a real `.torrent` file, runs a mock HTTP tracker and several mock peers on `127.0.0.1`, and drives the CLI both in-process and as a child process. The peers include one that drops mid-transfer and one that announces its pieces late. Ctrl+C handling is covered too. These tests need no network access.
+`tests/e2e.test.ts` builds a real `.torrent` file, runs a mock HTTP tracker and several mock peers on `127.0.0.1`, and drives the CLI both in-process and as a child process. The peers include one that drops mid-transfer and one that announces its pieces late. Ctrl+C handling is covered too. The DHT tests use mock nodes on `127.0.0.1`. These tests need no network access.
 
 ## Manual smoke test against a real swarm
 
@@ -229,8 +248,9 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 
 - Every file in a torrent is downloaded; you can't choose a subset.
 - BitTorrent v2 and hybrid torrents are rejected.
-- HTTP(S) trackers only. UDP trackers, DHT, and magnet links aren't supported. If `announce` is a UDP tracker, the client uses an HTTP(S) tracker from `announce-list` when there is one.
+- UDP trackers and magnet links aren't supported. If `announce` is a UDP tracker, the client uses an HTTP(S) tracker from `announce-list` when there is one.
 - Download only: the client never uploads to peers.
 - No resuming. An interrupted download starts over.
-- Peers come only from HTTP(S) trackers. Torrents whose trackers return few peers (Ubuntu's returns one) download slowly or not at all, because there's no DHT or peer exchange yet.
-- An unchoked peer that has nothing we still need keeps its connection slot. No keep-alives are sent, so idle peers may disconnect.
+- The DHT is used over IPv4 only, and the client doesn't announce itself there.
+- No UPnP or NAT-PMP: forward the port yourself to accept peers from outside your network.
+- Pieces are requested in order, not rarest first.

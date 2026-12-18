@@ -24,8 +24,14 @@ function pieceHashes(payload: Buffer, pieceLength: number): Buffer {
 }
 
 /** Bencodes a real single-file `.torrent` for `payload`, announcing to `announce`. */
-export function makeTorrentFile(payload: Buffer, pieceLength: number, announce: string, name: string): TorrentFixture {
-  const info = { length: payload.length, name, 'piece length': pieceLength, pieces: pieceHashes(payload, pieceLength) };
+export function makeTorrentFile(
+  payload: Buffer,
+  pieceLength: number,
+  announce: string,
+  name: string,
+  extraInfo: Record<string, unknown> = {},
+): TorrentFixture {
+  const info = { ...extraInfo, length: payload.length, name, 'piece length': pieceLength, pieces: pieceHashes(payload, pieceLength) };
   return fixture(encode({ announce, info }), payload);
 }
 

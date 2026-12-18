@@ -1,11 +1,19 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { Announcer } from './announcer';
-import { DEFAULT_LOW_PEER_THRESHOLD, DownloadProgress, DownloadResult, downloadTorrent } from './downloader';
+import { DEFAULT_DHT_BOOTSTRAP, DhtPeerFinder } from './dht';
+import {
+  DEFAULT_LOW_PEER_THRESHOLD,
+  DownloadProgress,
+  DownloadResult,
+  downloadTorrent,
+  PeersExhaustedError,
+} from './downloader';
 import { validateFilePaths } from './file-layout';
+import { PeerListener } from './peer-listener';
 import { PeerPool, PeerPoolOptions } from './peer-pool';
 import { parseTorrentFile, TorrentMetadata } from './torrent';
-import { DEFAULT_PORT, generatePeerId, PeerAddress } from './tracker';
+import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 
 /** Download progress plus, while no peer is connected, when the next tracker announce is due. */
 export interface ClientProgress extends DownloadProgress {
@@ -28,8 +36,18 @@ export interface ClientOptions {
    * directory the files are saved under.
    */
   out?: string;
-  /** Port reported to the tracker. Default 6881. */
+  /**
+   * Port reported to the tracker. Default 6881. With `listen`, the port to
+   * listen on: if it's taken, one of the next 10 is used, and 0 lets the OS choose.
+   */
   port?: number;
+  /** Accept connections from peers. Default `false`. */
+  listen?: boolean | { host?: string };
+  /**
+   * Also find peers through the DHT (never for a private torrent). Default
+   * `false`. `bootstrap` lists `host:port` of nodes to start from.
+   */
+  dht?: boolean | { bootstrap?: readonly string[] };
   signal?: AbortSignal;
   onEvent?: (event: ClientEvent) => void;
   trackerTimeoutMs?: number;
@@ -42,7 +60,7 @@ export interface ClientOptions {
   /** Fail after this long with no connected peer. Default 5 minutes. */
   peerTimeoutMs?: number;
   /** Reconnect backoff for peers that disconnect. */
-  reconnect?: Omit<PeerPoolOptions, 'now'>;
+  reconnect?: Omit<PeerPoolOptions, 'now' | 'accept'>;
   maxConnections?: number;
   /** Working directory used to resolve relative paths. Default `process.cwd()`. */
   cwd?: string;
@@ -106,8 +124,9 @@ function describeLoadError(err: unknown): string {
 }
 
 /**
- * Downloads a torrent: parse `.torrent` -> check file paths -> announce to
- * tracker -> download from peers -> verified file(s) on disk.
+ * Downloads a torrent: parse `.torrent` -> check file paths -> listen for
+ * peers -> announce to trackers and search the DHT -> download from peers ->
+ * verified file(s) on disk.
  */
 export async function downloadFromTorrentFile(
   torrentPath: string,
@@ -129,43 +148,93 @@ export async function downloadFromTorrentFile(
   const outputPath = await resolveOutputPath(torrent.name, options.out, cwd, { multiFile: torrent.isMultiFile });
   emit({ type: 'metadata', torrent, outputPath });
 
+  const log = (message: string): void => emit({ type: 'log', message });
   const peerId = generatePeerId();
-  const port = options.port ?? DEFAULT_PORT;
-  // A tracker may list us back to ourselves; skip our own address on loopback.
-  const notSelf = (peers: PeerAddress[]): PeerAddress[] =>
-    peers.filter((p) => !(p.port === port && /^(127\.|::1$|localhost$)/.test(p.ip)));
+  const listener = options.listen ? await openListener(torrent, peerId, options, log) : undefined;
+  const port = listener?.port ?? (options.port || DEFAULT_PORT);
 
-  const pool = new PeerPool(options.reconnect);
+  // A tracker may list us back to ourselves; skip our own address on loopback.
+  const notSelf = (peer: PeerAddress): boolean => !(peer.port === port && isLoopbackIp(peer.ip));
+  const pool = new PeerPool({ ...options.reconnect, accept: notSelf });
   let verifiedBytes = 0;
   let activePeers = 0;
-  const announcer = new Announcer(torrent, peerId, {
-    port,
-    stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
-    onPeers: (peers, url) => {
-      const added = pool.add(notSelf(peers));
-      emit({ type: 'log', message: `Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)` });
-    },
-    wantMorePeers: () => activePeers < DEFAULT_LOW_PEER_THRESHOLD,
-    log: (message) => emit({ type: 'log', message }),
-    ...(options.trackerTimeoutMs !== undefined && { timeoutMs: options.trackerTimeoutMs }),
-    ...(options.trackerRetryDelaysMs !== undefined && { firstRetryDelaysMs: options.trackerRetryDelaysMs }),
-    ...(options.minAnnounceGapMs !== undefined && { minAnnounceGapMs: options.minAnnounceGapMs }),
-    ...(options.trackerFailureBackoffMs !== undefined && { failureBackoffMs: options.trackerFailureBackoffMs }),
-  });
+  const wantMorePeers = (): boolean => activePeers < DEFAULT_LOW_PEER_THRESHOLD;
 
+  // Peers of a private torrent may come only from its trackers (BEP 27).
+  const useDht = options.dht !== undefined && options.dht !== false && !torrent.isPrivate;
+  let onFirstDhtPeers: () => void = () => undefined;
+  const firstDhtPeers = new Promise<void>((resolve) => (onFirstDhtPeers = resolve));
+  const dht = useDht
+    ? new DhtPeerFinder(torrent.infoHash, {
+        bootstrap: (typeof options.dht === 'object' ? options.dht.bootstrap : undefined) ?? DEFAULT_DHT_BOOTSTRAP,
+        onPeers: (peers) => {
+          pool.add(peers);
+          onFirstDhtPeers();
+        },
+        wantMorePeers,
+        log,
+      })
+    : undefined;
+
+  let announcer: Announcer | undefined;
   let completed = false;
   let tick: NodeJS.Timeout | undefined;
   try {
-    const peers = notSelf(await announcer.start(options.signal));
-    emit({ type: 'peers', count: peers.length });
-    if (peers.length === 0) {
-      throw new Error('Tracker returned no peers');
+    /** Why the trackers gave us nothing to start with. The DHT or incoming peers may still save the download. */
+    let trackerError: Error | undefined;
+    let trackerAnswered = false;
+    let trackersDone: Promise<void> = Promise.resolve();
+    try {
+      announcer = new Announcer(torrent, peerId, {
+        port,
+        stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
+        onPeers: (peers, url) => {
+          const added = pool.add(peers);
+          log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`);
+        },
+        wantMorePeers,
+        log,
+        keepTrying: dht !== undefined,
+        ...(options.trackerTimeoutMs !== undefined && { timeoutMs: options.trackerTimeoutMs }),
+        ...(options.trackerRetryDelaysMs !== undefined && { firstRetryDelaysMs: options.trackerRetryDelaysMs }),
+        ...(options.minAnnounceGapMs !== undefined && { minAnnounceGapMs: options.minAnnounceGapMs }),
+        ...(options.trackerFailureBackoffMs !== undefined && { failureBackoffMs: options.trackerFailureBackoffMs }),
+      });
+      trackersDone = announcer.start(options.signal).then(
+        (found) => {
+          trackerAnswered = true;
+          const peers = found.filter(notSelf);
+          emit({ type: 'peers', count: peers.length });
+          pool.add(peers);
+          if (peers.length === 0) {
+            trackerError = new Error('Tracker returned no peers');
+          }
+        },
+        (err: Error) => {
+          trackerError = err;
+        },
+      );
+    } catch (err) {
+      trackerError = err as Error; // only UDP trackers
+    }
+
+    dht?.start();
+    await (dht ? Promise.race([trackersDone, firstDhtPeers]) : trackersDone);
+    if (options.signal?.aborted) {
+      throw trackerError ?? new Error('Download aborted');
+    }
+    // With the DHT there may be peers later. With only a listener, peers can
+    // still reach us if a tracker answered, since it now lists us.
+    const canWait = dht !== undefined || (listener !== undefined && trackerAnswered);
+    if (trackerError && !canWait) {
+      throw trackerError as Error;
     }
 
     let latest: DownloadProgress | undefined;
     const emitProgress = (): void => {
       if (!latest) return;
-      const next = latest.activePeers === 0 ? announcer.nextAnnounceAt() : undefined;
+      const waiting = latest.activePeers === 0 && latest.completedPieces < latest.totalPieces;
+      const next = waiting ? announcer?.nextAnnounceAt() : undefined;
       emit({
         type: 'progress',
         progress: next === undefined ? latest : { ...latest, nextAnnounceInMs: Math.max(0, next - Date.now()) },
@@ -173,26 +242,62 @@ export async function downloadFromTorrentFile(
     };
     tick = setInterval(emitProgress, PROGRESS_TICK_MS);
 
-    const result = await downloadTorrent(torrent, peers, {
+    const result = await downloadTorrent(torrent, [], {
       outputPath,
       peerId,
       pool,
-      onPeersLow: () => announcer.requestMorePeers(),
+      onPeersLow: () => {
+        announcer?.requestMorePeers();
+        dht?.requestMorePeers();
+      },
       onProgress: (progress) => {
         latest = progress;
         verifiedBytes = progress.downloadedBytes;
         activePeers = progress.activePeers;
         emitProgress();
       },
-      log: (message) => emit({ type: 'log', message }),
+      log,
+      pex: !torrent.isPrivate,
+      ...(listener !== undefined && { incoming: listener }),
       ...(options.signal !== undefined && { signal: options.signal }),
       ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
       ...(options.peerTimeoutMs !== undefined && { peerTimeoutMs: options.peerTimeoutMs }),
+    }).catch((err: Error) => {
+      // Nobody ever gave us a peer: say what went wrong with the trackers instead.
+      if (err instanceof PeersExhaustedError && trackerError && pool.size === 0 && verifiedBytes === 0) {
+        throw new Error(`No peers found${dht ? ' (the DHT found none either)' : ''}. ${trackerError.message}`);
+      }
+      throw err;
     });
     completed = true;
     return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
   } finally {
     clearInterval(tick);
-    await announcer.stop(completed ? 'completed' : 'stopped');
+    await Promise.all([announcer?.stop(completed ? 'completed' : 'stopped'), dht?.stop(), listener?.close()]);
+  }
+}
+
+/** Starts listening for peers. Not being able to is only a warning: we can still connect to others. */
+async function openListener(
+  torrent: TorrentMetadata,
+  peerId: Buffer,
+  options: ClientOptions,
+  log: (message: string) => void,
+): Promise<PeerListener | undefined> {
+  const port = options.port ?? DEFAULT_PORT;
+  try {
+    const listener = await PeerListener.open({
+      port,
+      infoHash: torrent.infoHash,
+      peerId,
+      numPieces: torrent.pieceHashes.length,
+      log,
+      ...(typeof options.listen === 'object' && options.listen.host !== undefined && { host: options.listen.host }),
+    });
+    log(`Listening for peers on port ${listener.port}${port !== 0 && listener.port !== port ? ` (port ${port} is not available)` : ''}`);
+    return listener;
+  } catch (err) {
+    log(`Not accepting incoming peers: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
   }
 }

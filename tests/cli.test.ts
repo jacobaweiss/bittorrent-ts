@@ -26,6 +26,7 @@ describe('parseCliArgs', () => {
       help: false,
       verbose: false,
       port: 6881,
+      dht: true,
       torrentPath: 'file.torrent',
     });
   });
@@ -35,6 +36,7 @@ describe('parseCliArgs', () => {
       help: false,
       verbose: true,
       port: 7000,
+      dht: true,
       torrentPath: 'a.torrent',
       out: 'out.iso',
     });
@@ -48,6 +50,13 @@ describe('parseCliArgs', () => {
     });
   });
 
+  it('parses the DHT options and port 0', () => {
+    expect(parseCliArgs(['a.torrent', '--no-dht', '-p', '0'])).toMatchObject({ dht: false, port: 0 });
+    expect(
+      parseCliArgs(['a.torrent', '--dht-bootstrap', 'one.example:1', '--dht-bootstrap=127.0.0.1:2']),
+    ).toMatchObject({ dht: true, dhtBootstrap: ['one.example:1', '127.0.0.1:2'] });
+  });
+
   it('allows --help without a torrent path', () => {
     expect(parseCliArgs(['--help']).help).toBe(true);
     expect(parseCliArgs(['-h', 'x.torrent']).help).toBe(true);
@@ -57,7 +66,8 @@ describe('parseCliArgs', () => {
     [[], /Missing <torrent-file>/],
     [['a.torrent', 'b.torrent'], /Expected one <torrent-file>/],
     [['a.torrent', '--bogus'], /bogus/],
-    [['a.torrent', '-p', '0'], /Invalid port "0"/],
+    [['a.torrent', '-p', '-1'], /Invalid port|argument is ambiguous/],
+    [['a.torrent', '--dht-bootstrap', 'nowhere'], /--dht-bootstrap: Invalid address "nowhere"/],
     [['a.torrent', '-p', '65536'], /Invalid port/],
     [['a.torrent', '-p', '12.5'], /Invalid port/],
     [['a.torrent', '-p', 'abc'], /Invalid port/],

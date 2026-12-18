@@ -1,10 +1,12 @@
 import * as fs from 'fs/promises';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { ClientEvent, downloadFromTorrentFile, resolveOutputPath, safeFileName } from '../src/client';
+import { startMockDhtNode } from './helpers/mock-dht';
 import { MockPeer } from './helpers/mock-peer';
-import { makeTorrentFile, MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
+import { compactPeers, makeTorrentFile, MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
 
 describe('safeFileName', () => {
   it('keeps ordinary names', () => {
@@ -177,3 +179,107 @@ describe('downloadFromTorrentFile with a live tracker', () => {
     expect(progress.some((ms) => ms !== undefined && ms > 50_000 && ms <= 60_000)).toBe(true);
   });
 });
+
+describe('downloadFromTorrentFile with the DHT and incoming peers', () => {
+  let dir: string;
+  let cleanups: Array<() => Promise<void>> = [];
+  const payload = crypto.randomBytes(16384 * 4);
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'client-dht-'));
+  });
+
+  afterEach(async () => {
+    await Promise.all(cleanups.splice(0).map((fn) => fn()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /** Writes `t.torrent` for `announce`, and starts a seed plus a DHT node that knows about it. */
+  async function setup(announce: string, extraInfo: Record<string, unknown> = {}) {
+    const { file, torrent } = makeTorrentFile(payload, 16384, announce, 'dht.bin', extraInfo);
+    await fs.writeFile(path.join(dir, 't.torrent'), file);
+    const seed = await MockPeer.start(torrent, { extended: [] });
+    const node = await startMockDhtNode({ values: [compactPeers([seed.address])] });
+    cleanups.push(() => seed.close(), node.close);
+    return { seed, node, torrent, dht: { bootstrap: [`127.0.0.1:${node.port}`] } };
+  }
+
+  async function tracker(options: MockTrackerOptions, peers: Array<{ ip: string; port: number }> = []) {
+    const started = await startMockTracker(peers, options);
+    cleanups.push(() => started.close());
+    return started;
+  }
+
+  const run = (options: Parameters<typeof downloadFromTorrentFile>[1] = {}) =>
+    downloadFromTorrentFile('t.torrent', { cwd: dir, trackerRetryDelaysMs: [], ...options });
+  const saved = async () => (await fs.readFile(path.join(dir, 'dht.bin'))).equals(payload);
+
+  it('finishes through the DHT without waiting for a tracker that hangs', async () => {
+    const { dht } = await setup((await tracker({ respond: () => 'hang' })).announceUrl);
+    await run({ dht });
+    expect(await saved()).toBe(true);
+  });
+
+  it('uses the DHT for a torrent with only UDP trackers', async () => {
+    const { dht } = await setup('udp://tracker.invalid:80/announce');
+    await run({ dht });
+    expect(await saved()).toBe(true);
+    await expect(run()).rejects.toThrow(/No HTTP\(S\) tracker found/);
+  });
+
+  it('reports the tracker errors when the DHT finds nobody before the peer timeout', async () => {
+    await setup((await tracker({ failureReason: 'unregistered torrent' })).announceUrl);
+    const empty = await startMockDhtNode();
+    cleanups.push(empty.close);
+    const started = Date.now();
+    await expect(run({ dht: { bootstrap: [`127.0.0.1:${empty.port}`] }, peerTimeoutMs: 300 })).rejects.toThrow(
+      /^No peers found \(the DHT found none either\)\. All trackers failed:[\s\S]*unregistered torrent/,
+    );
+    expect(Date.now() - started).toBeGreaterThanOrEqual(290);
+    expect(await fs.readdir(dir)).toEqual(['t.torrent']);
+  });
+
+  it('never uses the DHT or peer exchange for a private torrent', async () => {
+    const peers: Array<{ ip: string; port: number }> = [];
+    const { seed, node, dht } = await setup((await tracker({}, peers)).announceUrl, { private: 1 });
+    peers.push(seed.address);
+    await run({ dht });
+    expect(await saved()).toBe(true);
+    expect(node.queries).toEqual([]);
+    expect(seed.stats.extended[0]?.toString('latin1')).toContain('1:mde');
+  });
+
+  it('announces the port it really listens on, and downloads from a peer that connects to it', async () => {
+    const announces = await tracker({});
+    const { seed, torrent } = await setup(announces.announceUrl);
+    const taken = net.createServer();
+    await new Promise<void>((resolve) => taken.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => taken.close(() => resolve())));
+    const { port } = taken.address() as net.AddressInfo;
+
+    // The tracker knows no other peers, but it now lists us, so one can connect.
+    const done = run({ listen: { host: '127.0.0.1' }, port });
+    await waitFor(() => announces.requests.length > 0);
+    const announced = Number(/&port=(\d+)/.exec(announces.requests[0] as string)?.[1]);
+    expect(announced).toBeGreaterThan(port);
+    expect(announced).toBeLessThanOrEqual(port + 10);
+    void seed.dial(announced, torrent);
+    await done;
+    expect(await saved()).toBe(true);
+    // The port is free again.
+    await expect(seed.dial(announced, torrent)).resolves.toBeUndefined();
+  });
+
+  it('still fails at once when no tracker, DHT, or incoming peer can help', async () => {
+    await setup((await tracker({})).announceUrl);
+    await expect(run()).rejects.toThrow('Tracker returned no peers');
+  });
+});
+
+async function waitFor(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 4000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}

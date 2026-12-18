@@ -40,6 +40,8 @@ export interface AnnouncerOptions {
   timeoutMs?: number;
   /** Retries for the first announce (tracker defaults when omitted). Later announces use backoff instead. */
   firstRetryDelaysMs?: readonly number[];
+  /** Keep retrying in the background when every tracker fails the first announce. Default `false`. */
+  keepTrying?: boolean;
   numwant?: number;
   minAnnounceGapMs?: number;
   failureBackoffMs?: number;
@@ -105,7 +107,8 @@ export class Announcer {
   /**
    * Announces `event=started` to every tracker (with retries) and returns the
    * merged peers. Succeeds if any tracker answers; trackers that failed are
-   * retried later in the background. Throws if every tracker fails.
+   * retried later in the background. Throws if every tracker fails; with
+   * `keepTrying` they're still retried in the background until `stop()`.
    */
   async start(signal?: AbortSignal): Promise<PeerAddress[]> {
     const onAbort = (): void => this.controller.abort();
@@ -120,7 +123,9 @@ export class Announcer {
       }
       const responses = results.flatMap((r) => ('response' in r ? [r.response] : []));
       if (responses.length === 0) {
-        this.clearTimers();
+        if (!this.options.keepTrying) {
+          this.clearTimers();
+        }
         throw allTrackersFailedError(results);
       }
       return mergePeers(responses.map((r) => r.peers));

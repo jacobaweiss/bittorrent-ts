@@ -129,6 +129,20 @@ describe('Announcer', () => {
     expect(announcer.nextAnnounceAt()).toBeUndefined();
   });
 
+  it('keeps retrying after a failed first announce when asked to', async () => {
+    const t = await tracker([A], { respond: (_url, n) => (n === 0 ? { status: 500 } : undefined) });
+    const found: PeerAddress[] = [];
+    const announcer = make(torrent(t.announceUrl), {
+      keepTrying: true,
+      failureBackoffMs: 20,
+      onPeers: (peers) => found.push(...peers),
+    });
+    await expect(announcer.start()).rejects.toThrow(/All trackers failed/);
+    await sleep(150);
+    expect(found).toEqual([A]);
+    expect(t.requests[1]).toContain('event=started');
+  });
+
   it('keeps going after a mid-download failure, retrying with growing backoff', async () => {
     const t = await tracker([], {
       respond: (_url, n) => (n === 0 ? { interval: 1, 'min interval': 0, peers: Buffer.alloc(0) } : { status: 503 }),
