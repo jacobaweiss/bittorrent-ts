@@ -9,7 +9,7 @@ import { DEFAULT_PORT } from './tracker';
 export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
 
 Download a single-file or multi-file torrent. Peers come from HTTP(S)
-trackers, the DHT, peer exchange, and peers that connect to you.
+and UDP trackers, the DHT, peer exchange, and peers that connect to you.
 
 Options:
   -o, --out <path>     Output file, or an existing directory to save into
@@ -18,7 +18,9 @@ Options:
   -p, --port <number>  Port to accept peers on and report to trackers
                        (default: ${DEFAULT_PORT}). If it's taken, the next free one
                        of the 10 after it is used. 0 picks any free port.
-  --no-dht             Don't look for peers in the DHT
+  --no-dht             Don't look for peers in the DHT. UDP trackers are still
+                       used; see --no-udp.
+  --no-udp             Send no UDP traffic: no DHT and no UDP trackers
   --dht-bootstrap <host:port>
                        DHT node to start from instead of the well-known ones
                        (can be repeated)
@@ -39,6 +41,7 @@ export interface CliArgs {
   out?: string;
   port: number;
   dht: boolean;
+  udp: boolean;
   /** `host:port` of DHT nodes to start from; undefined means the well-known ones. */
   dhtBootstrap?: string[];
   /** Seconds; undefined means the default. */
@@ -59,6 +62,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         port: { type: 'string', short: 'p' },
         'peer-timeout': { type: 'string' },
         'no-dht': { type: 'boolean' },
+        'no-udp': { type: 'boolean' },
         'dht-bootstrap': { type: 'string', multiple: true },
         verbose: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
@@ -103,7 +107,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       throw new UsageError(`Invalid peer timeout "${rawTimeout}": must be a whole number of seconds, at least 1`);
     }
   }
-  const dht = values['no-dht'] !== true;
+  const udp = values['no-udp'] !== true;
+  const dht = udp && values['no-dht'] !== true;
   const dhtBootstrap = values['dht-bootstrap'];
   try {
     dhtBootstrap?.forEach(parseHostPort);
@@ -111,7 +116,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, port, dht };
+    return { help, verbose, port, dht, udp };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument');
@@ -127,6 +132,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     verbose,
     port,
     dht,
+    udp,
     torrentPath: positionals[0] as string,
     ...(values.out !== undefined && { out: values.out }),
     ...(peerTimeout !== undefined && { peerTimeout }),
@@ -335,6 +341,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     const result = await downloadFromTorrentFile(args.torrentPath, {
       port: args.port,
       listen: true,
+      udp: args.udp,
       dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
       signal: controller.signal,
       ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),

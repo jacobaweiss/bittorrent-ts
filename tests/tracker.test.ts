@@ -404,29 +404,32 @@ describe('tracker response parsing', () => {
   });
 
   describe('selectTrackerUrls', () => {
-    it('prefers an HTTP(S) announce, then HTTP(S) announce-list entries, de-duplicated', () => {
+    it('returns announce, then the announce-list entries, de-duplicated, skipping unsupported ones', () => {
       expect(
         selectTrackerUrls({
           announce: 'http://a.example/announce',
           announceList: [
             ['udp://b.example:80/announce', 'http://a.example/announce'],
-            ['https://c.example/announce', 'not a url'],
+            ['https://c.example/announce', 'not a url', 'wss://d.example'],
           ],
         }),
-      ).toEqual(['http://a.example/announce', 'https://c.example/announce']);
+      ).toEqual(['http://a.example/announce', 'udp://b.example:80/announce', 'https://c.example/announce']);
     });
 
-    it('skips a UDP announce in favour of announce-list HTTP trackers', () => {
+    it('leaves out UDP trackers when UDP is off', () => {
       expect(
-        selectTrackerUrls({
-          announce: 'udp://tracker.example:1337/announce',
-          announceList: [['udp://x.example:1/a'], ['http://y.example/announce']],
-        }),
+        selectTrackerUrls(
+          {
+            announce: 'udp://tracker.example:1337/announce',
+            announceList: [['udp://x.example:1/a'], ['http://y.example/announce']],
+          },
+          { udp: false },
+        ),
       ).toEqual(['http://y.example/announce']);
     });
 
-    it('returns an empty list when only UDP trackers exist', () => {
-      expect(selectTrackerUrls({ announce: 'udp://tracker.example:1337/announce' })).toEqual([]);
+    it('returns an empty list when there is no supported tracker', () => {
+      expect(selectTrackerUrls({ announce: 'wss://tracker.example/announce' })).toEqual([]);
     });
   });
 });
@@ -552,21 +555,21 @@ describe('requestPeers (HTTP tracker client)', () => {
     ).rejects.toThrow(/timed out/);
   });
 
-  it('uses an HTTP tracker from announce-list when announce is UDP', async () => {
+  it('uses a tracker from announce-list when announce is not supported', async () => {
     const announce = await startTracker((_req, res) => {
       res.end(encode({ interval: 30, peers: compactPeers(['5.6.7.8', 9000]) }));
     });
     const result = await requestPeers(
-      torrentFor('udp://tracker.example:1337/announce', [['udp://other.example:6969'], [announce]]),
+      torrentFor('wss://tracker.example/announce', [['wss://other.example'], [announce]]),
       peerId,
     );
     expect(result.peers).toEqual([{ ip: '5.6.7.8', port: 9000 }]);
   });
 
-  it('fails clearly when only UDP trackers exist', async () => {
+  it('fails clearly when no supported tracker exists', async () => {
     await expect(
-      requestPeers(torrentFor('udp://tracker.example:1337/announce'), peerId),
-    ).rejects.toThrow(/No HTTP\(S\) tracker found/);
+      requestPeers(torrentFor('wss://tracker.example/announce'), peerId),
+    ).rejects.toThrow(/No HTTP\(S\) or UDP tracker found/);
   });
 
   it('falls back to the next HTTP tracker when one fails', async () => {

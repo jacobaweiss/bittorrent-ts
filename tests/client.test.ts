@@ -7,6 +7,7 @@ import { decode, encode } from '../src/bencode';
 import { ClientEvent, downloadFromTorrentFile, resolveOutputPath, safeFileName } from '../src/client';
 import { startMockDhtNode } from './helpers/mock-dht';
 import { MockPeer } from './helpers/mock-peer';
+import { startMockUdpTracker } from './helpers/mock-udp-tracker';
 import { compactPeers, makeTorrentFile, MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
 
 describe('safeFileName', () => {
@@ -238,11 +239,32 @@ describe('downloadFromTorrentFile with the DHT and incoming peers', () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
-  it('uses the DHT for a torrent with only UDP trackers', async () => {
-    const { dht } = await setup('udp://tracker.invalid:80/announce');
+  it('uses the DHT for a torrent with no tracker it supports', async () => {
+    const { dht } = await setup('wss://tracker.invalid/announce');
     await run({ dht });
     expect(await saved()).toBe(true);
-    await expect(run()).rejects.toThrow(/No HTTP\(S\) tracker found/);
+    await expect(run()).rejects.toThrow(/No HTTP\(S\) or UDP tracker found/);
+  });
+
+  it('downloads with peers from a UDP tracker, without the DHT', async () => {
+    const peers: Array<{ ip: string; port: number }> = [];
+    const udp = await startMockUdpTracker({ peers: () => compactPeers(peers) });
+    cleanups.push(udp.close);
+    const { seed } = await setup(udp.announceUrl);
+    peers.push(seed.address);
+    await run();
+    expect(await saved()).toBe(true);
+    expect(udp.announces.map((a) => a.event)).toEqual([2, 1]);
+    expect(udp.announces[1]).toMatchObject({ downloaded: payload.length, left: 0 });
+  });
+
+  it('sends no UDP at all with udp: false', async () => {
+    const udp = await startMockUdpTracker();
+    cleanups.push(udp.close);
+    const { node, dht } = await setup(udp.announceUrl);
+    await expect(run({ dht, udp: false })).rejects.toThrow(/No HTTP\(S\) tracker found \(UDP is turned off\)/);
+    expect(node.queries).toEqual([]);
+    expect(udp.connects).toEqual([]);
   });
 
   it('reports the tracker errors when the DHT finds nobody before the peer timeout', async () => {

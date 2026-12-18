@@ -8,10 +8,12 @@ import {
   MAX_CONCURRENT_ANNOUNCES,
   mapWithLimit,
   mergePeers,
+  noTrackerError,
   PeerAddress,
   selectTrackerUrls,
   TrackerResponse,
   TrackerResult,
+  TrackerSelection,
   TrackerTorrent,
 } from './tracker';
 
@@ -23,7 +25,7 @@ export const DEFAULT_FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
 /** The final `completed`/`stopped` announce must never hold up exit for longer than this. */
 export const DEFAULT_STOP_TIMEOUT_MS = 1_500;
 
-export interface AnnouncerOptions {
+export interface AnnouncerOptions extends TrackerSelection {
   port?: number;
   /** Current totals reported to trackers. `uploaded` is always 0 (download-only). */
   stats: () => { downloaded: number; left: number };
@@ -67,7 +69,7 @@ interface TrackerState {
 }
 
 /**
- * Talks to every HTTP(S) tracker of a torrent for the length of a download:
+ * Talks to every HTTP(S) and UDP tracker of a torrent for the length of a download:
  * the first announce (`event=started`), regular re-announces on each
  * tracker's `interval` (never more often than `min interval` or
  * `minAnnounceGapMs`), early announces when the download is short of peers,
@@ -87,9 +89,9 @@ export class Announcer {
   ) {
     this.port = options.port ?? DEFAULT_PORT;
     this.gapMs = options.minAnnounceGapMs ?? DEFAULT_MIN_ANNOUNCE_GAP_MS;
-    const urls = selectTrackerUrls(torrent);
+    const urls = selectTrackerUrls(torrent, options);
     if (urls.length === 0) {
-      throw new Error('No HTTP(S) tracker found (UDP trackers are not supported)');
+      throw noTrackerError(options);
     }
     this.trackers = urls.map((url) => ({
       url,

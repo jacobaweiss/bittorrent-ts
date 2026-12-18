@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import { setTimeout as sleep } from 'timers/promises';
 import { asBuffer, asDict, asList, asNumber, asString, decode } from './bencode';
 import { TorrentMetadata } from './torrent';
+import { udpAnnounce, UdpTrackerFailure, UdpTrackerTimeoutError, UdpTrackerUrlError } from './udp-tracker';
 
 export const PEER_ID_LENGTH = 20;
 export const INFO_HASH_LENGTH = 20;
@@ -76,6 +77,33 @@ function assertNonNegativeInteger(value: number, name: string): void {
   }
 }
 
+/** Checks what every kind of tracker is sent, and fills in the default totals. */
+function checkAnnounceInputs(
+  torrent: Pick<TorrentMetadata, 'infoHash' | 'length'>,
+  peerId: Buffer,
+  port: number,
+  totals: { uploaded?: number; downloaded?: number; left?: number },
+): { uploaded: number; downloaded: number; left: number } {
+  if (torrent.infoHash.length !== INFO_HASH_LENGTH) {
+    throw new Error(
+      `Invalid "infoHash": expected ${INFO_HASH_LENGTH} bytes, got ${torrent.infoHash.length}`,
+    );
+  }
+  if (peerId.length !== PEER_ID_LENGTH) {
+    throw new Error(
+      `Invalid "peerId": expected ${PEER_ID_LENGTH} bytes, got ${peerId.length}`,
+    );
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid "port": must be an integer between 1 and 65535`);
+  }
+  const { uploaded = 0, downloaded = 0, left = torrent.length } = totals;
+  assertNonNegativeInteger(uploaded, 'uploaded');
+  assertNonNegativeInteger(downloaded, 'downloaded');
+  assertNonNegativeInteger(left, 'left');
+  return { uploaded, downloaded, left };
+}
+
 /**
  * Builds an HTTP(S) tracker announce URL with properly percent-encoded binary
  * `info_hash` and `peer_id` parameters, preserving any existing query parameters.
@@ -95,28 +123,8 @@ export function buildTrackerUrl(
   // Validate structural URL syntax without altering query encoding via URLSearchParams.
   new URL(baseUrl);
 
-  if (torrent.infoHash.length !== INFO_HASH_LENGTH) {
-    throw new Error(
-      `Invalid "infoHash": expected ${INFO_HASH_LENGTH} bytes, got ${torrent.infoHash.length}`,
-    );
-  }
-  if (peerId.length !== PEER_ID_LENGTH) {
-    throw new Error(
-      `Invalid "peerId": expected ${PEER_ID_LENGTH} bytes, got ${peerId.length}`,
-    );
-  }
-
   const port = options.port ?? DEFAULT_PORT;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid "port": must be an integer between 1 and 65535`);
-  }
-
-  const uploaded = options.uploaded ?? 0;
-  const downloaded = options.downloaded ?? 0;
-  const left = options.left ?? torrent.length;
-  assertNonNegativeInteger(uploaded, 'uploaded');
-  assertNonNegativeInteger(downloaded, 'downloaded');
-  assertNonNegativeInteger(left, 'left');
+  const { uploaded, downloaded, left } = checkAnnounceInputs(torrent, peerId, port, options);
 
   const compactValue =
     options.compact === undefined
@@ -180,6 +188,11 @@ export const DEFAULT_TRACKER_TIMEOUT_MS = 15_000;
  */
 export const DEFAULT_TRACKER_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
 export const DEFAULT_ANNOUNCE_INTERVAL = 1800;
+/**
+ * Longest `interval` believed, in seconds. A larger one is useless, and past
+ * 24 days it overflows `setTimeout`, which would then fire at once.
+ */
+export const MAX_ANNOUNCE_INTERVAL = 24 * 60 * 60;
 /** Peers to ask each tracker for. */
 export const DEFAULT_NUMWANT = 50;
 /** Trackers announced to at the same time. */
@@ -309,31 +322,42 @@ export type TrackerTorrent = Pick<
   'announce' | 'announceList' | 'infoHash' | 'length'
 >;
 
-function isHttpTrackerUrl(url: string): boolean {
+function urlProtocol(url: string): string | undefined {
   try {
-    const { protocol } = new URL(url);
-    return protocol === 'http:' || protocol === 'https:';
+    return new URL(url).protocol;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
+export interface TrackerSelection {
+  /** Use `udp://` trackers. Default `true`. */
+  udp?: boolean;
+}
+
 /**
- * Returns the HTTP(S) tracker URLs to try, in order: `announce` first (if it is
- * HTTP(S)), then every HTTP(S) entry of `announce-list`, de-duplicated. UDP and
- * other schemes are skipped because only HTTP(S) trackers are supported.
+ * Returns the tracker URLs to announce to, in order: `announce` first, then
+ * every entry of `announce-list`, de-duplicated. Only HTTP(S) and UDP trackers
+ * are supported, so others (such as `wss:`) are skipped.
  */
 export function selectTrackerUrls(
   torrent: Pick<TorrentMetadata, 'announce' | 'announceList'>,
+  { udp = true }: TrackerSelection = {},
 ): string[] {
+  const protocols = ['http:', 'https:', ...(udp ? ['udp:'] : [])];
   const candidates = [torrent.announce, ...(torrent.announceList ?? []).flat()];
   const urls: string[] = [];
   for (const candidate of candidates) {
-    if (isHttpTrackerUrl(candidate) && !urls.includes(candidate)) {
+    if (protocols.includes(urlProtocol(candidate) ?? '') && !urls.includes(candidate)) {
       urls.push(candidate);
     }
   }
   return urls;
+}
+
+/** The error for a torrent where `selectTrackerUrls` finds nothing. */
+export function noTrackerError({ udp = true }: TrackerSelection = {}): Error {
+  return new Error(udp ? 'No HTTP(S) or UDP tracker found' : 'No HTTP(S) tracker found (UDP is turned off)');
 }
 
 /**
@@ -397,6 +421,11 @@ export class TrackerFailureError extends Error {
   }
 }
 
+/** Drops unconnectable entries (port 0, multicast, ...) and duplicates. */
+function usablePeers(peers: PeerAddress[]): PeerAddress[] {
+  return mergePeers([peers.filter(isConnectablePeer)]);
+}
+
 /**
  * Parses a Bencoded tracker announce response body.
  */
@@ -419,6 +448,7 @@ export function parseTrackerResponse(body: Buffer): TrackerResponse {
     if (!Number.isInteger(interval) || interval <= 0) {
       throw new Error(`Invalid "interval": must be a positive integer`);
     }
+    interval = Math.min(interval, MAX_ANNOUNCE_INTERVAL);
   }
 
   const rawPeers = response['peers'];
@@ -436,22 +466,11 @@ export function parseTrackerResponse(body: Buffer): TrackerResponse {
     parsed.push(...parseCompactPeers6(asBuffer(rawPeers6, 'peers6')));
   }
 
-  // Drop unconnectable entries (port 0, multicast, ...) and duplicates.
-  const seen = new Set<string>();
-  const peers = parsed.filter((peer) => {
-    const key = formatPeer(peer);
-    if (!isConnectablePeer(peer) || seen.has(key)) {
-      return false;
-    }
-    seen.add(key);
-    return true;
-  });
-
-  const result: TrackerResponse = { interval, peers };
+  const result: TrackerResponse = { interval, peers: usablePeers(parsed) };
   // Optional fields are informational: ignore malformed values rather than reject the peers.
   const minInterval = response['min interval'];
   if (typeof minInterval === 'number' && Number.isInteger(minInterval) && minInterval > 0) {
-    result.minInterval = minInterval;
+    result.minInterval = Math.min(minInterval, MAX_ANNOUNCE_INTERVAL);
   }
   if (Buffer.isBuffer(response['tracker id']) && response['tracker id'].length > 0) {
     result.trackerId = response['tracker id'].toString('latin1');
@@ -484,7 +503,7 @@ function errorMessage(err: unknown): string {
   return typeof causeMessage === 'string' ? `${text} (${causeMessage})` : text;
 }
 
-async function announceToTracker(
+async function announceToHttpTracker(
   url: string,
   timeoutMs: number,
   signal: AbortSignal | undefined,
@@ -548,6 +567,28 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<Buffer>
   return Buffer.concat(chunks, total);
 }
 
+async function announceToUdpTracker(
+  url: string,
+  request: Parameters<typeof udpAnnounce>[1],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<TrackerResponse> {
+  try {
+    const { interval, peers, ipv6 } = await udpAnnounce(url, request, { timeoutMs, ...(signal && { signal }) });
+    return {
+      interval: Math.min(interval || DEFAULT_ANNOUNCE_INTERVAL, MAX_ANNOUNCE_INTERVAL),
+      peers: usablePeers(ipv6 ? parseCompactPeers6(peers) : parseCompactPeers(peers)),
+    };
+  } catch (err) {
+    if (err instanceof UdpTrackerFailure) {
+      throw new TrackerFailureError(err.reason);
+    }
+    // After a timeout, the request has already been sent several times.
+    const retryable = !(err instanceof UdpTrackerTimeoutError || err instanceof UdpTrackerUrlError);
+    throw new TrackerRequestError(errorMessage(err), retryable);
+  }
+}
+
 export interface AnnounceOptions extends RequestPeersOptions {
   uploaded?: number;
   downloaded?: number;
@@ -559,7 +600,7 @@ export interface AnnounceOptions extends RequestPeersOptions {
 }
 
 /**
- * Announces to one tracker URL. A temporary failure (HTTP 5xx/429, timeout,
+ * Announces to one HTTP(S) or UDP tracker URL. A temporary failure (HTTP 5xx/429, timeout,
  * network error) is retried after each of `retryDelaysMs`; permanent failures
  * (a `failure reason`, other 4xx, malformed responses) throw straight away.
  * The error message says how many attempts were made.
@@ -571,21 +612,29 @@ export async function announce(
   port: number = DEFAULT_PORT,
   options: AnnounceOptions = {},
 ): Promise<TrackerResponse> {
-  // Validates infoHash/peerId/port; invalid inputs throw immediately.
-  const url = buildTrackerUrl({ ...torrent, announce: trackerUrl }, peerId, {
+  // Invalid inputs throw immediately.
+  const params = {
     port,
     numwant: options.numwant ?? DEFAULT_NUMWANT,
-    ...(options.uploaded !== undefined && { uploaded: options.uploaded }),
-    ...(options.downloaded !== undefined && { downloaded: options.downloaded }),
-    ...(options.left !== undefined && { left: options.left }),
+    ...checkAnnounceInputs(torrent, peerId, port, options),
     ...(options.event !== undefined && { event: options.event }),
-    ...(options.trackerId !== undefined && { trackerId: options.trackerId }),
-  });
+  };
   const timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
+  let send: () => Promise<TrackerResponse>;
+  if (urlProtocol(trackerUrl) === 'udp:') {
+    const request = { ...params, infoHash: torrent.infoHash, peerId };
+    send = () => announceToUdpTracker(trackerUrl, request, timeoutMs, options.signal);
+  } else {
+    const url = buildTrackerUrl({ ...torrent, announce: trackerUrl }, peerId, {
+      ...params,
+      ...(options.trackerId !== undefined && { trackerId: options.trackerId }),
+    });
+    send = () => announceToHttpTracker(url, timeoutMs, options.signal);
+  }
   const retryDelays = options.retryDelaysMs ?? DEFAULT_TRACKER_RETRY_DELAYS_MS;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await announceToTracker(url, timeoutMs, options.signal);
+      return await send();
     } catch (err) {
       if (options.signal?.aborted) {
         throw new Error('Tracker request aborted');
@@ -624,9 +673,9 @@ export async function mapWithLimit<T, R>(items: readonly T[], limit: number, fn:
 export type TrackerResult = { url: string; response: TrackerResponse } | { url: string; error: string };
 
 /**
- * Announces to every HTTP(S) tracker the torrent lists (`selectTrackerUrls`),
+ * Announces to every tracker the torrent lists (`selectTrackerUrls`),
  * up to `MAX_CONCURRENT_ANNOUNCES` at once, and returns each one's outcome
- * in that order. Throws only if no HTTP(S) tracker exists.
+ * in that order. Throws only if the torrent has no tracker we support.
  */
 export async function announceToAll(
   torrent: TrackerTorrent,
@@ -636,7 +685,7 @@ export async function announceToAll(
 ): Promise<TrackerResult[]> {
   const trackerUrls = selectTrackerUrls(torrent);
   if (trackerUrls.length === 0) {
-    throw new Error('No HTTP(S) tracker found (UDP trackers are not supported)');
+    throw noTrackerError();
   }
   return mapWithLimit(trackerUrls, MAX_CONCURRENT_ANNOUNCES, async (url): Promise<TrackerResult> => {
     try {
@@ -668,10 +717,10 @@ export function allTrackersFailedError(results: readonly TrackerResult[]): Error
 }
 
 /**
- * Announces to every HTTP(S) tracker and returns their peers merged and
+ * Announces to every tracker and returns their peers merged and
  * de-duplicated, with the shortest `interval`. Succeeds if at least one
  * tracker answers; throws with every tracker's error if all fail (or if the
- * torrent has no HTTP(S) tracker).
+ * torrent has no tracker we support).
  */
 export async function requestPeers(
   torrent: TrackerTorrent,

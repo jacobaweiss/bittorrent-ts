@@ -48,6 +48,11 @@ export interface ClientOptions {
    * `false`. `bootstrap` lists `host:port` of nodes to start from.
    */
   dht?: boolean | { bootstrap?: readonly string[] };
+  /**
+   * `false` sends no UDP traffic at all: no DHT, and no `udp://` trackers.
+   * Default `true`.
+   */
+  udp?: boolean;
   signal?: AbortSignal;
   onEvent?: (event: ClientEvent) => void;
   trackerTimeoutMs?: number;
@@ -161,7 +166,8 @@ export async function downloadFromTorrentFile(
   const wantMorePeers = (): boolean => activePeers < DEFAULT_LOW_PEER_THRESHOLD;
 
   // Peers of a private torrent may come only from its trackers (BEP 27).
-  const useDht = options.dht !== undefined && options.dht !== false && !torrent.isPrivate;
+  const udp = options.udp ?? true;
+  const useDht = udp && options.dht !== undefined && options.dht !== false && !torrent.isPrivate;
   /** Resolves once any source has given us a peer to try. */
   let onFirstPeers: () => void = () => undefined;
   const firstPeers = new Promise<void>((resolve) => (onFirstPeers = resolve));
@@ -192,6 +198,7 @@ export async function downloadFromTorrentFile(
     try {
       announcer = new Announcer(torrent, peerId, {
         port,
+        udp,
         stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
         onPeers: (peers, url) => {
           const added = addPeers(peers);
@@ -219,7 +226,7 @@ export async function downloadFromTorrentFile(
         },
       );
     } catch (err) {
-      trackerError = err as Error; // only UDP trackers
+      trackerError = err as Error; // no tracker we can use
     }
 
     dht?.start();

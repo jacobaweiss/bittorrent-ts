@@ -211,7 +211,8 @@ describe('Announcer', () => {
     expect(announcer.nextAnnounceAt()).toBeUndefined();
   });
 
-  it('rejects a torrent with no HTTP(S) tracker', () => {
-    expect(() => make(torrent('udp://tracker.example:1337'))).toThrow(/No HTTP\(S\) tracker/);
+  it('rejects a torrent with no tracker it may use', () => {
+    expect(() => make(torrent('wss://tracker.example'))).toThrow(/No HTTP\(S\) or UDP tracker/);
+    expect(() => make(torrent('udp://tracker.example:1337'), { udp: false })).toThrow(/UDP is turned off/);
   });
 });
