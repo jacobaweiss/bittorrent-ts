@@ -17,6 +17,10 @@ export enum MessageId {
   Request = 6,
   Piece = 7,
   Cancel = 8,
+  /** DHT port (BEP 5). Ignored. */
+  Port = 9,
+  /** Extension protocol (BEP 10). */
+  Extended = 20,
 }
 
 export interface Message {
@@ -81,8 +85,7 @@ export function serializeKeepAlive(): Buffer {
   return Buffer.alloc(LENGTH_PREFIX_BYTES);
 }
 
-/** Serializes a `Request` message (12-byte payload: index, begin, length). */
-export function formatRequest(index: number, begin: number, length: number): Buffer {
+function formatBlockMessage(id: MessageId, index: number, begin: number, length: number): Buffer {
   assertUInt32(index, 'index');
   assertUInt32(begin, 'begin');
   assertUInt32(length, 'length');
@@ -90,7 +93,22 @@ export function formatRequest(index: number, begin: number, length: number): Buf
   payload.writeUInt32BE(index, 0);
   payload.writeUInt32BE(begin, 4);
   payload.writeUInt32BE(length, 8);
-  return serializeMessage(MessageId.Request, payload);
+  return serializeMessage(id, payload);
+}
+
+/** Serializes a `Request` message (12-byte payload: index, begin, length). */
+export function formatRequest(index: number, begin: number, length: number): Buffer {
+  return formatBlockMessage(MessageId.Request, index, begin, length);
+}
+
+/** Serializes a `Cancel` message: the same payload as the `Request` it withdraws. */
+export function formatCancel(index: number, begin: number, length: number): Buffer {
+  return formatBlockMessage(MessageId.Cancel, index, begin, length);
+}
+
+/** Serializes an extension-protocol message: a 1-byte extended id, then its payload. */
+export function formatExtended(extendedId: number, payload: Buffer): Buffer {
+  return serializeMessage(MessageId.Extended, Buffer.concat([Buffer.from([extendedId]), payload]));
 }
 
 /** Serializes a `Have` message (4-byte payload: piece index). */

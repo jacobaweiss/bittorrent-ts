@@ -2,6 +2,8 @@ import * as net from 'net';
 import { Bitfield } from './bitfield';
 import {
   DEFAULT_MAX_MESSAGE_SIZE,
+  formatCancel,
+  formatExtended,
   formatHave,
   formatRequest,
   FramedMessage,
@@ -12,14 +14,21 @@ import {
   serializeKeepAlive,
   serializeMessage,
 } from './message';
-import { INFO_HASH_LENGTH, PEER_ID_LENGTH } from './tracker';
+import { formatPeer, INFO_HASH_LENGTH, normalizePeerIp, PEER_ID_LENGTH, PeerAddress } from './tracker';
 
 export const PROTOCOL_STRING = 'BitTorrent protocol';
 export const HANDSHAKE_LENGTH = 49 + PROTOCOL_STRING.length; // 68
 const RESERVED_LENGTH = 8;
+/** Extension protocol support (BEP 10) is this bit of this reserved byte. */
+const EXTENSION_BYTE = 5;
+const EXTENSION_BIT = 0x10;
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Send a keep-alive after sending nothing for this long; peers commonly drop us after 2 minutes. */
+export const DEFAULT_KEEP_ALIVE_MS = 90_000;
+/** Drop a peer that has sent nothing at all, not even a keep-alive, for this long. */
+export const DEFAULT_SILENCE_TIMEOUT_MS = 180_000;
 
 /**
  * Pause reading from the socket once this many messages are queued unread, so
@@ -34,11 +43,22 @@ export interface Handshake {
   peerId: Buffer;
 }
 
+/** Reserved bytes for a client that supports the extension protocol. */
+export function extensionReserved(): Buffer {
+  const reserved = Buffer.alloc(RESERVED_LENGTH);
+  reserved[EXTENSION_BYTE] = EXTENSION_BIT;
+  return reserved;
+}
+
 /**
  * Serializes the 68-byte handshake:
- * `<pstrlen=19><"BitTorrent protocol"><8 reserved zero bytes><info_hash><peer_id>`.
+ * `<pstrlen=19><"BitTorrent protocol"><8 reserved bytes, zero by default><info_hash><peer_id>`.
  */
-export function serializeHandshake(infoHash: Buffer, peerId: Buffer): Buffer {
+export function serializeHandshake(
+  infoHash: Buffer,
+  peerId: Buffer,
+  reserved: Buffer = Buffer.alloc(RESERVED_LENGTH),
+): Buffer {
   if (infoHash.length !== INFO_HASH_LENGTH) {
     throw new Error(`Invalid "infoHash": expected ${INFO_HASH_LENGTH} bytes, got ${infoHash.length}`);
   }
@@ -48,7 +68,7 @@ export function serializeHandshake(infoHash: Buffer, peerId: Buffer): Buffer {
   const buf = Buffer.alloc(HANDSHAKE_LENGTH);
   let offset = buf.writeUInt8(PROTOCOL_STRING.length, 0);
   offset += buf.write(PROTOCOL_STRING, offset, 'ascii');
-  offset += RESERVED_LENGTH; // already zero
+  offset += reserved.copy(buf, offset, 0, RESERVED_LENGTH);
   offset += infoHash.copy(buf, offset);
   peerId.copy(buf, offset);
   return buf;
@@ -77,19 +97,33 @@ export function parseHandshake(buf: Buffer): Handshake {
   };
 }
 
-export interface PeerConnectionOptions {
-  host: string;
-  port: number;
+/** We reached our own client (e.g. through an address a tracker or peer gave us). */
+export class SelfConnectionError extends Error {
+  constructor(label: string) {
+    super(`${label} is this client`);
+    this.name = 'SelfConnectionError';
+  }
+}
+
+/** Options shared by outgoing (`connect`) and incoming (`accept`) connections. */
+export interface PeerSessionOptions {
   infoHash: Buffer;
   peerId: Buffer;
   /** Number of pieces in the torrent, used to size and validate bitfields. */
   numPieces: number;
-  connectTimeoutMs?: number;
-  /** Time allowed after the TCP connect for the peer's handshake to arrive. */
+  /** Time allowed after the TCP connection opens for the peer's handshake to arrive. */
   handshakeTimeoutMs?: number;
   maxMessageSize?: number;
+  keepAliveMs?: number;
+  silenceTimeoutMs?: number;
   /** Aborting closes the connection (or fails `connect` if still pending). */
   signal?: AbortSignal;
+}
+
+export interface PeerConnectionOptions extends PeerSessionOptions {
+  host: string;
+  port: number;
+  connectTimeoutMs?: number;
 }
 
 interface ReadWaiter {
@@ -108,7 +142,9 @@ function toError(err: unknown): Error {
  * Incoming messages are framed, applied to the peer state (`choked`,
  * `bitfield`) as they arrive, and then queued for `readMessage()`. Protocol
  * violations (bad framing, invalid `Bitfield`, out-of-range `Have`) close the
- * connection. Messages received before a close stay readable; after that,
+ * connection, as does a peer that stays silent for `silenceTimeoutMs`. A
+ * keep-alive is sent whenever we have sent nothing for `keepAliveMs`.
+ * Messages received before a close stay readable; after that,
  * `readMessage()` rejects with the reason the connection closed.
  */
 export class PeerConnection {
@@ -123,18 +159,33 @@ export class PeerConnection {
   private readonly waiters: ReadWaiter[] = [];
   private closeReason: Error | undefined;
   private socketClosed = false;
+  private corked = false;
+  private readonly keepAliveTimer: NodeJS.Timeout;
+  private readonly silenceTimer: NodeJS.Timeout;
   private readonly socketClosedPromise: Promise<void>;
   private readonly onAbort = (): void => this.fail(new Error('Peer connection aborted'));
 
+  readonly numPieces: number;
+  /** The 20-byte peer id the remote peer sent in its handshake. */
+  readonly remotePeerId: Buffer;
+  /** Whether the peer's handshake says it supports the extension protocol (BEP 10). */
+  readonly supportsExtensions: boolean;
+  private readonly signal: AbortSignal | undefined;
+
   private constructor(
     private readonly socket: net.Socket,
+    /** The address we connected to, or the peer's source address for an incoming connection. */
+    readonly address: PeerAddress,
     private readonly framer: MessageFramer,
-    readonly numPieces: number,
-    /** The 20-byte peer id the remote peer sent in its handshake. */
-    readonly remotePeerId: Buffer,
-    private readonly signal: AbortSignal | undefined,
+    remote: Handshake,
+    options: PeerSessionOptions,
     leftover: Buffer,
   ) {
+    const { numPieces, signal } = options;
+    this.numPieces = numPieces;
+    this.remotePeerId = remote.peerId;
+    this.supportsExtensions = ((remote.reserved[EXTENSION_BYTE] as number) & EXTENSION_BIT) !== 0;
+    this.signal = signal;
     this.bitfield = Bitfield.createEmpty(numPieces);
     this.socketClosedPromise = new Promise((resolve) => {
       socket.once('close', () => {
@@ -147,6 +198,19 @@ export class PeerConnection {
     socket.on('error', (err) => this.fail(err));
     signal?.addEventListener('abort', this.onAbort, { once: true });
 
+    const keepAliveMs = options.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
+    this.keepAliveTimer = setTimeout(() => {
+      this.sendKeepAlive().catch(() => undefined); // a write failure closes the connection
+    }, keepAliveMs);
+    const silenceTimeoutMs = options.silenceTimeoutMs ?? DEFAULT_SILENCE_TIMEOUT_MS;
+    this.silenceTimer = setTimeout(() => {
+      if (socket.isPaused()) {
+        this.silenceTimer.refresh(); // we stopped reading, so silence says nothing about the peer
+      } else {
+        this.fail(new Error(`Peer sent nothing for ${silenceTimeoutMs}ms`));
+      }
+    }, silenceTimeoutMs);
+
     // Bytes that arrived in the same TCP chunk as the handshake (commonly the
     // peer's Bitfield) must not be lost.
     if (leftover.length > 0) {
@@ -156,39 +220,67 @@ export class PeerConnection {
 
   /** Connects, exchanges handshakes, and resolves once the peer's handshake is verified. */
   static connect(options: PeerConnectionOptions): Promise<PeerConnection> {
+    const { host, port, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = options;
+    return PeerConnection.establish({ ip: host, port }, options, connectTimeoutMs, () =>
+      net.createConnection({ host, port }),
+    );
+  }
+
+  /**
+   * Completes the handshake on a connection a peer opened to us. The peer
+   * speaks first, and we answer only if it wants our torrent. The socket is
+   * destroyed on failure.
+   */
+  static accept(socket: net.Socket, options: PeerSessionOptions): Promise<PeerConnection> {
+    const address = { ip: normalizePeerIp(socket.remoteAddress ?? 'unknown'), port: socket.remotePort ?? 0 };
+    return PeerConnection.establish(address, options, undefined, () => socket);
+  }
+
+  /**
+   * The handshake for both directions. `connectTimeoutMs` is set for a socket
+   * that is still connecting: we then send our handshake as soon as it opens.
+   */
+  private static establish(
+    address: PeerAddress,
+    options: PeerSessionOptions,
+    connectTimeoutMs: number | undefined,
+    openSocket: () => net.Socket,
+  ): Promise<PeerConnection> {
     const {
-      host,
-      port,
       infoHash,
       peerId,
       numPieces,
-      connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
       handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
       maxMessageSize = DEFAULT_MAX_MESSAGE_SIZE,
       signal,
     } = options;
-    const label = `${host}:${port}`;
+    const outgoing = connectTimeoutMs !== undefined;
+    const label = formatPeer(address);
 
     return new Promise((resolve, reject) => {
       // Validate inputs before opening a socket.
-      const handshake = serializeHandshake(infoHash, peerId);
+      const handshake = serializeHandshake(infoHash, peerId, extensionReserved());
       Bitfield.createEmpty(numPieces);
       const framer = new MessageFramer(maxMessageSize);
 
       if (signal?.aborted) {
+        if (!outgoing) {
+          openSocket().destroy();
+        }
         reject(new Error(`Connection to ${label} aborted`));
         return;
       }
 
-      const socket = net.createConnection({ host, port });
+      const socket = openSocket();
       let received = Buffer.alloc(0);
       let settled = false;
+      let connectTimer: NodeJS.Timeout | undefined;
       let handshakeTimer: NodeJS.Timeout | undefined;
 
       const cleanup = (): void => {
         clearTimeout(connectTimer);
         clearTimeout(handshakeTimer);
-        socket.off('connect', onConnect);
+        socket.off('connect', onOpen);
         socket.off('data', onData);
         socket.off('error', onError);
         socket.off('close', onClose);
@@ -206,14 +298,16 @@ export class PeerConnection {
         reject(err);
       };
 
-      const onConnect = (): void => {
+      const onOpen = (): void => {
         clearTimeout(connectTimer);
         socket.setNoDelay(true);
         handshakeTimer = setTimeout(
           () => fail(new Error(`Handshake with ${label} timed out after ${handshakeTimeoutMs}ms`)),
           handshakeTimeoutMs,
         );
-        socket.write(handshake);
+        if (outgoing) {
+          socket.write(handshake);
+        }
       };
       const onData = (chunk: Buffer): void => {
         received = Buffer.concat([received, chunk]);
@@ -237,18 +331,18 @@ export class PeerConnection {
           fail(new Error(`Handshake info_hash mismatch from ${label}`));
           return;
         }
+        if (remote.peerId.equals(peerId)) {
+          fail(new SelfConnectionError(label));
+          return;
+        }
         settled = true;
         cleanup();
+        if (!outgoing) {
+          socket.write(handshake);
+        }
         // Listeners are swapped synchronously, so no 'data' event is missed.
         resolve(
-          new PeerConnection(
-            socket,
-            framer,
-            numPieces,
-            remote.peerId,
-            signal,
-            received.subarray(HANDSHAKE_LENGTH),
-          ),
+          new PeerConnection(socket, address, framer, remote, options, received.subarray(HANDSHAKE_LENGTH)),
         );
       };
       const onError = (err: Error): void => {
@@ -259,15 +353,19 @@ export class PeerConnection {
       };
       const onAbort = (): void => fail(new Error(`Connection to ${label} aborted`));
 
-      const connectTimer = setTimeout(
-        () => fail(new Error(`Connection to ${label} timed out after ${connectTimeoutMs}ms`)),
-        connectTimeoutMs,
-      );
-      socket.on('connect', onConnect);
       socket.on('data', onData);
       socket.on('error', onError);
       socket.on('close', onClose);
       signal?.addEventListener('abort', onAbort, { once: true });
+      if (outgoing) {
+        connectTimer = setTimeout(
+          () => fail(new Error(`Connection to ${label} timed out after ${connectTimeoutMs}ms`)),
+          connectTimeoutMs,
+        );
+        socket.on('connect', onOpen);
+      } else {
+        onOpen();
+      }
     });
   }
 
@@ -327,6 +425,14 @@ export class PeerConnection {
     return this.write(formatRequest(index, begin, length));
   }
 
+  sendCancel(index: number, begin: number, length: number): Promise<void> {
+    return this.write(formatCancel(index, begin, length));
+  }
+
+  sendExtended(extendedId: number, payload: Buffer): Promise<void> {
+    return this.write(formatExtended(extendedId, payload));
+  }
+
   sendKeepAlive(): Promise<void> {
     return this.write(serializeKeepAlive());
   }
@@ -341,6 +447,16 @@ export class PeerConnection {
     if (this.closeReason) {
       return Promise.reject(this.closeReason);
     }
+    this.keepAliveTimer.refresh();
+    // Join everything sent in one tick (e.g. a batch of requests) into one packet.
+    if (!this.corked) {
+      this.corked = true;
+      this.socket.cork();
+      process.nextTick(() => {
+        this.corked = false;
+        this.socket.uncork();
+      });
+    }
     return new Promise((resolve, reject) => {
       this.socket.write(buf, (err) => (err ? reject(this.closeReason ?? err) : resolve()));
     });
@@ -350,6 +466,7 @@ export class PeerConnection {
     if (this.closeReason) {
       return;
     }
+    this.silenceTimer.refresh();
     try {
       for (const msg of this.framer.push(chunk)) {
         if (msg !== null) {
@@ -410,6 +527,8 @@ export class PeerConnection {
       return;
     }
     this.closeReason = err;
+    clearTimeout(this.keepAliveTimer);
+    clearTimeout(this.silenceTimer);
     this.signal?.removeEventListener('abort', this.onAbort);
     for (const waiter of this.waiters.splice(0)) {
       clearTimeout(waiter.timer);

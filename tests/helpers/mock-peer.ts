@@ -3,6 +3,7 @@ import * as net from 'net';
 import { AddressInfo } from 'net';
 import { Bitfield } from '../../src/bitfield';
 import {
+  formatExtended,
   formatHave,
   formatPiece,
   MessageFramer,
@@ -10,7 +11,7 @@ import {
   parseRequest,
   serializeMessage,
 } from '../../src/message';
-import { HANDSHAKE_LENGTH, parseHandshake, serializeHandshake } from '../../src/peer';
+import { extensionReserved, HANDSHAKE_LENGTH, parseHandshake, serializeHandshake } from '../../src/peer';
 import { pieceCount } from '../../src/piece-queue';
 
 export interface TestTorrent {
@@ -43,6 +44,10 @@ export interface MockPeerOptions {
   unchoke?: boolean;
   /** Hold requests and answer them in batches every N ms (exposes pipelining depth). */
   batchMs?: number;
+  /** Answer each request this many ms after it arrives (a high-latency link). */
+  latencyMs?: number;
+  /** Answer one request at a time, this many ms apart (a low-bandwidth link). */
+  blockEveryMs?: number;
   /** Ignore every request (simulates a stalled peer). */
   stall?: boolean;
   /** After serving this many blocks, send Choke and drop queued requests. */
@@ -53,6 +58,18 @@ export interface MockPeerOptions {
   closeAfterMs?: number;
   /** Flip a byte in every block served for these pieces. */
   corruptPieces?: number[];
+  /** Ignore requests for these pieces only. */
+  stallPieces?: number[];
+  /** Stop answering for good after serving this many blocks, keeping the connection open. */
+  stallAfterBlocks?: number;
+  /** Unchoke again this many ms after `chokeAfterBlocks` took effect. */
+  unchokeAfterMs?: number;
+  /** Set the extension bit and send these `[extended id, payload]` messages after the client's extended handshake. */
+  extended?: Array<[number, Buffer]>;
+  /** Raw bytes to send along with the Unchoke. */
+  extraMessages?: Buffer[];
+  /** Peer id to use. Default: random for each connection. */
+  peerId?: Buffer;
   /** Address to listen on. Default `127.0.0.1`. */
   host?: string;
 }
@@ -63,11 +80,34 @@ export interface MockPeerStats {
   blocksServed: number;
   /** Most requests seen outstanding (received but unanswered) at once. */
   maxOutstanding: number;
+  /** Times the last outstanding request was answered, leaving the pipeline empty (`blockEveryMs` only). */
+  drained: number;
+  /** Ids of all messages received, in order. */
+  messageIds: number[];
+  keepAlives: number;
+  /** `[index, begin, length]` of every Request and Cancel received. */
+  requested: number[][];
+  cancelled: number[][];
+  /** Payloads of extended messages received, with their extended id as the first byte. */
+  extended: Buffer[];
+  /** Reserved handshake bytes the client sent. */
+  reserved?: Buffer;
 }
 
 /** A seeding peer on 127.0.0.1 that serves blocks of a test torrent. */
 export class MockPeer {
-  readonly stats: MockPeerStats = { connections: 0, requests: 0, blocksServed: 0, maxOutstanding: 0 };
+  readonly stats: MockPeerStats = {
+    connections: 0,
+    requests: 0,
+    blocksServed: 0,
+    maxOutstanding: 0,
+    drained: 0,
+    messageIds: [],
+    keepAlives: 0,
+    requested: [],
+    cancelled: [],
+    extended: [],
+  };
   private readonly sockets = new Set<net.Socket>();
   private readonly timers = new Set<NodeJS.Timeout>();
 
@@ -93,6 +133,15 @@ export class MockPeer {
     return peer;
   }
 
+  /** Opens a connection to a client that is listening, then behaves as usual. Resolves when it closes. */
+  dial(port: number, torrent: TestTorrent, options: MockPeerOptions = {}): Promise<void> {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    return new Promise((resolve) => {
+      socket.on('close', () => resolve());
+      this.handle(socket, torrent, options, true);
+    });
+  }
+
   async close(): Promise<void> {
     this.timers.forEach((t) => clearTimeout(t));
     this.sockets.forEach((s) => s.destroy());
@@ -107,7 +156,7 @@ export class MockPeer {
     this.timers.add(timer);
   }
 
-  private handle(socket: net.Socket, torrent: TestTorrent, options: MockPeerOptions): void {
+  private handle(socket: net.Socket, torrent: TestTorrent, options: MockPeerOptions, dialled = false): void {
     this.stats.connections += 1;
     this.sockets.add(socket);
     socket.on('close', () => this.sockets.delete(socket));
@@ -122,6 +171,12 @@ export class MockPeer {
     let choked = true;
     let served = 0;
     let queued: Buffer[] = [];
+    let outstanding = 0;
+    const ownHandshake = serializeHandshake(
+      torrent.infoHash,
+      options.peerId ?? crypto.randomBytes(20),
+      options.extended ? extensionReserved() : undefined,
+    );
 
     const write = (buf: Buffer): void => {
       if (!socket.destroyed) socket.write(buf);
@@ -144,6 +199,12 @@ export class MockPeer {
         choked = true;
         queued = [];
         write(serializeMessage(MessageId.Choke));
+        if (options.unchokeAfterMs !== undefined) {
+          this.later(options.unchokeAfterMs, () => {
+            choked = false;
+            write(serializeMessage(MessageId.Unchoke));
+          });
+        }
       }
     };
 
@@ -154,12 +215,47 @@ export class MockPeer {
     };
 
     const onMessage = (id: number, payload: Buffer): void => {
+      this.stats.messageIds.push(id);
+      if (id === MessageId.Extended) {
+        this.stats.extended.push(Buffer.from(payload));
+        options.extended?.forEach(([extId, body]) => write(formatExtended(extId, body)));
+        return;
+      }
+      if (id === MessageId.Request || id === MessageId.Cancel) {
+        const list = id === MessageId.Request ? this.stats.requested : this.stats.cancelled;
+        list.push([payload.readUInt32BE(0), payload.readUInt32BE(4), payload.readUInt32BE(8)]);
+      }
       if (id === MessageId.Interested && options.unchoke !== false && choked && served === 0) {
         choked = false;
-        write(serializeMessage(MessageId.Unchoke));
+        write(Buffer.concat([serializeMessage(MessageId.Unchoke), ...(options.extraMessages ?? [])]));
       } else if (id === MessageId.Request) {
         this.stats.requests += 1;
         if (options.stall || choked) return;
+        if (options.stallPieces?.includes(payload.readUInt32BE(0))) return;
+        if (options.stallAfterBlocks !== undefined && served >= options.stallAfterBlocks) return;
+        if (options.blockEveryMs !== undefined) {
+          const interval = options.blockEveryMs;
+          const serveNext = (): void => {
+            const next = queued.shift();
+            if (!next) return;
+            serve(next);
+            if (queued.length === 0) this.stats.drained += 1;
+            else this.later(interval, serveNext);
+          };
+          queued.push(payload);
+          this.stats.maxOutstanding = Math.max(this.stats.maxOutstanding, queued.length);
+          if (queued.length === 1) this.later(interval, serveNext);
+          return;
+        }
+        if (options.latencyMs !== undefined) {
+          outstanding += 1;
+          this.stats.maxOutstanding = Math.max(this.stats.maxOutstanding, outstanding);
+          this.later(options.latencyMs, () => {
+            outstanding -= 1;
+            serve(payload);
+          });
+          return;
+        }
         if (options.batchMs === undefined) {
           serve(payload);
           return;
@@ -170,6 +266,9 @@ export class MockPeer {
       }
     };
 
+    if (dialled) {
+      write(ownHandshake);
+    }
     socket.on('data', (chunk: Buffer) => {
       if (!handshaken) {
         handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
@@ -180,9 +279,10 @@ export class MockPeer {
           return;
         }
         handshaken = true;
+        this.stats.reserved = hs.reserved;
         const bitfield = Bitfield.createEmpty(numPieces);
         pieces.forEach((i) => bitfield.setPiece(i));
-        const greeting = [serializeHandshake(torrent.infoHash, crypto.randomBytes(20))];
+        const greeting = dialled ? [] : [ownHandshake];
         if (options.announceAfterMs !== undefined) {
           this.later(options.announceAfterMs, () => pieces.forEach((i) => write(formatHave(i))));
         } else if (options.sendBitfield !== false) {
@@ -196,6 +296,7 @@ export class MockPeer {
       }
       for (const msg of framer.push(chunk)) {
         if (msg) onMessage(msg.id, msg.payload);
+        else this.stats.keepAlives += 1;
       }
     });
   }

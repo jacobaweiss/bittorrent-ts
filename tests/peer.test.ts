@@ -12,11 +12,13 @@ import {
   serializeMessage,
 } from '../src/message';
 import {
+  extensionReserved,
   HANDSHAKE_LENGTH,
   parseHandshake,
   PeerConnection,
   PeerConnectionOptions,
   PROTOCOL_STRING,
+  SelfConnectionError,
   serializeHandshake,
 } from '../src/peer';
 
@@ -142,7 +144,8 @@ describe('PeerConnection', () => {
 
     const conn = await connect(port);
 
-    expect(seenHandshake).toEqual(serializeHandshake(INFO_HASH, CLIENT_ID));
+    expect(seenHandshake).toEqual(serializeHandshake(INFO_HASH, CLIENT_ID, extensionReserved()));
+    expect(conn.supportsExtensions).toBe(false);
     expect(conn.remotePeerId).toEqual(REMOTE_ID);
     expect(conn.choked).toBe(true);
     expect(conn.interested).toBe(false);
@@ -384,5 +387,79 @@ describe('PeerConnection', () => {
     expect(haves).toBe(count);
     expect((await conn.readMessage(1000))?.id).toBe(MessageId.Unchoke);
     expect(conn.bitfield).toEqual(Bitfield.fromPayload(Buffer.from([0xff, 0xc0]), NUM_PIECES));
+  });
+
+  it('notices when the peer supports extensions', async () => {
+    const port = await startMockPeer((socket) =>
+      socket.write(serializeHandshake(INFO_HASH, REMOTE_ID, extensionReserved())),
+    );
+    expect((await connect(port)).supportsExtensions).toBe(true);
+  });
+
+  it('refuses to talk to itself', async () => {
+    const port = await startMockPeer((socket) => socket.write(serializeHandshake(INFO_HASH, CLIENT_ID)));
+    await expect(connect(port)).rejects.toThrow(SelfConnectionError);
+  });
+
+  it('passes unknown message ids through without failing', async () => {
+    const port = await startMockPeer((socket) =>
+      socket.write(Buffer.concat([remoteHandshake(), serializeMessage(MessageId.Port, Buffer.from([0x1a, 0xe1])), serializeMessage(99)])),
+    );
+    const conn = await connect(port);
+    await expect(conn.readMessage()).resolves.toMatchObject({ id: 9 });
+    await expect(conn.readMessage()).resolves.toMatchObject({ id: 99 });
+    expect(conn.isClosed).toBe(false);
+  });
+
+  describe('keep-alives (fake timers)', () => {
+    const settle = async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+    afterEach(() => jest.useRealTimers());
+
+    async function connectWithFakeTimers(onMessage?: (m: FramedMessage) => void) {
+      const sockets: net.Socket[] = [];
+      const port = await startMockPeer((socket) => {
+        sockets.push(socket);
+        socket.write(remoteHandshake());
+      }, onMessage);
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      const conn = await connect(port);
+      return { conn, socket: sockets[0] as net.Socket };
+    }
+
+    it('sends a keep-alive after 90 s without sending anything, and again every 90 s', async () => {
+      const received: FramedMessage[] = [];
+      const { conn, socket } = await connectWithFakeTimers((m) => received.push(m));
+
+      jest.advanceTimersByTime(60_000);
+      await conn.sendInterested(); // restarts the 90 s
+      jest.advanceTimersByTime(89_000);
+      await settle();
+      expect(received).toEqual([expect.objectContaining({ id: MessageId.Interested })]);
+      jest.advanceTimersByTime(1_000);
+      await settle();
+      expect(received.at(-1)).toBeNull();
+      expect(received).toHaveLength(2);
+
+      socket.write(serializeKeepAlive()); // the peer is alive too
+      await settle();
+      jest.advanceTimersByTime(90_000);
+      await settle();
+      expect(received).toHaveLength(3);
+      expect(conn.isClosed).toBe(false);
+    });
+
+    it('drops a peer that sends nothing for 3 minutes; a keep-alive counts as something', async () => {
+      const { conn, socket } = await connectWithFakeTimers();
+      jest.advanceTimersByTime(170_000);
+      socket.write(serializeKeepAlive());
+      await expect(conn.readMessage()).resolves.toBeNull();
+      jest.advanceTimersByTime(179_000);
+      expect(conn.isClosed).toBe(false);
+      jest.advanceTimersByTime(1_000);
+      expect(conn.isClosed).toBe(true);
+      await expect(conn.readMessage()).rejects.toThrow(/sent nothing for 180000ms/);
+    });
   });
 });
