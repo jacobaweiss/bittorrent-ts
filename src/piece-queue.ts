@@ -69,46 +69,45 @@ export function verifyPiece(data: Buffer, task: PieceTask): boolean {
   return Buffer.compare(actual, task.hash) === 0;
 }
 
-interface Waiter {
-  availability: PieceAvailability;
-  resolve: (task: PieceTask | undefined) => void;
-  cleanup: () => void;
+/** Most workers that may hold one piece at once during end-game. */
+export const MAX_PIECE_HOLDERS = 3;
+/** Most bytes of duplicate pieces requested at once during end-game. */
+export const MAX_DUPLICATE_BYTES = 32 * 1024 * 1024;
+
+export interface PieceWorkQueueOptions {
+  /** Let idle workers duplicate in-flight pieces once nothing is queued. Default `true`. */
+  endGame?: boolean;
+}
+
+interface InFlightPiece {
+  task: PieceTask;
+  /** Workers downloading it now: 1, or more during end-game. */
+  holders: number;
+  /** A worker has a verified copy and is storing it, so the others should stop. */
+  verified: boolean;
 }
 
 /**
  * Shared queue of pieces still to download: the Node equivalent of the Go
  * plan's buffered `workQueue` channel.
  *
- * `next()` hands a worker a piece its peer has, or waits (without polling)
- * until one is requeued or the peer announces new pieces. It resolves
- * `undefined` only once every piece is complete or the queue is aborted, so a
- * worker never exits just because other workers currently hold the remaining
- * pieces.
+ * Workers take pieces synchronously with `take()` (and `takeDuplicate()` at
+ * the end of a download). When there is nothing for them they wait for an
+ * `onChange` event, so nobody polls.
  */
 export class PieceWorkQueue {
   private readonly pending: PieceTask[];
-  private readonly inFlight = new Set<number>();
+  private readonly inFlight = new Map<number, InFlightPiece>();
   private readonly completed = new Set<number>();
-  private readonly waiters: Waiter[] = [];
+  private readonly listeners = new Set<() => void>();
+  private readonly endGame: boolean;
   private finished = false;
   readonly total: number;
-  private resolveFinished!: () => void;
-  private readonly finishController = new AbortController();
-  /** Resolves once every piece is complete or the queue is aborted. */
-  readonly whenFinished: Promise<void>;
 
-  /**
-   * Aborted once every piece is complete or the queue is aborted. Prefer this
-   * over `whenFinished` for repeated waits: listeners can be removed.
-   */
-  get finishedSignal(): AbortSignal {
-    return this.finishController.signal;
-  }
-
-  constructor(tasks: PieceTask[]) {
+  constructor(tasks: PieceTask[], options: PieceWorkQueueOptions = {}) {
     this.pending = [...tasks];
     this.total = tasks.length;
-    this.whenFinished = new Promise((resolve) => (this.resolveFinished = resolve));
+    this.endGame = options.endGame ?? true;
     if (this.total === 0) {
       this.finish();
     }
@@ -131,52 +130,112 @@ export class PieceWorkQueue {
     return this.completed.size === this.total;
   }
 
-  /** `true` once complete or aborted; `next()` then always resolves `undefined`. */
+  /** `true` once complete or aborted; nothing is handed out any more. */
   get isFinished(): boolean {
     return this.finished;
   }
 
-  /**
-   * Resolves with a queued piece the peer has, marking it in flight. Waits if
-   * none is available. Resolves `undefined` when the queue finishes or
-   * `signal` aborts.
-   */
-  next(availability: PieceAvailability, signal?: AbortSignal): Promise<PieceTask | undefined> {
-    if (this.finished || signal?.aborted) {
-      return Promise.resolve(undefined);
-    }
-    const task = this.take(availability);
-    if (task) {
-      return Promise.resolve(task);
-    }
-    return new Promise((resolve) => {
-      const onAbort = (): void => {
-        this.removeWaiter(waiter);
-        resolve(undefined);
-      };
-      const waiter: Waiter = {
-        availability,
-        resolve,
-        cleanup: () => signal?.removeEventListener('abort', onAbort),
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      this.waiters.push(waiter);
-    });
+  /** Whether the piece needs no more downloading: complete, or verified and being stored. */
+  isDone(index: number): boolean {
+    return this.completed.has(index) || this.inFlight.get(index)?.verified === true;
   }
 
-  /** Returns an in-flight piece to the back of the queue (failed or abandoned). */
+  /** Whether the peer has any piece that isn't complete yet, queued or in flight. */
+  wantsFrom(availability: PieceAvailability): boolean {
+    if (this.finished) {
+      return false;
+    }
+    if (this.pending.some((task) => availability.hasPiece(task.index))) {
+      return true;
+    }
+    for (const index of this.inFlight.keys()) {
+      if (availability.hasPiece(index)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Takes the first queued piece the peer has, marking it in flight. */
+  take(availability: PieceAvailability): PieceTask | undefined {
+    const idx = this.pending.findIndex((task) => availability.hasPiece(task.index));
+    if (idx === -1) {
+      return undefined;
+    }
+    const [task] = this.pending.splice(idx, 1) as [PieceTask];
+    this.inFlight.set(task.index, { task, holders: 1, verified: false });
+    return task;
+  }
+
+  /**
+   * End-game: once nothing is queued, hands a piece another worker is already
+   * downloading to one more worker, preferring the piece with the fewest
+   * holders, then the one taken longest ago. `isHeld` says which pieces the
+   * caller already holds.
+   */
+  takeDuplicate(availability: PieceAvailability, isHeld: (index: number) => boolean): PieceTask | undefined {
+    if (!this.endGame || this.finished || this.pending.length > 0) {
+      return undefined;
+    }
+    let best: InFlightPiece | undefined;
+    let duplicateBytes = 0;
+    for (const entry of this.inFlight.values()) {
+      const { task, holders } = entry;
+      duplicateBytes += (holders - 1) * task.length;
+      if (
+        holders < (best?.holders ?? MAX_PIECE_HOLDERS) &&
+        !entry.verified &&
+        availability.hasPiece(task.index) &&
+        !isHeld(task.index)
+      ) {
+        best = entry;
+      }
+    }
+    // One duplicate is always allowed, however large the pieces are.
+    if (!best || (duplicateBytes > 0 && duplicateBytes + best.task.length > MAX_DUPLICATE_BYTES)) {
+      return undefined;
+    }
+    best.holders += 1;
+    return best.task;
+  }
+
+  /**
+   * One worker gives up an in-flight piece (failed or abandoned). It goes to
+   * the back of the queue unless another worker still holds it.
+   */
   requeue(task: PieceTask): void {
-    if (!this.inFlight.delete(task.index)) {
+    const entry = this.inFlight.get(task.index);
+    if (!entry) {
       return; // not in flight: already complete, requeued, or never taken
     }
-    if (this.finished) {
-      return;
+    entry.holders -= 1;
+    if (entry.holders === 0) {
+      this.inFlight.delete(task.index);
+      if (!this.finished) {
+        this.pending.push(task);
+      }
     }
-    this.pending.push(task);
-    this.wakeWaiters();
+    this.notify();
   }
 
-  /** Marks an in-flight piece as done. */
+  /**
+   * A worker has a verified copy of an in-flight piece and will store it.
+   * Returns `false` if another worker got there first, so that each piece is
+   * stored only once.
+   */
+  claimVerified(task: PieceTask): boolean {
+    const entry = this.inFlight.get(task.index);
+    if (!entry || entry.verified) {
+      return false;
+    }
+    entry.verified = true;
+    if (entry.holders > 1) {
+      this.notify();
+    }
+    return true;
+  }
+
+  /** Marks an in-flight piece as done, for every worker holding it. */
   complete(task: PieceTask): void {
     if (!this.inFlight.delete(task.index)) {
       throw new Error(`Piece ${task.index} completed but was not in flight`);
@@ -184,47 +243,29 @@ export class PieceWorkQueue {
     this.completed.add(task.index);
     if (this.isComplete) {
       this.finish();
+    } else {
+      this.notify();
     }
   }
 
-  /** Call when a peer's availability grows (e.g. after a `Have`), to wake its waiter. */
-  notifyAvailabilityChanged(): void {
-    this.wakeWaiters();
+  /**
+   * Calls `listener` whenever a piece is requeued, duplicated work becomes unnecessary,
+   * or a piece completes, and when the
+   * queue finishes. Returns an unsubscribe function.
+   */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
-  /** Stops the queue: all current and future `next()` calls resolve `undefined`. */
+  /** Stops the queue: nothing more is handed out. */
   abort(): void {
     this.finish();
   }
 
-  private take(availability: PieceAvailability): PieceTask | undefined {
-    const idx = this.pending.findIndex((task) => availability.hasPiece(task.index));
-    if (idx === -1) {
-      return undefined;
-    }
-    const [task] = this.pending.splice(idx, 1) as [PieceTask];
-    this.inFlight.add(task.index);
-    return task;
-  }
-
-  private wakeWaiters(): void {
-    for (const waiter of [...this.waiters]) {
-      if (this.pending.length === 0) {
-        break;
-      }
-      const task = this.take(waiter.availability);
-      if (task) {
-        this.removeWaiter(waiter);
-        waiter.cleanup();
-        waiter.resolve(task);
-      }
-    }
-  }
-
-  private removeWaiter(waiter: Waiter): void {
-    const idx = this.waiters.indexOf(waiter);
-    if (idx !== -1) {
-      this.waiters.splice(idx, 1);
+  private notify(): void {
+    for (const listener of [...this.listeners]) {
+      listener();
     }
   }
 
@@ -234,11 +275,6 @@ export class PieceWorkQueue {
     }
     this.finished = true;
     this.pending.length = 0;
-    for (const waiter of this.waiters.splice(0)) {
-      waiter.cleanup();
-      waiter.resolve(undefined);
-    }
-    this.resolveFinished();
-    this.finishController.abort();
+    this.notify();
   }
 }

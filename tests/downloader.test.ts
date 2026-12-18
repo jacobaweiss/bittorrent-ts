@@ -2,8 +2,9 @@ import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { DownloadOptions, DownloadProgress, downloadTorrent, MAX_BACKLOG } from '../src/downloader';
+import { DownloadOptions, DownloadProgress, downloadTorrent } from '../src/downloader';
 import { PeerPool } from '../src/peer-pool';
+import { DEFAULT_PIPELINE_DEPTH } from '../src/peer-session';
 import { PART_SUFFIX } from '../src/piece-writer';
 import { PeerAddress } from '../src/tracker';
 import { makeTestTorrent, MockPeer, MockPeerOptions, TestTorrent } from './helpers/mock-peer';
@@ -77,15 +78,16 @@ describe('downloadTorrent', () => {
     expect(output.equals(torrent.payload)).toBe(true);
   });
 
-  it(`pipelines up to ${MAX_BACKLOG} requests in flight, never more`, async () => {
-    const torrent = makeTestTorrent(16384 * 12, 16384 * 12); // one piece of 12 blocks
-    const peer = await startPeer(torrent, { batchMs: 20 });
+  it(`grows the pipeline to ${DEFAULT_PIPELINE_DEPTH} requests in flight, never more`, async () => {
+    const blocks = 300;
+    const torrent = makeTestTorrent(16384 * blocks, 16384 * blocks); // one piece
+    const peer = await startPeer(torrent, { latencyMs: 20 });
 
     const { output } = await download(torrent, [peer.address]);
 
     expect(output.equals(torrent.payload)).toBe(true);
-    expect(peer.stats.maxOutstanding).toBe(MAX_BACKLOG);
-    expect(peer.stats.requests).toBe(12);
+    expect(peer.stats.maxOutstanding).toBe(DEFAULT_PIPELINE_DEPTH);
+    expect(peer.stats.requests).toBe(blocks);
   });
 
   it('combines peers that each have only some pieces', async () => {
@@ -114,7 +116,7 @@ describe('downloadTorrent', () => {
     const flaky = await startPeer(torrent, { closeAfterBlocks: 2, batchMs: 100 });
     const backup = await startPeer(torrent, { announceAfterMs: 30 });
 
-    const { output, logs } = await download(torrent, [flaky.address, backup.address]);
+    const { output, logs } = await download(torrent, [flaky.address, backup.address], { endGame: false });
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(flaky.stats.blocksServed).toBe(2);
@@ -131,7 +133,9 @@ describe('downloadTorrent', () => {
     const idle = await startPeer(torrent, { announceAfterMs: 20, closeAfterMs: 60 });
     const late = await startPeer(torrent, { announceAfterMs: 400 });
 
-    const { output } = await download(torrent, [flaky.address, idle.address, late.address]);
+    const { output } = await download(torrent, [flaky.address, idle.address, late.address], {
+      endGame: false,
+    });
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(idle.stats.blocksServed).toBe(0);
@@ -143,7 +147,7 @@ describe('downloadTorrent', () => {
     const choker = await startPeer(torrent, { chokeAfterBlocks: 1, batchMs: 50 });
     const backup = await startPeer(torrent, { announceAfterMs: 20 });
 
-    const { output } = await download(torrent, [choker.address, backup.address]);
+    const { output } = await download(torrent, [choker.address, backup.address], { endGame: false });
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(choker.stats.blocksServed).toBe(1);
@@ -157,6 +161,7 @@ describe('downloadTorrent', () => {
 
     const { output, logs } = await download(torrent, [staller.address, backup.address], {
       requestTimeoutMs: 150,
+      endGame: false,
     });
 
     expect(output.equals(torrent.payload)).toBe(true);
