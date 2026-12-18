@@ -144,7 +144,8 @@ function decodeList(data: Buffer): DecodeResult {
 }
 
 function decodeObject(data: Buffer): DecodeResult {
-  const result: Record<string, any> = {};
+  // No prototype, so a `__proto__` key is stored like any other.
+  const result: Record<string, any> = Object.create(null);
   let rest = data.subarray(1);
 
   while (rest.length > 0) {
@@ -213,6 +214,28 @@ export function decode(data: Buffer): any {
  */
 export function encode(data: any): Buffer {
   return _encode(data);
+}
+
+/**
+ * Returns the exact bytes of `key`'s value in a Bencoded dictionary, or
+ * `undefined` if it's missing. Use it where the original encoding matters:
+ * decoding and re-encoding doesn't preserve unsorted keys, non-UTF-8 keys, or
+ * integers above 2^53. As in `decode`, the last of several equal keys wins.
+ */
+export function rawDictValue(data: Buffer, key: string): Buffer | undefined {
+  if (data[0] !== Delimiters.d) {
+    throw new Error('Expected a bencoded dictionary');
+  }
+  let found: Buffer | undefined;
+  let rest = data.subarray(1);
+  while (rest.length > 0 && rest[0] !== Delimiters.e) {
+    const { value: name, rest: value } = decodeString(rest);
+    rest = _decode(value).rest;
+    if (name.toString('utf8') === key) {
+      found = value.subarray(0, value.length - rest.length);
+    }
+  }
+  return found;
 }
 
 function formatLabel(label: string): string {

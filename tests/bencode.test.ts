@@ -1,4 +1,5 @@
 import {
+  rawDictValue,
   asBuffer,
   asDict,
   asList,
@@ -151,5 +152,21 @@ describe('bencode', () => {
         'Expected list for "announce-list"',
       );
     });
+  });
+
+  describe('rawDictValue', () => {
+    it("returns the exact bytes of a key's value, or undefined when it is missing", () => {
+      const data = Buffer.from('d1:bd1:zi1e1:ai2ee1:a3:xyze');
+      expect(rawDictValue(data, 'b')?.toString()).toBe('d1:zi1e1:ai2ee');
+      expect(rawDictValue(data, 'a')?.toString()).toBe('3:xyz');
+      expect(rawDictValue(data, 'c')).toBeUndefined();
+      expect(() => rawDictValue(Buffer.from('i1e'), 'a')).toThrow(/dictionary/);
+    });
+  });
+
+  it('decodes a __proto__ key as an ordinary field', () => {
+    const decoded = decode(Buffer.from('d9:__proto__d1:xi1eee'));
+    expect(Object.keys(decoded)).toEqual(['__proto__']);
+    expect(decoded.x).toBeUndefined();
   });
 });

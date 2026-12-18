@@ -2,7 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { encode } from '../src/bencode';
+import { encode, rawDictValue } from '../src/bencode';
 import { computeInfoHash, parseTorrent, parseTorrentFile } from '../src/torrent';
 
 function makeValidTorrentDict(overrides: {
@@ -335,10 +335,31 @@ describe('torrent metadata parser', () => {
         .update(expectedBencodedInfo)
         .digest();
 
-      const actualHash = computeInfoHash(info);
+      const actualHash = computeInfoHash(encode(info));
       expect(actualHash).toHaveLength(20);
       expect(actualHash.equals(expectedHash)).toBe(true);
       expect(actualHash.toString('hex')).toMatch(/^[0-9a-f]{40}$/);
+    });
+
+    it.each([
+      ['unsorted keys', Buffer.from('1:ai1e')],
+      ['an integer above 2^53', Buffer.from('1:zi9007199254740993e')],
+      ['a key that is not UTF-8', Buffer.concat([Buffer.from('1:'), Buffer.from([0xff]), Buffer.from('i1e')])],
+      ['a __proto__ key', Buffer.from('9:__proto__d1:xi1ee')],
+    ])('hashes the original bytes of an info dictionary with %s', (_name, extra) => {
+      const info = Buffer.concat([
+        Buffer.from('d6:lengthi5e4:name1:a12:piece lengthi5e6:pieces20:'),
+        Buffer.alloc(20, 1),
+        extra,
+        Buffer.from('e'),
+      ]);
+      const file = Buffer.concat([
+        Buffer.from('d8:announce15:http://tracker/4:info'),
+        info,
+        Buffer.from('7:comment2:hie'),
+      ]);
+      expect(rawDictValue(file, 'info')).toEqual(info);
+      expect(parseTorrent(file).infoHash).toEqual(crypto.createHash('sha1').update(info).digest());
     });
   });
 });
