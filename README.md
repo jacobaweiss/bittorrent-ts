@@ -132,7 +132,7 @@ Peers come from four places:
 
 For a torrent marked private (BEP 27), the DHT and peer exchange are never used.
 
-The client announces to **every** HTTP(S) tracker in the torrent at once and merges their peer lists, including IPv6 peers. After that:
+The client announces to **every** HTTP(S) tracker in the torrent at once and merges their peer lists, including IPv6 peers. The download starts with the first peers that arrive, without waiting for slower trackers. After that:
 
 - **Re-announces:** each tracker is asked again on the `interval` it asked for, and never more often than its `min interval` or every 30 seconds. Announces report how much has been downloaded and how much is left. The tracker hears `started` first, `completed` when the download finishes, and `stopped` if you interrupt it. The last announce is best effort and never delays exit by more than 1.5 seconds.
 - **Short of peers:** when fewer than 5 peers are connected, the client announces early, as soon as the tracker allows. While it's still short, it keeps announcing early with a doubling gap (30 s, 60 s, 120 s, ...) up to the tracker's interval.

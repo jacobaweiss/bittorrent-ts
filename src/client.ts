@@ -162,15 +162,20 @@ export async function downloadFromTorrentFile(
 
   // Peers of a private torrent may come only from its trackers (BEP 27).
   const useDht = options.dht !== undefined && options.dht !== false && !torrent.isPrivate;
-  let onFirstDhtPeers: () => void = () => undefined;
-  const firstDhtPeers = new Promise<void>((resolve) => (onFirstDhtPeers = resolve));
+  /** Resolves once any source has given us a peer to try. */
+  let onFirstPeers: () => void = () => undefined;
+  const firstPeers = new Promise<void>((resolve) => (onFirstPeers = resolve));
+  const addPeers = (peers: PeerAddress[]): number => {
+    const added = pool.add(peers);
+    if (added > 0) {
+      onFirstPeers();
+    }
+    return added;
+  };
   const dht = useDht
     ? new DhtPeerFinder(torrent.infoHash, {
         bootstrap: (typeof options.dht === 'object' ? options.dht.bootstrap : undefined) ?? DEFAULT_DHT_BOOTSTRAP,
-        onPeers: (peers) => {
-          pool.add(peers);
-          onFirstDhtPeers();
-        },
+        onPeers: addPeers,
         wantMorePeers,
         log,
       })
@@ -189,7 +194,7 @@ export async function downloadFromTorrentFile(
         port,
         stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
         onPeers: (peers, url) => {
-          const added = pool.add(peers);
+          const added = addPeers(peers);
           log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`);
         },
         wantMorePeers,
@@ -205,7 +210,6 @@ export async function downloadFromTorrentFile(
           trackerAnswered = true;
           const peers = found.filter(notSelf);
           emit({ type: 'peers', count: peers.length });
-          pool.add(peers);
           if (peers.length === 0) {
             trackerError = new Error('Tracker returned no peers');
           }
@@ -219,7 +223,8 @@ export async function downloadFromTorrentFile(
     }
 
     dht?.start();
-    await (dht ? Promise.race([trackersDone, firstDhtPeers]) : trackersDone);
+    // Don't let a slow tracker hold up peers we already have.
+    await Promise.race([trackersDone, firstPeers]);
     if (options.signal?.aborted) {
       throw trackerError ?? new Error('Download aborted');
     }

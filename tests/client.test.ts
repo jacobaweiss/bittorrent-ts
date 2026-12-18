@@ -3,6 +3,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
+import { decode, encode } from '../src/bencode';
 import { ClientEvent, downloadFromTorrentFile, resolveOutputPath, safeFileName } from '../src/client';
 import { startMockDhtNode } from './helpers/mock-dht';
 import { MockPeer } from './helpers/mock-peer';
@@ -218,6 +219,23 @@ describe('downloadFromTorrentFile with the DHT and incoming peers', () => {
     const { dht } = await setup((await tracker({ respond: () => 'hang' })).announceUrl);
     await run({ dht });
     expect(await saved()).toBe(true);
+  });
+
+  it('starts with the peers of one tracker while another hangs, without the DHT', async () => {
+    const hanging = await tracker({ respond: () => 'hang' });
+    const peers: Array<{ ip: string; port: number }> = [];
+    const good = await tracker({}, peers);
+    const { seed } = await setup(hanging.announceUrl);
+    peers.push(seed.address);
+    const { file } = makeTorrentFile(payload, 16384, hanging.announceUrl, 'dht.bin');
+    const root = decode(file);
+    root['announce-list'] = [[hanging.announceUrl], [good.announceUrl]];
+    await fs.writeFile(path.join(dir, 't.torrent'), encode(root));
+
+    const started = Date.now();
+    await run(); // the hanging tracker would take 15 s to time out
+    expect(await saved()).toBe(true);
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
   it('uses the DHT for a torrent with only UDP trackers', async () => {

@@ -56,7 +56,7 @@ describe('Announcer', () => {
     expect(t.requests[0]).toContain('&downloaded=0&left=1000&compact=1&numwant=50&event=started');
     expect(t.requests[1]).toContain('&downloaded=400&left=600&compact=1&numwant=50');
     expect(t.requests[1]).not.toContain('event=');
-    expect(seen).toEqual([[A]]);
+    expect(seen).toEqual([[A], [A]]);
   });
 
   it('honors min interval and echoes tracker id', async () => {
@@ -121,6 +121,27 @@ describe('Announcer', () => {
     expect(logs.some((m) => m.includes(failing.announceUrl) && m.includes('HTTP 500'))).toBe(true);
   });
 
+  it("passes on each tracker's first peers without waiting for a slower tracker", async () => {
+    const good = await tracker([A]);
+    const hanging = await tracker([], { respond: () => 'hang' });
+    let onPeers: (peers: PeerAddress[]) => void = () => undefined;
+    const first = new Promise<PeerAddress[]>((resolve) => (onPeers = resolve));
+    const announcer = make(torrent(hanging.announceUrl, [[good.announceUrl]]), { timeoutMs: 1000, onPeers });
+    let startDone = false;
+    const started = announcer.start().finally(() => (startDone = true));
+    expect(await first).toEqual([A]);
+    expect(startDone).toBe(false);
+    expect(await started).toEqual([A]);
+  });
+
+  it('retries a temporary failure of the first announce by default', async () => {
+    const t = await tracker([A], { respond: (_url, n) => (n === 0 ? { status: 503 } : undefined) });
+    const announcer = new Announcer(torrent(t.announceUrl), PEER_ID, { stats: () => ({ downloaded: 0, left: 1000 }) });
+    announcers.push(announcer);
+    expect(await announcer.start()).toEqual([A]); // after the default 2 s delay
+    expect(t.requests).toHaveLength(2);
+  });
+
   it('throws with every error when all trackers fail the first announce, leaving no timers', async () => {
     const a = await tracker([], { respond: () => ({ status: 500 }) });
     const b = await tracker([], { failureReason: 'unregistered' });
@@ -164,7 +185,7 @@ describe('Announcer', () => {
     expect(await announcer.start()).toEqual([A]);
     await sleep(120);
     expect(flaky.requests[1]).toContain('&event=started');
-    expect(seen).toEqual([[B]]);
+    expect(seen).toEqual([[A], [B]]);
   });
 
   it('stop sends stopped only to trackers that heard started, and never waits longer than its timeout', async () => {

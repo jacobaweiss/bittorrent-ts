@@ -4,6 +4,7 @@ import {
   AnnounceOptions,
   allTrackersFailedError,
   DEFAULT_PORT,
+  DEFAULT_TRACKER_RETRY_DELAYS_MS,
   MAX_CONCURRENT_ANNOUNCES,
   mapWithLimit,
   mergePeers,
@@ -26,7 +27,7 @@ export interface AnnouncerOptions {
   port?: number;
   /** Current totals reported to trackers. `uploaded` is always 0 (download-only). */
   stats: () => { downloaded: number; left: number };
-  /** Receives every peer list after the first announce (the first is returned by `start()`). */
+  /** Receives each tracker's peers as soon as it answers, from the first announce on. */
   onPeers?: (peers: PeerAddress[], trackerUrl: string) => void;
   /**
    * Whether the download still wants more peers. After an early announce
@@ -105,8 +106,9 @@ export class Announcer {
   }
 
   /**
-   * Announces `event=started` to every tracker (with retries) and returns the
-   * merged peers. Succeeds if any tracker answers; trackers that failed are
+   * Announces `event=started` to every tracker (with retries) and, once all
+   * have answered or failed, returns the merged peers. `onPeers` gets each
+   * tracker's peers without waiting for the others. Succeeds if any tracker answers; trackers that failed are
    * retried later in the background. Throws if every tracker fails; with
    * `keepTrying` they're still retried in the background until `stop()`.
    */
@@ -115,7 +117,7 @@ export class Announcer {
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const results = await mapWithLimit(this.trackers, MAX_CONCURRENT_ANNOUNCES, (t) =>
-        this.attempt(t, this.options.firstRetryDelaysMs),
+        this.attempt(t, this.options.firstRetryDelaysMs ?? DEFAULT_TRACKER_RETRY_DELAYS_MS),
       );
       if (signal?.aborted || this.stopped) {
         this.clearTimers();
@@ -198,8 +200,8 @@ export class Announcer {
     };
   }
 
-  /** Announces to one tracker, then schedules its next announce. */
-  private async attempt(t: TrackerState, retryDelaysMs: readonly number[] = []): Promise<TrackerResult> {
+  /** Announces to one tracker, passes its peers on, and schedules its next announce. */
+  private async attempt(t: TrackerState, retryDelaysMs: readonly number[]): Promise<TrackerResult> {
     t.inFlight = true;
     t.nextAt = undefined;
     t.lastAttemptAt = Date.now();
@@ -212,6 +214,7 @@ export class Announcer {
       });
       if (!this.stopped) {
         this.onSuccess(t, response);
+        this.options.onPeers?.(response.peers, t.url);
       }
       return { url: t.url, response };
     } catch (err) {
@@ -261,11 +264,7 @@ export class Announcer {
     t.nextAt = at;
     t.timer = setTimeout(() => {
       t.timer = undefined;
-      void this.attempt(t).then((result) => {
-        if ('response' in result && !this.stopped) {
-          this.options.onPeers?.(result.response.peers, t.url);
-        }
-      });
+      void this.attempt(t, []); // later announces rely on the failure backoff instead of retries
     }, Math.max(0, at - Date.now()));
   }
 
