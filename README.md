@@ -1,6 +1,6 @@
 # bittorrent-ts
 
-A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange.
+A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, from a `.torrent` file or a magnet link, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange.
 
 It parses the `.torrent` file and looks for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 64 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
 
@@ -19,6 +19,7 @@ npm run build
 
 ```
 bittorrent-ts <torrent-file> [options]
+bittorrent-ts '<magnet-link>' [options]
 ```
 
 ### Running the CLI
@@ -43,7 +44,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 
 | Option | Default | Description |
 |---|---|---|
-| `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file). |
+| `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file), or a [magnet link](#magnet-links). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
 | `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
 | `--no-dht` | DHT on | Don't look for peers in the DHT. UDP trackers are still used. |
@@ -54,6 +55,18 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `-h, --help` | | Print usage and exit. |
 
 Options can come before or after the torrent path, and long options also take `--name=value` (for example `--out=downloads/`).
+
+### Magnet links
+
+A magnet link (BEP 9) names a torrent by its info hash, without the file list or piece hashes. The client gets those from peers before the download starts:
+
+```sh
+bittorrent-ts 'magnet:?xt=urn:btih:<info hash>&dn=<name>&tr=<tracker>'
+```
+
+Put the link in quotes, because it contains `&`. The client reads the info hash (hex or base32), the trackers (`tr`), peers (`x.pe`), and the name (`dn`), which is shown only until the real one arrives. A link without trackers relies on the DHT.
+
+What peers send is checked against the info hash. A peer that sends something else isn't asked again. If the metadata says the torrent is private, the client stops using the DHT and peer exchange from then on, and keeps only the peers the trackers gave it. It can't know this earlier, so use `--no-dht` if the link is for a private torrent.
 
 ### Choosing where the file is saved
 
@@ -95,6 +108,9 @@ bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -o ~/Downloads/
 # Save under a specific file name
 bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -o ~/isos/debian.iso
 
+# Download from a magnet link (in quotes)
+bittorrent-ts 'magnet:?xt=urn:btih:...&tr=...' -o ~/Downloads/
+
 # Report a different port and show peer warnings
 bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -p 51413 -v
 
@@ -127,7 +143,7 @@ While no peer is connected, the peer count is replaced by when the client will n
 Peers come from four places:
 
 - **Trackers.** See below.
-- **The DHT** (BEP 5), a network of peers that works without a tracker. The client only reads from it (BEP 43): it answers no queries and doesn't announce itself. It searches at the start, then again while fewer than 5 peers are connected, after 1, 2, 4, and then every 5 minutes. If every tracker is down, the DHT alone is enough.
+- **The DHT** (BEP 5), a network of peers that works without a tracker. The client only reads from it (BEP 43): it answers no queries and doesn't announce itself. It searches at the start, then again while fewer than 5 peers are connected, after 1, 2, 4, and then every 5 minutes. If every tracker is down, or the torrent has none, the DHT alone is enough. DHT nodes listed in the `.torrent` file are used too.
 - **Peer exchange** (BEP 11). Connected peers tell the client about others, at most once a minute each.
 - **Peers that connect to you.** See [Letting peers connect to you](#letting-peers-connect-to-you).
 
@@ -184,7 +200,7 @@ Errors are printed to stderr, prefixed with `Error:`.
 
 | Message | What it means |
 |---|---|
-| `Missing <torrent-file> argument` | No torrent path was given. Run with `--help` for usage. |
+| `Missing <torrent-file> argument (or a magnet link)` | No torrent was given. Run with `--help` for usage. |
 | `Invalid port "<value>": must be an integer from 0 to 65535` | The `--port` value isn't a valid port. |
 | `"-out=<path>" was read as "-o ut=<path>"` | A long option was written with one dash. Use `--out=<path>` or `-o <path>` (likewise `--port`/`-p`). |
 | `Could not load torrent file "<path>": file not found` | The path is wrong. You may also see `is a directory` or `permission denied`. |
@@ -193,7 +209,9 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `Output path "<path>" already exists and is not a directory` or `Output directory "<path>" already exists and is not empty` | A multi-file torrent is saved only into a new or empty directory. Remove what's there or choose another `--out`. |
 | `"<path>.part" already exists and was not created by this client` | Something of yours has the name the client uses for its partial download. Rename it or choose another `--out`. |
 | `Download complete, but it could not be moved to "<path>" ...` | Every piece was verified, but the final rename failed (for example, something was created at the output path meanwhile). The files are kept in the `.part` path the message names. |
-| `No HTTP(S) or UDP tracker found` | The torrent lists only trackers this client can't use (such as `wss://`), and the DHT is off or the torrent is private. |
+| `Invalid magnet link: ...` | The link has no usable info hash. If you forgot the quotes, the shell cut it off at the first `&`. |
+| `Could not get the torrent's metadata from any peer ...` | No peer sent the metadata for a magnet link within `--peer-timeout`. The last few peer errors are listed. |
+| `No HTTP(S) or UDP tracker found` | The torrent has no tracker, or only ones this client can't use (such as `wss://`), and the DHT is off or the torrent is private. |
 | `No HTTP(S) tracker found (UDP is turned off)` | The torrent lists only UDP trackers, and you used `--no-udp`. |
 | `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. A UDP tracker that times out isn't, since the request has already been sent three times. If it still fails, the tracker is probably overloaded or down; try again later. This is only fatal at once with `--no-dht` or a private torrent. |
 | `No peers found (the DHT found none either). ...` | Neither the trackers nor the DHT gave a single peer within `--peer-timeout`. If `-v` shows `no DHT node answered`, your network may block UDP. |
@@ -251,7 +269,7 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 
 - Every file in a torrent is downloaded; you can't choose a subset.
 - BitTorrent v2 and hybrid torrents are rejected.
-- Magnet links aren't supported.
+- For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
 - Download only: the client never uploads to peers.
 - No resuming. An interrupted download starts over.
 - The DHT is used over IPv4 only, and the client doesn't announce itself there.

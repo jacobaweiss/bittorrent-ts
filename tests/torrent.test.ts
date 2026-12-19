@@ -185,11 +185,18 @@ describe('torrent metadata parser', () => {
       expect(() => parseTorrent(wrongTypePieces)).toThrow(/info\.pieces/);
     });
 
-    it('rejects missing required top-level and info fields', () => {
-      const noAnnounce = makeValidTorrentDict();
-      delete noAnnounce['announce'];
-      expect(() => parseTorrent(encode(noAnnounce))).toThrow(/announce/);
+    it('accepts a torrent without announce, and reads its DHT nodes', () => {
+      const trackerless = makeValidTorrentDict({
+        root: { nodes: [['router.example.com', 6881], ['2001:db8::1', 1], ['no port'], 'junk', [5, 5]] },
+      });
+      delete trackerless['announce'];
+      const parsed = parseTorrent(encode(trackerless));
+      expect(parsed.announce).toBeUndefined();
+      expect(parsed.nodes).toEqual(['router.example.com:6881', '[2001:db8::1]:1']);
+      expect(parseTorrent(encode(makeValidTorrentDict({ root: { nodes: 'junk' } }))).nodes).toBeUndefined();
+    });
 
+    it('rejects missing required top-level and info fields', () => {
       const noInfo = makeValidTorrentDict();
       delete noInfo['info'];
       expect(() => parseTorrent(encode(noInfo))).toThrow(/info/);

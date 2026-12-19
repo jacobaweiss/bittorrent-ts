@@ -109,8 +109,12 @@ export class SelfConnectionError extends Error {
 export interface PeerSessionOptions {
   infoHash: Buffer;
   peerId: Buffer;
-  /** Number of pieces in the torrent, used to size and validate bitfields. */
-  numPieces: number;
+  /**
+   * Number of pieces in the torrent, used to size and validate bitfields.
+   * Unknown while fetching a magnet link's metadata: `Bitfield` and `Have`
+   * messages are then left unchecked, and `bitfield` stays empty.
+   */
+  numPieces?: number;
   /** Time allowed after the TCP connection opens for the peer's handshake to arrive. */
   handshakeTimeoutMs?: number;
   maxMessageSize?: number;
@@ -165,7 +169,7 @@ export class PeerConnection {
   private readonly socketClosedPromise: Promise<void>;
   private readonly onAbort = (): void => this.fail(new Error('Peer connection aborted'));
 
-  readonly numPieces: number;
+  readonly numPieces: number | undefined;
   /** The 20-byte peer id the remote peer sent in its handshake. */
   readonly remotePeerId: Buffer;
   /** Whether the peer's handshake says it supports the extension protocol (BEP 10). */
@@ -186,7 +190,7 @@ export class PeerConnection {
     this.remotePeerId = remote.peerId;
     this.supportsExtensions = ((remote.reserved[EXTENSION_BYTE] as number) & EXTENSION_BIT) !== 0;
     this.signal = signal;
-    this.bitfield = Bitfield.createEmpty(numPieces);
+    this.bitfield = Bitfield.createEmpty(numPieces ?? 0);
     this.socketClosedPromise = new Promise((resolve) => {
       socket.once('close', () => {
         this.socketClosed = true;
@@ -260,7 +264,7 @@ export class PeerConnection {
     return new Promise((resolve, reject) => {
       // Validate inputs before opening a socket.
       const handshake = serializeHandshake(infoHash, peerId, extensionReserved());
-      Bitfield.createEmpty(numPieces);
+      Bitfield.createEmpty(numPieces ?? 0);
       const framer = new MessageFramer(maxMessageSize);
 
       if (signal?.aborted) {
@@ -488,6 +492,9 @@ export class PeerConnection {
         this.choked = false;
         break;
       case MessageId.Have: {
+        if (this.numPieces === undefined) {
+          break;
+        }
         const index = parseHave(msg);
         if (index >= this.numPieces) {
           throw new Error(`Peer sent Have for piece ${index}, but the torrent has ${this.numPieces} pieces`);
@@ -496,6 +503,9 @@ export class PeerConnection {
         break;
       }
       case MessageId.Bitfield:
+        if (this.numPieces === undefined) {
+          break;
+        }
         this.bitfield = Bitfield.fromPayload(msg.payload, this.numPieces);
         break;
       default:

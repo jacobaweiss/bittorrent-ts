@@ -210,6 +210,14 @@ export function decode(data: Buffer): any {
 }
 
 /**
+ * Decodes the Bencoded value at the start of `data`, and returns it with the
+ * bytes after it (as in `ut_metadata` messages).
+ */
+export function decodePrefix(data: Buffer): { value: unknown; rest: Buffer } {
+  return _decode(data);
+}
+
+/**
  * Encodes a JS value (Buffer, string, number, array, or plain object) into Bencode.
  */
 export function encode(data: any): Buffer {

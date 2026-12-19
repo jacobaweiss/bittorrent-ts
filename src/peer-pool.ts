@@ -110,6 +110,11 @@ export class PeerPool {
     return false;
   }
 
+  /** Every address known, except banned ones. */
+  addresses(): PeerAddress[] {
+    return [...this.entries.values()].filter((e) => e.state !== 'banned').map((e) => e.address);
+  }
+
   /** Refuses incoming connections from `ip` for the rest of the session. */
   banIp(ip: string): void {
     this.bannedIps.add(ip);

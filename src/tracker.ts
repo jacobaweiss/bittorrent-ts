@@ -116,7 +116,7 @@ export function buildTrackerUrl(
   const options: BuildTrackerUrlOptions =
     typeof portOrOptions === 'number' ? { port: portOrOptions } : portOrOptions;
 
-  const baseUrl = options.announceUrl ?? torrent.announce;
+  const baseUrl = options.announceUrl ?? torrent.announce ?? '';
   if (baseUrl.trim() === '' || baseUrl !== baseUrl.trim()) {
     throw new Error(`Invalid tracker announce URL: "${baseUrl}"`);
   }
@@ -345,7 +345,7 @@ export function selectTrackerUrls(
   { udp = true }: TrackerSelection = {},
 ): string[] {
   const protocols = ['http:', 'https:', ...(udp ? ['udp:'] : [])];
-  const candidates = [torrent.announce, ...(torrent.announceList ?? []).flat()];
+  const candidates = [...(torrent.announce === undefined ? [] : [torrent.announce]), ...(torrent.announceList ?? []).flat()];
   const urls: string[] = [];
   for (const candidate of candidates) {
     if (protocols.includes(urlProtocol(candidate) ?? '') && !urls.includes(candidate)) {

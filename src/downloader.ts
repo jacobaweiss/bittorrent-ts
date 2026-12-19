@@ -306,14 +306,15 @@ export async function downloadTorrent(
   }
 }
 
-function formatMs(ms: number): string {
+export function formatMs(ms: number): string {
   const seconds = Math.round(ms / 1000);
   return seconds >= 60 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : `${ms / 1000} s`;
 }
 
-interface PeerPoolRun {
+export interface PeerPoolRun {
   pool: PeerPool;
-  queue: PieceWorkQueue;
+  /** Says when to stop: a piece queue, or anything else that finishes. */
+  queue: Pick<PieceWorkQueue, 'isFinished' | 'onChange'>;
   limit: number;
   lowPeerThreshold: number;
   connectedCount: () => number;
@@ -334,7 +335,7 @@ interface PeerPoolRun {
  * Incoming connections use the same slots and are closed when none is free.
  * Resolves once the queue has finished and every worker has exited.
  */
-function runPeerPool(run: PeerPoolRun): Promise<void> {
+export function runPeerPool(run: PeerPoolRun): Promise<void> {
   const { pool, queue, limit } = run;
   if (!Number.isInteger(limit) || limit < 1) {
     throw new RangeError(`Invalid maxConnections: ${limit}`);

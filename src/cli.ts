@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import * as path from 'path';
 import { parseArgs } from 'util';
-import { ClientEvent, ClientProgress, downloadFromTorrentFile } from './client';
+import { ClientEvent, ClientProgress, downloadFromMagnetLink, downloadFromTorrentFile } from './client';
 import { parseHostPort } from './dht';
 import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
+import { isMagnetLink, parseMagnetLink } from './magnet';
 import { DEFAULT_PORT } from './tracker';
 
 export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
+       bittorrent-ts '<magnet-link>' [options]
 
-Download a single-file or multi-file torrent. Peers come from HTTP(S)
+Download a single-file or multi-file torrent, from a .torrent file or a
+magnet link (in quotes, since it contains &). Peers come from HTTP(S)
 and UDP trackers, the DHT, peer exchange, and peers that connect to you.
 
 Options:
@@ -37,6 +40,7 @@ export class UsageError extends Error {}
 export interface CliArgs {
   help: boolean;
   verbose: boolean;
+  /** A `.torrent` file or a magnet link. */
   torrentPath?: string;
   out?: string;
   port: number;
@@ -119,10 +123,18 @@ export function parseCliArgs(argv: string[]): CliArgs {
     return { help, verbose, port, dht, udp };
   }
   if (positionals.length === 0) {
-    throw new UsageError('Missing <torrent-file> argument');
+    throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
   }
   if (positionals.length > 1) {
     throw new UsageError(`Expected one <torrent-file>, got ${positionals.length}: ${positionals.join(' ')}`);
+  }
+  const source = positionals[0] as string;
+  if (isMagnetLink(source)) {
+    try {
+      parseMagnetLink(source);
+    } catch (err) {
+      throw new UsageError(err instanceof Error ? err.message : String(err));
+    }
   }
   if (values.out === '') {
     throw new UsageError('--out must not be empty');
@@ -133,7 +145,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port,
     dht,
     udp,
-    torrentPath: positionals[0] as string,
+    torrentPath: source,
     ...(values.out !== undefined && { out: values.out }),
     ...(peerTimeout !== undefined && { peerTimeout }),
     ...(dhtBootstrap !== undefined && { dhtBootstrap }),
@@ -310,6 +322,12 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   });
   const onEvent = (event: ClientEvent): void => {
     switch (event.type) {
+      case 'magnet': {
+        // The name comes from the link, so it must not be able to send terminal escapes.
+        const name = event.magnet.displayName?.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+        io.stdout.write(`Fetching metadata for ${name || event.magnet.infoHashHex} from peers...\n`);
+        break;
+      }
       case 'metadata': {
         const { torrent } = event;
         const fileCount = torrent.files.filter((f) => !f.padding).length;
@@ -338,7 +356,8 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   };
 
   try {
-    const result = await downloadFromTorrentFile(args.torrentPath, {
+    const start = isMagnetLink(args.torrentPath) ? downloadFromMagnetLink : downloadFromTorrentFile;
+    const result = await start(args.torrentPath, {
       port: args.port,
       listen: true,
       udp: args.udp,

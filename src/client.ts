@@ -6,13 +6,16 @@ import {
   DEFAULT_LOW_PEER_THRESHOLD,
   DownloadProgress,
   DownloadResult,
+  DEFAULT_PEER_TIMEOUT_MS,
   downloadTorrent,
   PeersExhaustedError,
 } from './downloader';
 import { validateFilePaths } from './file-layout';
+import { MagnetLink, parseMagnetLink } from './magnet';
+import { fetchMetadata } from './metadata';
 import { PeerListener } from './peer-listener';
 import { PeerPool, PeerPoolOptions } from './peer-pool';
-import { parseTorrentFile, TorrentMetadata } from './torrent';
+import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 
 /** Download progress plus, while no peer is connected, when the next tracker announce is due. */
@@ -21,11 +24,18 @@ export interface ClientProgress extends DownloadProgress {
 }
 
 export type ClientEvent =
+  /** The torrent's metadata has to be fetched from peers first; `metadata` follows. */
+  | { type: 'magnet'; magnet: MagnetLink }
   | { type: 'metadata'; torrent: TorrentMetadata; outputPath: string }
   | { type: 'peers'; count: number }
   | { type: 'progress'; progress: ClientProgress }
   | { type: 'log'; message: string };
 
+/**
+ * Reported as `left` until a magnet link's metadata says how large the
+ * torrent is. It must not be 0, which would tell trackers we're a seed.
+ */
+const UNKNOWN_LEFT = 16384;
 /** How often progress is re-emitted while nothing else changes (e.g. waiting for peers). */
 const PROGRESS_TICK_MS = 1000;
 
@@ -128,46 +138,71 @@ function describeLoadError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/**
- * Downloads a torrent: parse `.torrent` -> check file paths -> listen for
- * peers -> announce to trackers and search the DHT -> download from peers ->
- * verified file(s) on disk.
- */
+/** Downloads the torrent described by a `.torrent` file. */
 export async function downloadFromTorrentFile(
   torrentPath: string,
   options: ClientOptions = {},
 ): Promise<ClientResult> {
-  const started = Date.now();
-  const cwd = options.cwd ?? process.cwd();
-  const emit = options.onEvent ?? (() => undefined);
-
   let torrent: TorrentMetadata;
   try {
-    torrent = await parseTorrentFile(path.resolve(cwd, torrentPath));
+    torrent = await parseTorrentFile(path.resolve(options.cwd ?? process.cwd(), torrentPath));
     if (torrent.isMultiFile) {
       validateFilePaths(torrent.files);
     }
   } catch (err) {
     throw new Error(`Could not load torrent file "${torrentPath}": ${describeLoadError(err)}`);
   }
-  const outputPath = await resolveOutputPath(torrent.name, options.out, cwd, { multiFile: torrent.isMultiFile });
-  emit({ type: 'metadata', torrent, outputPath });
+  return download({ ...torrent, peers: [], torrent }, options);
+}
+
+/** Downloads the torrent a `magnet:` link names, getting its metadata from peers. */
+export async function downloadFromMagnetLink(link: string, options: ClientOptions = {}): Promise<ClientResult> {
+  const magnet = parseMagnetLink(link);
+  options.onEvent?.({ type: 'magnet', magnet });
+  return download({ infoHash: magnet.infoHash, announceList: [magnet.trackers], peers: magnet.peers }, options);
+}
+
+/** What is known about a torrent before contacting anyone. */
+interface DownloadSource extends Pick<TorrentMetadata, 'infoHash' | 'announce' | 'announceList' | 'nodes'> {
+  /** Peers to try straight away. */
+  peers: PeerAddress[];
+  /** Missing for a magnet link: fetched from peers. */
+  torrent?: TorrentMetadata;
+}
+
+/**
+ * Listen for peers -> announce to trackers and search the DHT -> for a magnet
+ * link, fetch the metadata -> download from peers -> verified file(s) on disk.
+ */
+async function download(source: DownloadSource, options: ClientOptions): Promise<ClientResult> {
+  const started = Date.now();
+  const cwd = options.cwd ?? process.cwd();
+  const emit = options.onEvent ?? (() => undefined);
+  const { infoHash } = source;
+  let { torrent } = source;
+  const chooseOutput = async (metadata: TorrentMetadata): Promise<string> => {
+    const chosen = await resolveOutputPath(metadata.name, options.out, cwd, { multiFile: metadata.isMultiFile });
+    emit({ type: 'metadata', torrent: metadata, outputPath: chosen });
+    return chosen;
+  };
+  let outputPath = torrent && (await chooseOutput(torrent));
 
   const log = (message: string): void => emit({ type: 'log', message });
   const peerId = generatePeerId();
-  const listener = options.listen ? await openListener(torrent, peerId, options, log) : undefined;
+  const listener = options.listen ? await openListener(infoHash, torrent?.pieceHashes.length, peerId, options, log) : undefined;
   const port = listener?.port ?? (options.port || DEFAULT_PORT);
 
   // A tracker may list us back to ourselves; skip our own address on loopback.
   const notSelf = (peer: PeerAddress): boolean => !(peer.port === port && isLoopbackIp(peer.ip));
-  const pool = new PeerPool({ ...options.reconnect, accept: notSelf });
+  const newPool = (): PeerPool => new PeerPool({ ...options.reconnect, accept: notSelf });
+  let pool = newPool();
   let verifiedBytes = 0;
   let activePeers = 0;
   const wantMorePeers = (): boolean => activePeers < DEFAULT_LOW_PEER_THRESHOLD;
 
   // Peers of a private torrent may come only from its trackers (BEP 27).
   const udp = options.udp ?? true;
-  const useDht = udp && options.dht !== undefined && options.dht !== false && !torrent.isPrivate;
+  const useDht = udp && options.dht !== undefined && options.dht !== false && !torrent?.isPrivate;
   /** Resolves once any source has given us a peer to try. */
   let onFirstPeers: () => void = () => undefined;
   const firstPeers = new Promise<void>((resolve) => (onFirstPeers = resolve));
@@ -179,13 +214,23 @@ export async function downloadFromTorrentFile(
     return added;
   };
   const dht = useDht
-    ? new DhtPeerFinder(torrent.infoHash, {
-        bootstrap: (typeof options.dht === 'object' ? options.dht.bootstrap : undefined) ?? DEFAULT_DHT_BOOTSTRAP,
-        onPeers: addPeers,
+    ? new DhtPeerFinder(infoHash, {
+        bootstrap: [
+          ...((typeof options.dht === 'object' ? options.dht.bootstrap : undefined) ?? DEFAULT_DHT_BOOTSTRAP),
+          ...(source.nodes ?? []),
+        ],
+        onPeers: (peers) => {
+          if (!torrent?.isPrivate) {
+            addPeers(peers);
+          }
+        },
         wantMorePeers,
         log,
       })
     : undefined;
+
+  /** Every peer a tracker gave us: the only ones allowed once a magnet link turns out to be private. */
+  const trackerPeers = new PeerPool();
 
   let announcer: Announcer | undefined;
   let completed = false;
@@ -196,11 +241,18 @@ export async function downloadFromTorrentFile(
     let trackerAnswered = false;
     let trackersDone: Promise<void> = Promise.resolve();
     try {
-      announcer = new Announcer(torrent, peerId, {
+      const trackerTorrent = {
+        infoHash,
+        length: torrent?.length ?? 0, // `stats` always says what's left
+        ...(source.announce !== undefined && { announce: source.announce }),
+        ...(source.announceList !== undefined && { announceList: source.announceList }),
+      };
+      announcer = new Announcer(trackerTorrent, peerId, {
         port,
         udp,
-        stats: () => ({ downloaded: verifiedBytes, left: torrent.length - verifiedBytes }),
+        stats: () => ({ downloaded: verifiedBytes, left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT }),
         onPeers: (peers, url) => {
+          trackerPeers.add(peers);
           const added = addPeers(peers);
           log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`);
         },
@@ -229,6 +281,7 @@ export async function downloadFromTorrentFile(
       trackerError = err as Error; // no tracker we can use
     }
 
+    addPeers(source.peers);
     dht?.start();
     // Don't let a slow tracker hold up peers we already have.
     await Promise.race([trackersDone, firstPeers]);
@@ -238,9 +291,44 @@ export async function downloadFromTorrentFile(
     // With the DHT there may be peers later. With only a listener, peers can
     // still reach us if a tracker answered, since it now lists us.
     const canWait = dht !== undefined || (listener !== undefined && trackerAnswered);
-    if (trackerError && !canWait) {
+    if (trackerError && !canWait && pool.size === 0) {
       throw trackerError as Error;
     }
+
+    if (!torrent || outputPath === undefined) {
+      const rawInfo = await fetchMetadata({
+        infoHash,
+        peerId,
+        pool,
+        timeoutMs: options.peerTimeoutMs ?? DEFAULT_PEER_TIMEOUT_MS,
+        onPeersLow: () => {
+          announcer?.requestMorePeers();
+          dht?.requestMorePeers();
+        },
+        log,
+        ...(listener !== undefined && { incoming: listener }),
+        ...(options.signal !== undefined && { signal: options.signal }),
+        ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
+      }).catch((err: Error) => {
+        throw trackerError && pool.size === 0 && !options.signal?.aborted
+          ? new Error(`${err.message}. ${trackerError.message}`)
+          : err;
+      });
+      torrent = parseMetadata(rawInfo);
+      const known = pool;
+      // Start over with every address: a peer that failed to send metadata may still have pieces.
+      pool = newPool();
+      if (torrent.isPrivate) {
+        // Only now do we know that peers may come only from the trackers (BEP 27).
+        await dht?.stop();
+        pool.add(trackerPeers.addresses());
+      } else {
+        pool.add(known.addresses());
+      }
+      listener?.setNumPieces(torrent.pieceHashes.length);
+      outputPath = await chooseOutput(torrent);
+    }
+    const { name, isMultiFile, isPrivate } = torrent;
 
     let latest: DownloadProgress | undefined;
     const emitProgress = (): void => {
@@ -269,7 +357,7 @@ export async function downloadFromTorrentFile(
         emitProgress();
       },
       log,
-      pex: !torrent.isPrivate,
+      pex: !isPrivate,
       ...(listener !== undefined && { incoming: listener }),
       ...(options.signal !== undefined && { signal: options.signal }),
       ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
@@ -282,16 +370,30 @@ export async function downloadFromTorrentFile(
       throw err;
     });
     completed = true;
-    return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
+    return { ...result, name, isMultiFile, elapsedMs: Date.now() - started };
   } finally {
     clearInterval(tick);
     await Promise.all([announcer?.stop(completed ? 'completed' : 'stopped'), dht?.stop(), listener?.close()]);
   }
 }
 
+/** Parses metadata received from a peer. It matches the info hash, but whoever made the link chose that. */
+function parseMetadata(rawInfo: Buffer): TorrentMetadata {
+  try {
+    const torrent = parseInfo(rawInfo);
+    if (torrent.isMultiFile) {
+      validateFilePaths(torrent.files);
+    }
+    return torrent;
+  } catch (err) {
+    throw new Error(`Could not use the torrent's metadata: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /** Starts listening for peers. Not being able to is only a warning: we can still connect to others. */
 async function openListener(
-  torrent: TorrentMetadata,
+  infoHash: Buffer,
+  numPieces: number | undefined,
   peerId: Buffer,
   options: ClientOptions,
   log: (message: string) => void,
@@ -300,9 +402,9 @@ async function openListener(
   try {
     const listener = await PeerListener.open({
       port,
-      infoHash: torrent.infoHash,
+      infoHash,
       peerId,
-      numPieces: torrent.pieceHashes.length,
+      ...(numPieces !== undefined && { numPieces }),
       log,
       ...(typeof options.listen === 'object' && options.listen.host !== undefined && { host: options.listen.host }),
     });

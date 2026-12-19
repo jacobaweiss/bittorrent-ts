@@ -8,7 +8,9 @@ const MAX_PENDING_HANDSHAKES = 32;
 /** Accepted peers kept until `setHandler()` is called (the download hasn't started yet). */
 const MAX_WAITING_PEERS = 16;
 
-export interface PeerListenerOptions extends Omit<PeerSessionOptions, 'signal'> {
+export interface PeerListenerOptions extends Omit<PeerSessionOptions, 'signal' | 'numPieces'> {
+  /** Leave out while it's unknown (a magnet link), and call `setNumPieces()` later. */
+  numPieces?: number;
   /** Preferred port; 0 lets the OS choose. */
   port: number;
   /** Address to listen on. Default: every interface, IPv4 and IPv6. */
@@ -24,6 +26,7 @@ export class PeerListener {
   private readonly controller = new AbortController();
   private readonly waiting: PeerConnection[] = [];
   private pendingHandshakes = 0;
+  private numPieces: number | undefined;
   private handler: ((conn: PeerConnection) => void) | undefined;
 
   private constructor(
@@ -32,6 +35,7 @@ export class PeerListener {
     readonly port: number,
     private readonly options: PeerListenerOptions,
   ) {
+    this.numPieces = options.numPieces;
     server.on('connection', (socket) => void this.accept(socket));
     server.on('error', (err) => options.log?.(`Listening for peers failed: ${err.message}`));
   }
@@ -59,6 +63,16 @@ export class PeerListener {
     this.waiting.splice(0).filter((conn) => !conn.isClosed).forEach(handler);
   }
 
+  /**
+   * The metadata has arrived. Peers that connected before now told us which
+   * pieces they have without it being recorded, so they're disconnected.
+   */
+  setNumPieces(numPieces: number): void {
+    this.numPieces = numPieces;
+    this.handler = undefined;
+    this.waiting.splice(0).forEach((conn) => void conn.close());
+  }
+
   /** Stops listening and closes every connection this listener accepted. */
   async close(): Promise<void> {
     const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -74,8 +88,15 @@ export class PeerListener {
     }
     this.pendingHandshakes += 1;
     try {
-      const conn = await PeerConnection.accept(socket, { ...this.options, signal: this.controller.signal });
-      if (this.handler) {
+      const { numPieces } = this;
+      const conn = await PeerConnection.accept(socket, {
+        ...this.options,
+        ...(numPieces !== undefined && { numPieces }),
+        signal: this.controller.signal,
+      });
+      if (conn.numPieces !== this.numPieces) {
+        void conn.close(); // see setNumPieces()
+      } else if (this.handler) {
         this.handler(conn);
       } else if (this.waiting.length < MAX_WAITING_PEERS) {
         this.waiting.push(conn);

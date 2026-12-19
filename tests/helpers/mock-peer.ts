@@ -1,7 +1,9 @@
 import * as crypto from 'crypto';
 import * as net from 'net';
 import { AddressInfo } from 'net';
+import { encode } from '../../src/bencode';
 import { Bitfield } from '../../src/bitfield';
+import { parseExtendedHandshake, parseMetadataMessage } from '../../src/extension';
 import {
   formatExtended,
   formatHave,
@@ -66,6 +68,14 @@ export interface MockPeerOptions {
   unchokeAfterMs?: number;
   /** Set the extension bit and send these `[extended id, payload]` messages after the client's extended handshake. */
   extended?: Array<[number, Buffer]>;
+  /** Offer the raw info dictionary through `ut_metadata` (BEP 9). */
+  metadata?: {
+    info: Buffer;
+    /** `metadata_size` to claim, if not the real one. */
+    size?: number;
+    /** Answer requests with a reject message, or not at all. */
+    refuse?: 'reject' | 'ignore';
+  };
   /** Raw bytes to send along with the Unchoke. */
   extraMessages?: Buffer[];
   /** Peer id to use. Default: random for each connection. */
@@ -90,9 +100,14 @@ export interface MockPeerStats {
   cancelled: number[][];
   /** Payloads of extended messages received, with their extended id as the first byte. */
   extended: Buffer[];
+  /** Metadata pieces requested. */
+  metadataRequests: number[];
   /** Reserved handshake bytes the client sent. */
   reserved?: Buffer;
 }
+
+/** The extended id mock peers want `ut_metadata` messages sent with. */
+const MOCK_METADATA_ID = 7;
 
 /** A seeding peer on 127.0.0.1 that serves blocks of a test torrent. */
 export class MockPeer {
@@ -107,6 +122,7 @@ export class MockPeer {
     requested: [],
     cancelled: [],
     extended: [],
+    metadataRequests: [],
   };
   private readonly sockets = new Set<net.Socket>();
   private readonly timers = new Set<NodeJS.Timeout>();
@@ -175,7 +191,7 @@ export class MockPeer {
     const ownHandshake = serializeHandshake(
       torrent.infoHash,
       options.peerId ?? crypto.randomBytes(20),
-      options.extended ? extensionReserved() : undefined,
+      options.extended || options.metadata ? extensionReserved() : undefined,
     );
 
     const write = (buf: Buffer): void => {
@@ -214,11 +230,27 @@ export class MockPeer {
       batch.forEach(serve);
     };
 
+    let clientMetadataId = 0;
+    const onMetadataMessage = (extId: number, body: Buffer, metadata: NonNullable<MockPeerOptions['metadata']>): void => {
+      const { info, size = info.length, refuse } = metadata;
+      if (extId === 0) {
+        clientMetadataId = parseExtendedHandshake(body).extensions.get('ut_metadata') ?? 0;
+        write(formatExtended(0, encode({ m: { ut_metadata: MOCK_METADATA_ID }, metadata_size: size })));
+      } else if (extId === MOCK_METADATA_ID && refuse !== 'ignore') {
+        const { piece } = parseMetadataMessage(body);
+        this.stats.metadataRequests.push(piece);
+        const data = info.subarray(piece * 16384, (piece + 1) * 16384);
+        const reply = refuse === 'reject' ? [encode({ msg_type: 2, piece })] : [encode({ msg_type: 1, piece, total_size: size }), data];
+        write(formatExtended(clientMetadataId, Buffer.concat(reply)));
+      }
+    };
+
     const onMessage = (id: number, payload: Buffer): void => {
       this.stats.messageIds.push(id);
       if (id === MessageId.Extended) {
         this.stats.extended.push(Buffer.from(payload));
         options.extended?.forEach(([extId, body]) => write(formatExtended(extId, body)));
+        if (options.metadata) onMetadataMessage(payload[0] as number, payload.subarray(1), options.metadata);
         return;
       }
       if (id === MessageId.Request || id === MessageId.Cancel) {

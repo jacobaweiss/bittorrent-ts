@@ -1,8 +1,8 @@
-import { asBuffer, asDict, BencodeDict, decode, encode } from './bencode';
+import { asBuffer, asDict, asNumber, BencodeDict, decode, decodePrefix, encode } from './bencode';
 import { isConnectablePeer, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
 
 /**
- * Extension protocol (BEP 10) and peer exchange (BEP 11).
+ * Extension protocol (BEP 10), peer exchange (BEP 11), and metadata exchange (BEP 9).
  *
  * After the BitTorrent handshake, peers that both set the extension bit swap
  * an "extended handshake" (extended id 0): a bencoded dictionary whose `m`
@@ -12,6 +12,10 @@ import { isConnectablePeer, parseCompactPeers, parseCompactPeers6, PeerAddress }
 export const EXTENDED_HANDSHAKE_ID = 0;
 /** The extended id we ask peers to send `ut_pex` messages with. */
 export const UT_PEX_ID = 1;
+/** The extended id we ask peers to send `ut_metadata` messages with. */
+export const UT_METADATA_ID = 2;
+/** The info dictionary is sent in pieces of this size. */
+export const METADATA_PIECE_LENGTH = 16384;
 /** Most addresses read from one PEX message. */
 export const MAX_PEX_PEERS = 200;
 /**
@@ -24,6 +28,8 @@ const MAX_CLIENT_NAME_LENGTH = 64;
 export interface ExtendedHandshakeOptions {
   /** Accept `ut_pex` messages. */
   pex: boolean;
+  /** Accept `ut_metadata` messages. Default `false`. */
+  metadata?: boolean;
   version: string;
   /** Outstanding requests we allow. */
   reqq: number;
@@ -36,6 +42,8 @@ export interface ExtendedHandshake {
   extensions: Map<string, number>;
   /** How many outstanding requests the peer allows. */
   reqq?: number;
+  /** Size of the peer's info dictionary in bytes, if it has one to share. */
+  metadataSize?: number;
   /** Client name and version, made safe to print. */
   version?: string;
 }
@@ -43,7 +51,7 @@ export interface ExtendedHandshake {
 /** Encodes the payload of our extended handshake. */
 export function encodeExtendedHandshake(options: ExtendedHandshakeOptions): Buffer {
   return encode({
-    m: options.pex ? { ut_pex: UT_PEX_ID } : {},
+    m: { ...(options.pex && { ut_pex: UT_PEX_ID }), ...(options.metadata && { ut_metadata: UT_METADATA_ID }) },
     v: options.version,
     reqq: options.reqq,
     p: options.port,
@@ -67,6 +75,10 @@ export function parseExtendedHandshake(payload: Buffer): ExtendedHandshake {
   if (typeof reqq === 'number' && Number.isInteger(reqq) && reqq > 0) {
     result.reqq = reqq;
   }
+  const metadataSize = dict['metadata_size'];
+  if (typeof metadataSize === 'number' && Number.isInteger(metadataSize) && metadataSize > 0) {
+    result.metadataSize = metadataSize;
+  }
   if (Buffer.isBuffer(dict['v'])) {
     // The name is shown with -v: drop control characters so a peer can't send terminal escapes.
     const version = dict['v'].toString('utf8').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, MAX_CLIENT_NAME_LENGTH);
@@ -89,4 +101,35 @@ export function parsePex(payload: Buffer): PeerAddress[] {
     ...(dict['added6'] === undefined ? [] : parseCompactPeers6(asBuffer(dict['added6'], 'added6'))),
   ];
   return peers.slice(0, MAX_PEX_PEERS).filter(isConnectablePeer);
+}
+
+const METADATA_MESSAGE_TYPES = ['request', 'data', 'reject'] as const;
+
+export interface MetadataMessage {
+  type: (typeof METADATA_MESSAGE_TYPES)[number];
+  piece: number;
+  /** The piece's bytes; empty unless `type` is `data`. */
+  data: Buffer;
+}
+
+/** Encodes a `ut_metadata` request for one piece of the info dictionary. */
+export function encodeMetadataRequest(piece: number): Buffer {
+  return encode({ msg_type: METADATA_MESSAGE_TYPES.indexOf('request'), piece });
+}
+
+/** Encodes a `ut_metadata` refusal: we don't have that piece. */
+export function encodeMetadataReject(piece: number): Buffer {
+  return encode({ msg_type: METADATA_MESSAGE_TYPES.indexOf('reject'), piece });
+}
+
+/** Parses a `ut_metadata` message: a dictionary, followed by the bytes themselves for `data`. */
+export function parseMetadataMessage(payload: Buffer): MetadataMessage {
+  const { value, rest } = decodePrefix(payload);
+  const dict = asDict(value, 'ut_metadata');
+  const type = METADATA_MESSAGE_TYPES[asNumber(dict['msg_type'], 'msg_type')];
+  const piece = asNumber(dict['piece'], 'piece');
+  if (type === undefined || !Number.isInteger(piece) || piece < 0) {
+    throw new Error('Invalid ut_metadata message');
+  }
+  return { type, piece, data: type === 'data' ? Buffer.from(rest) : Buffer.alloc(0) };
 }

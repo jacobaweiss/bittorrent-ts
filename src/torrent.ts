@@ -28,7 +28,8 @@ export interface TorrentFileEntry {
  * Parsed metadata for a single-file or multi-file `.torrent` file.
  */
 export interface TorrentMetadata {
-  announce: string;
+  /** Missing from a trackerless torrent, which needs the DHT. */
+  announce?: string;
   announceList?: string[][];
   /** The file name (single-file) or the root directory name (multi-file). */
   name: string;
@@ -43,11 +44,15 @@ export interface TorrentMetadata {
   infoHashHex: string;
   /** `info.private` is 1 (BEP 27): peers may come only from the torrent's trackers. */
   isPrivate?: true;
+  /** `host:port` of DHT nodes listed in the torrent, usually a trackerless one (BEP 5). */
+  nodes?: string[];
 }
 
 export type TorrentFile = TorrentMetadata;
 
 const PIECE_HASH_BYTE_LENGTH = 20;
+/** Most `nodes` entries used. */
+const MAX_NODES = 20;
 
 function validateAnnounceUrl(announce: string): void {
   if (announce.trim() === '' || announce !== announce.trim()) {
@@ -141,6 +146,21 @@ function parseAnnounceList(raw: unknown): string[][] {
   });
 }
 
+/** Reads `nodes`: a list of `[host, port]`. They're only hints, so bad ones are skipped. */
+function parseNodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.slice(0, MAX_NODES).flatMap((entry: unknown) => {
+    const [host, port] = Array.isArray(entry) ? (entry as unknown[]) : [];
+    if (!Buffer.isBuffer(host) || typeof port !== 'number') {
+      return [];
+    }
+    const name = host.toString('utf8');
+    return [name.includes(':') ? `[${name}]:${port}` : `${name}:${port}`];
+  });
+}
+
 function slicePieceHashes(pieces: Buffer): Buffer[] {
   if (pieces.length === 0 || pieces.length % PIECE_HASH_BYTE_LENGTH !== 0) {
     throw new Error(
@@ -170,17 +190,32 @@ export function computeInfoHash(rawInfo: Buffer): Buffer {
  */
 export function parseTorrent(buf: Buffer): TorrentMetadata {
   const root = asDict(decode(buf), 'torrent');
+  const trackers: Partial<TorrentMetadata> = {};
 
-  if (root['announce'] === undefined) {
-    throw new Error('Missing required field "announce"');
+  if (root['announce'] !== undefined) {
+    trackers.announce = asString(root['announce'], 'announce');
+    validateAnnounceUrl(trackers.announce);
   }
-  const announce = asString(root['announce'], 'announce');
-  validateAnnounceUrl(announce);
-
   if (root['info'] === undefined) {
     throw new Error('Missing required field "info"');
   }
-  const info = asDict(root['info'], 'info');
+  const metadata = parseInfo(rawDictValue(buf, 'info') as Buffer);
+  if (root['announce-list'] !== undefined) {
+    trackers.announceList = parseAnnounceList(root['announce-list']);
+  }
+  const nodes = parseNodes(root['nodes']);
+  if (nodes.length > 0) {
+    trackers.nodes = nodes;
+  }
+  return { ...metadata, ...trackers };
+}
+
+/**
+ * Parses and validates the `info` dictionary on its own, from its exact bytes:
+ * the part of a `.torrent` that peers can send for a magnet link.
+ */
+export function parseInfo(rawInfo: Buffer): TorrentMetadata {
+  const info = asDict(decode(rawInfo), 'info');
 
   // BitTorrent v2 and hybrid torrents hash files differently (`file tree`, SHA-256).
   if (info['meta version'] !== undefined || info['file tree'] !== undefined) {
@@ -228,11 +263,10 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
     );
   }
 
-  const infoHash = computeInfoHash(rawDictValue(buf, 'info') as Buffer);
+  const infoHash = computeInfoHash(rawInfo);
   const infoHashHex = infoHash.toString('hex');
 
   const metadata: TorrentMetadata = {
-    announce,
     name,
     length,
     files,
@@ -242,10 +276,6 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
     infoHash,
     infoHashHex,
   };
-
-  if (root['announce-list'] !== undefined) {
-    metadata.announceList = parseAnnounceList(root['announce-list']);
-  }
 
   if (info['private'] === 1) {
     metadata.isPrivate = true;

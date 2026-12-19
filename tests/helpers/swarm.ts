@@ -1,7 +1,7 @@
 import * as crypto from 'crypto';
 import * as http from 'http';
 import { AddressInfo } from 'net';
-import { encode } from '../../src/bencode';
+import { encode, rawDictValue } from '../../src/bencode';
 import { pieceCount } from '../../src/piece-queue';
 import { parseTorrent } from '../../src/torrent';
 import { PeerAddress } from '../../src/tracker';
@@ -10,6 +10,8 @@ import { TestTorrent } from './mock-peer';
 export interface TorrentFixture {
   /** Bencoded `.torrent` file contents. */
   file: Buffer;
+  /** The exact bytes of its info dictionary. */
+  info: Buffer;
   /** The same torrent for mock peers, with its real info_hash. */
   torrent: TestTorrent;
 }
@@ -65,6 +67,7 @@ function fixture(file: Buffer, payload: Buffer): TorrentFixture {
   const meta = parseTorrent(file);
   return {
     file,
+    info: rawDictValue(file, 'info') as Buffer,
     torrent: {
       infoHash: meta.infoHash,
       length: meta.length,
