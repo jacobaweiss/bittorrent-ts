@@ -77,6 +77,8 @@ export const MAX_DUPLICATE_BYTES = 32 * 1024 * 1024;
 export interface PieceWorkQueueOptions {
   /** Let idle workers duplicate in-flight pieces once nothing is queued. Default `true`. */
   endGame?: boolean;
+  /** Pieces we already have (a resumed download). */
+  completed?: Iterable<number>;
 }
 
 interface InFlightPiece {
@@ -98,17 +100,18 @@ interface InFlightPiece {
 export class PieceWorkQueue {
   private readonly pending: PieceTask[];
   private readonly inFlight = new Map<number, InFlightPiece>();
-  private readonly completed = new Set<number>();
+  private readonly completed: Set<number>;
   private readonly listeners = new Set<() => void>();
   private readonly endGame: boolean;
   private finished = false;
   readonly total: number;
 
   constructor(tasks: PieceTask[], options: PieceWorkQueueOptions = {}) {
-    this.pending = [...tasks];
+    this.completed = new Set(options.completed);
+    this.pending = tasks.filter((task) => !this.completed.has(task.index));
     this.total = tasks.length;
     this.endGame = options.endGame ?? true;
-    if (this.total === 0) {
+    if (this.isComplete) {
       this.finish();
     }
   }

@@ -239,16 +239,16 @@ describe('end-to-end', () => {
     expect(peers[1]?.stats.blocksServed).toBeGreaterThan(0);
   });
 
-  it('removes the partial directory when a multi-file download is interrupted', async () => {
+  it('removes the partial directory with --no-keep when a multi-file download is interrupted', async () => {
     const { torrentPath, peers } = await setupMultiFileSwarm([{ pieces: [0, 1, 2, 3] }, { stall: true }]);
 
-    const { child, result, output } = runCli(['--no-dht', torrentPath]);
+    const { child, result, output } = runCli(['--no-dht', '--no-keep', torrentPath]);
     await waitFor(() => output().includes('Tracker returned 2 peers') && (peers[1]?.stats.requests ?? 0) > 0);
     child.kill('SIGINT');
     const { code, stderr } = await result;
 
     expect(code).toBe(130);
-    expect(stderr).toContain('Download interrupted; partial download removed.');
+    expect(stderr).toContain('Download interrupted.\nThe partial download was removed.');
     expect((await fs.readdir(dir)).sort()).toEqual(['multi.torrent']);
   }, 20_000);
 
@@ -294,7 +294,7 @@ describe('end-to-end', () => {
     expect(tracker.requests[0]).toContain(`&port=${port}&`);
   }, 20_000);
 
-  it('stops cleanly on Ctrl+C (SIGINT), exits 130, and removes the partial file', async () => {
+  it('stops cleanly on Ctrl+C (SIGINT), exits 130, and leaves no empty partial file', async () => {
     const { torrentPath, peers, tracker } = await setupSwarm([{ stall: true }]);
 
     const { child, result, output } = runCli(['--no-dht', torrentPath]);
@@ -306,10 +306,48 @@ describe('end-to-end', () => {
     expect(code).toBe(130);
     expect(Date.now() - signalledAt).toBeLessThan(3000); // no hanging sockets or timers
     expect(stderr).toContain('Received SIGINT, stopping');
-    expect(stderr).toContain('Download interrupted; partial download removed.');
+    expect(stderr).toMatch(/Download interrupted\.\n$/);
     expect(tracker.requests.at(-1)).toContain('&event=stopped');
     expect(await exists(path.join(dir, TORRENT_NAME))).toBe(false);
     expect(await exists(path.join(dir, TORRENT_NAME + PART_SUFFIX))).toBe(false);
+  }, 20_000);
+
+  it.each<[string, NodeJS.Signals]>([
+    ['Ctrl+C', 'SIGINT'],
+    ['being killed outright', 'SIGKILL'],
+  ])('continues after %s, requesting only the missing pieces', async (_label, signal) => {
+    // Five of seven blocks: at least one whole piece, and at least one missing.
+    const { torrentPath, payload, tracker, peers } = await setupSwarm([{ stallAfterBlocks: 5 }]);
+    const part = path.join(dir, TORRENT_NAME + PART_SUFFIX);
+    const piece = (i: number) => [i * PIECE_LENGTH, Math.min(LENGTH, (i + 1) * PIECE_LENGTH)] as const;
+    const savedPieces = async (): Promise<number[]> => {
+      const data = await fs.readFile(part).catch(() => Buffer.alloc(0));
+      return [0, 1, 2, 3].filter((i) => data.length >= piece(i)[1] && data.subarray(...piece(i)).equals(payload.subarray(...piece(i))));
+    };
+    const { child, result } = runCli(['--no-dht', torrentPath]);
+    await waitFor(() => peers[0]?.stats.blocksServed === 5);
+    while ((await savedPieces()).length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    child.kill(signal);
+    const { stderr } = await result;
+    if (signal === 'SIGINT') expect(stderr).toContain(`The partial download is kept in ${await fs.realpath(part)}`);
+    const saved = await savedPieces();
+    const savedBytes = saved.reduce((sum, i) => sum + piece(i)[1] - piece(i)[0], 0);
+    expect(saved.length).toBeLessThan(4);
+    await peers[0]?.close();
+
+    const fresh = await MockPeer.start(makeTorrentFile(payload, PIECE_LENGTH, tracker.announceUrl, TORRENT_NAME).torrent);
+    cleanups.push(() => fresh.close());
+    const before = tracker.requests.length;
+    tracker.peers.splice(0, Infinity, fresh.address);
+    const io = captureIO();
+    expect(await main(['--no-dht', '-p', '0', '-o', path.join(dir, TORRENT_NAME), torrentPath], io)).toBe(0);
+
+    expect(io.out()).toContain(`Resuming: ${saved.length} of 4 pieces already downloaded`);
+    expect([...new Set(fresh.stats.requested.map(([index]) => index))].sort()).toEqual([0, 1, 2, 3].filter((i) => !saved.includes(i)));
+    expect(tracker.requests[before]).toContain(`&downloaded=0&left=${LENGTH - savedBytes}&`);
+    expect(tracker.requests.at(-1)).toMatch(new RegExp(`&downloaded=${LENGTH - savedBytes}&left=0&.*event=completed`));
+    expect((await fs.readFile(path.join(dir, TORRENT_NAME))).equals(payload)).toBe(true);
+    expect((await fs.readdir(dir)).sort()).toEqual([TORRENT_NAME, 'test.torrent']);
   }, 20_000);
 
   it('exits promptly on Ctrl+C even when the tracker never answers the stopped announce', async () => {

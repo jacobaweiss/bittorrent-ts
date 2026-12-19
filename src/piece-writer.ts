@@ -3,6 +3,8 @@ import * as path from 'path';
 import { FileLayout, LayoutFile, resolveInside, validateFilePaths } from './file-layout';
 
 export interface PieceWriterOptions {
+  /** Stored with the partial output, so that only the same torrent ever resumes it. */
+  infoHash: Buffer;
   totalLength: number;
   pieceLength: number;
   /**
@@ -11,6 +13,11 @@ export interface PieceWriterOptions {
    * Must be `true` for multi-file output.
    */
   usePartFile?: boolean;
+  /**
+   * Keep the partial output on `abort()` if it holds anything, so that a later
+   * `open()` for the same torrent continues it. Default `false`: delete it.
+   */
+  keepPartial?: boolean;
   /**
    * Multi-file output: `outputPath` is the root directory and each file is
    * written at `<root>/<path...>`. Omit for a single file at `outputPath`.
@@ -23,10 +30,28 @@ export interface PieceWriterOptions {
 export const PART_SUFFIX = '.part';
 export const DEFAULT_MAX_OPEN_FILES = 64;
 /**
- * Written into a multi-file `.part` directory so a later run knows the
- * directory is ours to delete, and never removes a user's own folder.
+ * Names the file that says which torrent a partial download belongs to (its
+ * info hash in hex). Inside a multi-file `.part` directory it has this name;
+ * for a single file it's beside it, at `<output>.part` + this. Without it, a
+ * `.part` isn't ours: it's neither resumed nor deleted.
  */
 export const PART_MARKER = '.bittorrent-ts-partial';
+
+/** Checks that an existing `.part` is this torrent's, and throws if not. */
+async function checkOwnPart(writePath: string, markerPath: string, infoHash: Buffer): Promise<void> {
+  const advice = 'remove it or choose another --out';
+  const marker = (await lstatOrUndefined(markerPath))?.isFile() ? await fs.readFile(markerPath, 'utf8') : undefined;
+  if (marker === undefined) {
+    throw new Error(`"${writePath}" already exists and was not created by this client; ${advice}`);
+  }
+  const owner = marker.trim();
+  if (!/^[0-9a-f]{40}$/.test(owner)) {
+    throw new Error(`"${writePath}" already exists, but does not say which torrent it is from; ${advice}`);
+  }
+  if (owner !== infoHash.toString('hex')) {
+    throw new Error(`"${writePath}" is a partial download of another torrent (info hash ${owner}); ${advice}`);
+  }
+}
 
 const lstatOrUndefined = (p: string) => fs.lstat(p).catch(() => undefined);
 
@@ -54,12 +79,18 @@ async function checkOutputDirectoryFree(outputPath: string): Promise<void> {
  * that spans file boundaries is split and written to every file it touches.
  *
  * Single-file output goes to `<outputPath>.part`; multi-file output goes into
- * a `<outputPath>.part/` directory. Call `finish()` once every piece is
- * written, or `abort()` on failure. Both close every file handle; `abort()`
- * also deletes the partial output. Calls are serialized internally.
+ * a `<outputPath>.part/` directory. If that exists and belongs to the same
+ * torrent, it's opened as it is (`resumed`), and the caller should check what
+ * it holds with `readPiece()`.
+ *
+ * Call `finish()` once every piece is written, or `abort()` on failure. Both
+ * close every file handle; `abort()` also deletes the partial output, unless
+ * `keepPartial` is set. Calls are serialized internally.
  */
 export class PieceWriter {
   private closed = false;
+  private hasData = false;
+  private partialKept = false;
   /** Open handles in least-recently-used order (Map keeps insertion order). */
   private readonly handles = new Map<number, fs.FileHandle>();
   /** Files created (truncated) so far; reopened later with 'r+', never 'w'. */
@@ -74,10 +105,23 @@ export class PieceWriter {
     private readonly pieceLength: number,
     private readonly multiFile: boolean,
     private readonly maxOpenFiles: number,
-  ) {}
+    private readonly keepPartial: boolean,
+    /** Where the info hash is stored, if writing to a `.part`. */
+    private readonly markerPath: string | undefined,
+    /** An earlier run's partial output was opened. It may hold anything, so check it. */
+    readonly resumed: boolean,
+  ) {
+    this.hasData = resumed;
+  }
+
+  /** After `abort()`: whether there is partial output left to resume. */
+  get isPartialKept(): boolean {
+    return this.partialKept;
+  }
 
   static async open(outputPath: string, options: PieceWriterOptions): Promise<PieceWriter> {
     const { totalLength, pieceLength, usePartFile = true, files, maxOpenFiles = DEFAULT_MAX_OPEN_FILES } = options;
+    const { infoHash, keepPartial = false } = options;
     if (!Number.isInteger(totalLength) || totalLength < 0) {
       throw new RangeError(`Invalid totalLength: ${totalLength}`);
     }
@@ -91,10 +135,25 @@ export class PieceWriter {
 
     if (files === undefined) {
       const layout = new FileLayout([{ path: [], length: totalLength, offset: 0 }]);
-      const writer = new PieceWriter(outputPath, writePath, layout, pieceLength, false, 1);
+      const markerPath = usePartFile ? writePath + PART_MARKER : undefined;
+      const leftover = markerPath === undefined ? undefined : await lstatOrUndefined(writePath);
+      if (markerPath !== undefined && leftover !== undefined) {
+        await checkOwnPart(writePath, markerPath, infoHash);
+        if (!leftover.isFile()) {
+          throw new Error(`"${writePath}" already exists and is not a file; remove it or choose another --out`);
+        }
+      }
+      const resumed = leftover !== undefined;
+      const writer = new PieceWriter(
+        outputPath, writePath, layout, pieceLength, false, 1, keepPartial && usePartFile, markerPath, resumed,
+      );
       await fs.mkdir(path.dirname(writePath), { recursive: true });
+      if (markerPath !== undefined && !resumed) {
+        // Before the data: a crash must never leave a `.part` that we don't recognize.
+        await fs.writeFile(markerPath, infoHash.toString('hex'));
+      }
       // 'w' creates or truncates; positional writes may then land in any order.
-      writer.handles.set(0, await fs.open(writePath, 'w'));
+      writer.handles.set(0, await fs.open(writePath, resumed ? 'r+' : 'w'));
       writer.created.add(0);
       return writer;
     }
@@ -117,19 +176,50 @@ export class PieceWriter {
       }
     }
     await checkOutputDirectoryFree(outputPath);
-    // A leftover partial directory is deleted only if an earlier run of this client made it.
-    const leftover = await lstatOrUndefined(writePath);
-    if (leftover !== undefined) {
-      const ours = leftover.isDirectory() && (await lstatOrUndefined(path.join(writePath, PART_MARKER)))?.isFile();
-      if (!ours) {
-        throw new Error(`"${writePath}" already exists and was not created by this client; remove it or choose another --out`);
-      }
-      await fs.rm(writePath, { recursive: true, force: true });
+    const markerPath = path.join(writePath, PART_MARKER);
+    const resumed = (await lstatOrUndefined(writePath)) !== undefined;
+    if (resumed) {
+      await checkOwnPart(writePath, markerPath, infoHash);
+    } else {
+      await fs.mkdir(path.dirname(writePath), { recursive: true });
+      await fs.mkdir(writePath);
+      await fs.writeFile(markerPath, infoHash.toString('hex'));
     }
-    await fs.mkdir(path.dirname(writePath), { recursive: true });
-    await fs.mkdir(writePath);
-    await fs.writeFile(path.join(writePath, PART_MARKER), '');
-    return new PieceWriter(outputPath, writePath, layout, pieceLength, true, maxOpenFiles);
+    const writer = new PieceWriter(
+      outputPath, writePath, layout, pieceLength, true, maxOpenFiles, keepPartial, markerPath, resumed,
+    );
+    if (resumed) {
+      await writer.findExistingFiles();
+    }
+    return writer;
+  }
+
+  /** Marks the files an earlier run created, so they're opened without truncating them. */
+  private async findExistingFiles(): Promise<void> {
+    const realRoot = await fs.realpath(this.writePath);
+    const checkedDirs = new Set<string>();
+    for (const [i, file] of this.layout.files.entries()) {
+      if (file.padding) {
+        continue;
+      }
+      // Never write through a link that leads out of the partial directory.
+      const dir = path.dirname(this.filePath(i));
+      if (!checkedDirs.has(dir)) {
+        checkedDirs.add(dir);
+        const realDir = await fs.realpath(dir).catch(() => undefined);
+        if (realDir !== undefined && realDir !== path.join(realRoot, ...file.path.slice(0, -1))) {
+          throw new Error(`"${dir}" is a link; remove "${this.writePath}" or choose another --out`);
+        }
+      }
+      const stat = await lstatOrUndefined(this.filePath(i));
+      if (stat === undefined) {
+        continue;
+      }
+      if (!stat.isFile()) {
+        throw new Error(`"${this.filePath(i)}" is not a file; remove "${this.writePath}" or choose another --out`);
+      }
+      this.created.add(i);
+    }
   }
 
   /** Number of file handles currently open. */
@@ -157,6 +247,36 @@ export class PieceWriter {
         const handle = await this.handleFor(seg.fileIndex);
         await writeFully(handle, data.subarray(seg.rangeOffset, seg.rangeOffset + seg.length), seg.fileOffset, index);
       }
+      this.hasData = true;
+    });
+  }
+
+  /**
+   * Reads `length` bytes from `begin` within piece `index`. Resolves with
+   * `undefined` if the files don't reach that far. The bytes are unchecked.
+   */
+  readPiece(index: number, begin: number, length: number): Promise<Buffer | undefined> {
+    return this.serialize(async () => {
+      this.assertOpen();
+      const data = Buffer.alloc(length);
+      for (const seg of this.layout.segments(index * this.pieceLength + begin, length)) {
+        if (this.layout.files[seg.fileIndex]?.padding) {
+          continue; // all zeros
+        }
+        if (!this.created.has(seg.fileIndex)) {
+          return undefined;
+        }
+        const handle = await this.handleFor(seg.fileIndex);
+        let done = 0;
+        while (done < seg.length) {
+          const { bytesRead } = await handle.read(data, seg.rangeOffset + done, seg.length - done, seg.fileOffset + done);
+          if (bytesRead === 0) {
+            return undefined;
+          }
+          done += bytesRead;
+        }
+      }
+      return data;
     });
   }
 
@@ -186,9 +306,9 @@ export class PieceWriter {
           }
         }
       } catch (err) {
-        // Incomplete data: clean up as on any other failure. (Not abort(), which waits for this call.)
+        // Clean up as on any other failure. (Not abort(), which waits for this call.)
         this.closed = true;
-        await this.discard();
+        await this.keepOrDiscard();
         throw err;
       }
       this.closed = true;
@@ -206,28 +326,32 @@ export class PieceWriter {
         const reason = err instanceof Error ? err.message : String(err);
         throw new Error(`Download complete, but it could not be moved to "${this.outputPath}" (${reason}); the files are in "${this.writePath}"`);
       }
-      if (this.multiFile) {
-        await fs.rm(path.join(this.outputPath, PART_MARKER), { force: true });
-      }
+      await fs.rm(this.multiFile ? path.join(this.outputPath, PART_MARKER) : (this.markerPath as string), { force: true });
     });
   }
 
-  /** Closes every file and deletes the incomplete output. Safe to call more than once. */
+  /** Closes every file, and deletes the incomplete output unless it's to be kept. Safe to call more than once. */
   async abort(): Promise<void> {
     if (this.closed) {
       return;
     }
     this.closed = true;
     await this.chain.catch(() => undefined); // let an in-progress write release its handle
-    await this.discard();
+    await this.keepOrDiscard();
   }
 
-  /** Closes every handle and deletes the partial output. */
-  private async discard(): Promise<void> {
+  /** Closes every handle. Then deletes the partial output, unless it's wanted and holds something. */
+  private async keepOrDiscard(): Promise<void> {
+    this.partialKept = this.keepPartial && this.hasData;
     try {
       await this.closeAll();
     } finally {
-      await fs.rm(this.writePath, { recursive: true, force: true });
+      if (!this.partialKept) {
+        await fs.rm(this.writePath, { recursive: true, force: true });
+        if (this.markerPath !== undefined) {
+          await fs.rm(this.markerPath, { force: true });
+        }
+      }
     }
   }
 

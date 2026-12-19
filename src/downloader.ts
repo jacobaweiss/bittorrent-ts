@@ -1,6 +1,6 @@
 import { PeerConnection, SelfConnectionError } from './peer';
 import { CorruptPeerError, IdlePeerError, PeerSessionContext, runPeerSession } from './peer-session';
-import { buildPieceTasks, PieceTask, PieceWorkQueue } from './piece-queue';
+import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
 import { PeerOutcome, PeerPool, PeerPoolOptions } from './peer-pool';
 import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
@@ -26,11 +26,82 @@ export interface DownloadProgress {
   activePeers: number;
 }
 
-export interface DownloadOptions {
+export interface OpenOutputOptions {
   /** The output file, or the root directory for a multi-file torrent. */
   outputPath: string;
-  peerId: Buffer;
+  /** Write to `<outputPath>.part` and rename on completion. Default `true`. */
+  usePartFile?: boolean;
+  /** Keep the `.part` if the download doesn't finish, so it can be resumed. Default `false`. */
+  keepPartial?: boolean;
   signal?: AbortSignal;
+  /** Called while the pieces of an earlier run are being checked, and once when that's done. */
+  onCheck?: (progress: CheckProgress) => void;
+}
+
+export interface CheckProgress {
+  checkedPieces: number;
+  totalPieces: number;
+  /** Of those checked, how many are good. */
+  validPieces: number;
+}
+
+/** Where a download is written, and what it already holds. */
+export interface DownloadOutput {
+  writer: PieceWriter;
+  /** Indices of the pieces that are already there, verified. */
+  completed: ReadonlySet<number>;
+  completedBytes: number;
+}
+
+/**
+ * Opens the output files. If an earlier run of the same torrent left a
+ * `.part`, checks every piece in it against its hash. Whoever calls this must
+ * see to it that the writer ends in `finish()` or `abort()`.
+ */
+export async function openOutput(torrent: DownloadTorrent, options: OpenOutputOptions): Promise<DownloadOutput> {
+  const tasks = buildPieceTasks(torrent);
+  const { signal } = options;
+  if (signal?.aborted) {
+    throw new Error('Download aborted');
+  }
+  const writer = await PieceWriter.open(options.outputPath, {
+    infoHash: torrent.infoHash,
+    totalLength: torrent.length,
+    pieceLength: torrent.pieceLength,
+    ...(torrent.isMultiFile && torrent.files !== undefined && { files: torrent.files }),
+    ...(options.usePartFile !== undefined && { usePartFile: options.usePartFile }),
+    ...(options.keepPartial !== undefined && { keepPartial: options.keepPartial }),
+  });
+  const completed = new Set<number>();
+  let completedBytes = 0;
+  if (writer.resumed) {
+    try {
+      for (const task of tasks) {
+        if (signal?.aborted) {
+          throw new Error('Download aborted');
+        }
+        options.onCheck?.({ checkedPieces: task.index, totalPieces: tasks.length, validPieces: completed.size });
+        const data = await writer.readPiece(task.index, 0, task.length);
+        if (data && verifyPiece(data, task)) {
+          completed.add(task.index);
+          completedBytes += task.length;
+        }
+      }
+      options.onCheck?.({ checkedPieces: tasks.length, totalPieces: tasks.length, validPieces: completed.size });
+    } catch (err) {
+      await writer.abort();
+      throw err;
+    }
+  }
+  return { writer, completed, completedBytes };
+}
+
+export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {
+  /** The output file, or the root directory for a multi-file torrent. */
+  outputPath: string;
+  /** The output, if it's already open. Otherwise it's opened with the options here. */
+  output?: DownloadOutput;
+  peerId: Buffer;
   /** Maximum simultaneous peer connections. Default 30. */
   maxConnections?: number;
   connectTimeoutMs?: number;
@@ -50,8 +121,6 @@ export interface DownloadOptions {
   pex?: boolean;
   /** Peers that connect to us. */
   incoming?: IncomingPeers;
-  /** Write to `<outputPath>.part` and rename on completion. Default `true`. */
-  usePartFile?: boolean;
   onProgress?: (progress: DownloadProgress) => void;
   /** Receives details such as peer failures and hash mismatches. */
   log?: (message: string) => void;
@@ -84,6 +153,8 @@ export interface DownloadResult {
   outputPath: string;
   totalBytes: number;
   totalPieces: number;
+  /** How much of `totalBytes` an earlier run had already downloaded. */
+  resumedBytes: number;
 }
 
 /** Every peer is gone with pieces still missing. */
@@ -106,7 +177,7 @@ function errorMessage(err: unknown): string {
  * unused peer is tried. Verified pieces are written by a single serialized
  * writer (the Go plan's `results` channel + main loop). Rejects if every peer
  * fails with pieces remaining, on a disk error, or when aborted; the partial
- * output is deleted in those cases.
+ * output is deleted in those cases unless `keepPartial` is set.
  */
 export async function downloadTorrent(
   torrent: DownloadTorrent,
@@ -114,16 +185,14 @@ export async function downloadTorrent(
   options: DownloadOptions,
 ): Promise<DownloadResult> {
   const tasks = buildPieceTasks(torrent);
+  const { writer, completed, completedBytes } = options.output ?? (await openOutput(torrent, options));
   if (options.signal?.aborted) {
+    await writer.abort();
     throw new Error('Download aborted');
   }
-
-  const queue = new PieceWorkQueue(tasks, { ...(options.endGame !== undefined && { endGame: options.endGame }) });
-  const writer = await PieceWriter.open(options.outputPath, {
-    totalLength: torrent.length,
-    pieceLength: torrent.pieceLength,
-    ...(torrent.isMultiFile && torrent.files !== undefined && { files: torrent.files }),
-    ...(options.usePartFile !== undefined && { usePartFile: options.usePartFile }),
+  const queue = new PieceWorkQueue(tasks, {
+    completed,
+    ...(options.endGame !== undefined && { endGame: options.endGame }),
   });
 
   const internal = new AbortController();
@@ -134,7 +203,7 @@ export async function downloadTorrent(
   signal.addEventListener('abort', onAbort, { once: true });
 
   let fatalError: Error | undefined;
-  let downloadedBytes = 0;
+  let downloadedBytes = completedBytes;
   let activePeers = 0;
   const report = (): void =>
     options.onProgress?.({
@@ -297,7 +366,7 @@ export async function downloadTorrent(
     }
 
     await writer.finish();
-    return { outputPath: options.outputPath, totalBytes: torrent.length, totalPieces: queue.total };
+    return { outputPath: options.outputPath, totalBytes: torrent.length, totalPieces: queue.total, resumedBytes: completedBytes };
   } finally {
     clearTimeout(peerTimer);
     signal.removeEventListener('abort', onAbort);

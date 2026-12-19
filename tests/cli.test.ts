@@ -28,6 +28,7 @@ describe('parseCliArgs', () => {
       port: 6881,
       dht: true,
       udp: true,
+      keep: true,
       torrentPath: 'file.torrent',
     });
   });
@@ -39,6 +40,7 @@ describe('parseCliArgs', () => {
       port: 7000,
       dht: true,
       udp: true,
+      keep: true,
       torrentPath: 'a.torrent',
       out: 'out.iso',
     });
@@ -62,6 +64,10 @@ describe('parseCliArgs', () => {
   it('keeps UDP trackers with --no-dht, and turns off both with --no-udp', () => {
     expect(parseCliArgs(['a.torrent', '--no-dht'])).toMatchObject({ dht: false, udp: true });
     expect(parseCliArgs(['a.torrent', '--no-udp'])).toMatchObject({ dht: false, udp: false });
+  });
+
+  it('turns off keeping partial downloads with --no-keep', () => {
+    expect(parseCliArgs(['a.torrent', '--no-keep'])).toMatchObject({ keep: false });
   });
 
   it('allows --help without a torrent path', () => {

@@ -3,7 +3,7 @@ import * as path from 'path';
 import { parseArgs } from 'util';
 import { ClientEvent, ClientProgress, downloadFromMagnetLink, downloadFromTorrentFile } from './client';
 import { parseHostPort } from './dht';
-import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
+import { CheckProgress, DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { DEFAULT_PORT } from './tracker';
 
@@ -27,12 +27,14 @@ Options:
   --dht-bootstrap <host:port>
                        DHT node to start from instead of the well-known ones
                        (can be repeated)
+  --no-keep            Delete the partial download when interrupted or on failure,
+                       instead of keeping it to be resumed
   --peer-timeout <s>   Give up after this many seconds with no connected peer
                        (default: ${DEFAULT_PEER_TIMEOUT_MS / 1000})
   -v, --verbose        Print details about peers, trackers, and the DHT
   -h, --help           Show this help
 
-Press Ctrl+C to stop; the partial download is removed.
+Press Ctrl+C to stop. Run the same command again to continue the download.
 `;
 
 export class UsageError extends Error {}
@@ -46,6 +48,8 @@ export interface CliArgs {
   port: number;
   dht: boolean;
   udp: boolean;
+  /** Keep the partial download if it doesn't finish. */
+  keep: boolean;
   /** `host:port` of DHT nodes to start from; undefined means the well-known ones. */
   dhtBootstrap?: string[];
   /** Seconds; undefined means the default. */
@@ -67,6 +71,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         'peer-timeout': { type: 'string' },
         'no-dht': { type: 'boolean' },
         'no-udp': { type: 'boolean' },
+        'no-keep': { type: 'boolean' },
         'dht-bootstrap': { type: 'string', multiple: true },
         verbose: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
@@ -112,6 +117,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     }
   }
   const udp = values['no-udp'] !== true;
+  const keep = values['no-keep'] !== true;
   const dht = udp && values['no-dht'] !== true;
   const dhtBootstrap = values['dht-bootstrap'];
   try {
@@ -120,7 +126,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, port, dht, udp };
+    return { help, verbose, port, dht, udp, keep };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
@@ -145,6 +151,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port,
     dht,
     udp,
+    keep,
     torrentPath: source,
     ...(values.out !== undefined && { out: values.out }),
     ...(peerTimeout !== undefined && { peerTimeout }),
@@ -320,8 +327,26 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     write: (text) => io.stdout.write(text),
     isTTY: io.stdout.isTTY === true,
   });
+  let keptPath: string | undefined;
+  let lastCheckShown = -Infinity;
+  const onCheck = ({ checkedPieces, totalPieces, validPieces }: CheckProgress): void => {
+    const isTTY = io.stdout.isTTY === true;
+    if (checkedPieces === totalPieces) {
+      io.stdout.write(`${isTTY ? '\r\x1b[2K' : ''}Resuming: ${validPieces} of ${totalPieces} pieces already downloaded\n`);
+    } else if (Date.now() - lastCheckShown >= (isTTY ? 500 : 5000)) {
+      lastCheckShown = Date.now();
+      const line = `Checking the partial download: ${Math.floor((checkedPieces / totalPieces) * 100)}%`;
+      io.stdout.write(isTTY ? `\r\x1b[2K${line}` : `${line}\n`);
+    }
+  };
   const onEvent = (event: ClientEvent): void => {
     switch (event.type) {
+      case 'checking':
+        onCheck(event.progress);
+        break;
+      case 'kept':
+        keptPath = event.path;
+        break;
       case 'magnet': {
         // The name comes from the link, so it must not be able to send terminal escapes.
         const name = event.magnet.displayName?.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
@@ -361,6 +386,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       port: args.port,
       listen: true,
       udp: args.udp,
+      keepPartial: args.keep,
       dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
       signal: controller.signal,
       ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
@@ -371,17 +397,18 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     const seconds = Math.max(result.elapsedMs, 1) / 1000;
     io.stdout.write(
       `Done: saved ${result.outputPath}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
-        `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed(result.totalBytes / seconds)}\n`,
+        `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed((result.totalBytes - result.resumedBytes) / seconds)}\n`,
     );
     return 0;
   } catch (err) {
     display.finish();
-    if (interrupted) {
-      io.stderr.write('Download interrupted; partial download removed.\n');
-      return SIGNAL_EXIT_CODES[interrupted] ?? 1;
+    io.stderr.write(interrupted ? 'Download interrupted.\n' : `Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    if (keptPath !== undefined) {
+      io.stderr.write(`The partial download is kept in ${keptPath}. Run the same command again to continue it.\n`);
+    } else if (interrupted && !args.keep) {
+      io.stderr.write('The partial download was removed.\n');
     }
-    io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
+    return interrupted ? (SIGNAL_EXIT_CODES[interrupted] ?? 1) : 1;
   } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);

@@ -50,6 +50,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `--no-dht` | DHT on | Don't look for peers in the DHT. UDP trackers are still used. |
 | `--no-udp` | UDP on | Send no UDP traffic at all: no DHT and no UDP trackers. |
 | `--dht-bootstrap <host:port>` | well-known routers | DHT node to start from. Can be repeated. |
+| `--no-keep` | kept | Delete the partial download when it's interrupted or fails, instead of keeping it to be resumed. |
 | `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
 | `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, connection failures, timeouts, corrupt pieces. |
 | `-h, --help` | | Print usage and exit. |
@@ -92,9 +93,21 @@ A multi-file torrent's `name` is a directory, and the files are saved inside it 
 
 Files download into `<torrent name>.part/`, which is renamed to `<torrent name>/` once every piece has been verified. Unlike a single file, an existing download is never overwritten: if `<torrent name>` already exists and is anything but an empty directory, the client stops before downloading. Remove it or choose another `--out`.
 
-The `.part/` directory holds a `.bittorrent-ts-partial` marker file. A later run deletes a leftover `.part/` directory only if the marker is there, so a folder of your own with that name is never removed. If the final rename fails, the verified files are kept in `.part/` and the error says where they are.
+If the final rename fails, the verified files are kept in `.part/` and the error says where they are.
 
 File paths come from the `.torrent` file, so they are checked before anything is written. The client refuses a torrent with a path that is absolute, contains `..`, `.`, an empty part, a `/` or `\` inside a name, or control characters. It also refuses two files with the same path (ignoring case and Unicode normalization on macOS and Windows), and a path that is used both as a file and as a directory. On Windows it also refuses names that Windows treats specially: names with `:` or other reserved characters, names ending in `.` or a space, and device names such as `CON` or `NUL`. Empty files are created. Padding files (BEP 47) are not written.
+
+### Resuming a download
+
+If a download is interrupted or fails, even by a crash, what was downloaded stays in the `.part` file or directory. Run the same command again (with the same `--out`) to continue. The client first checks every piece in the `.part` against its hash, then downloads only the missing and damaged ones:
+
+```
+Resuming: 412 of 2800 pieces already downloaded
+```
+
+The torrent's info hash is stored with the partial download, in `<output>.part.bittorrent-ts-partial`, or in `.bittorrent-ts-partial` inside a `.part/` directory. It's removed when the download finishes. If a `.part` belongs to another torrent, or has no info hash, the client stops with an error and leaves it alone.
+
+With `--no-keep`, the partial download is deleted when the client is interrupted or fails. That includes one it was continuing.
 
 ### Examples
 
@@ -176,14 +189,15 @@ If you're behind a router too, forward that TCP port to your computer in the rou
 
 ### Stopping a download
 
-Press **Ctrl+C** (or send `SIGTERM`). The client closes all peer connections, deletes the `.part` file (or `.part/` directory), and exits:
+Press **Ctrl+C** (or send `SIGTERM`). The client closes all peer connections, keeps the partial download, and exits:
 
 ```
 Received SIGINT, stopping (press Ctrl+C again to force)...
-Download interrupted; partial download removed.
+Download interrupted.
+The partial download is kept in /home/you/downloads/demo.iso.part. Run the same command again to continue it.
 ```
 
-Pressing Ctrl+C a second time exits immediately, without cleaning up. Downloads can't be resumed, so running the same command again starts from the beginning.
+See [Resuming a download](#resuming-a-download). Pressing Ctrl+C a second time exits immediately, without telling the trackers; the download can still be resumed.
 
 ### Exit codes
 
@@ -207,7 +221,8 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `Could not load torrent file "<path>": Unsafe file path ...` or `Conflicting file paths: ...` | A multi-file torrent lists a path that could write outside its directory, or two paths that would collide. Nothing is downloaded. See [Multi-file torrents](#multi-file-torrents). |
 | `Could not load torrent file "<path>": BitTorrent v2 and hybrid torrents are not supported` | The torrent uses the v2 format (`meta version` 2), which this client can't read. |
 | `Output path "<path>" already exists and is not a directory` or `Output directory "<path>" already exists and is not empty` | A multi-file torrent is saved only into a new or empty directory. Remove what's there or choose another `--out`. |
-| `"<path>.part" already exists and was not created by this client` | Something of yours has the name the client uses for its partial download. Rename it or choose another `--out`. |
+| `"<path>.part" already exists and was not created by this client` | Something has the name the client uses for its partial download, with no info hash beside it. It may be yours, or left by an older version of this client. Remove it or choose another `--out`. |
+| `"<path>.part" is a partial download of another torrent` | Finish or remove that download first, or choose another `--out`. |
 | `Download complete, but it could not be moved to "<path>" ...` | Every piece was verified, but the final rename failed (for example, something was created at the output path meanwhile). The files are kept in the `.part` path the message names. |
 | `Invalid magnet link: ...` | The link has no usable info hash. If you forgot the quotes, the shell cut it off at the first `&`. |
 | `Could not get the torrent's metadata from any peer ...` | No peer sent the metadata for a magnet link within `--peer-timeout`. The last few peer errors are listed. |
@@ -271,7 +286,6 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - BitTorrent v2 and hybrid torrents are rejected.
 - For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
 - Download only: the client never uploads to peers.
-- No resuming. An interrupted download starts over.
 - The DHT is used over IPv4 only, and the client doesn't announce itself there.
 - No UPnP or NAT-PMP: forward the port yourself to accept peers from outside your network.
 - Pieces are requested in order, not rarest first.

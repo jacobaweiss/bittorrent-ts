@@ -93,6 +93,8 @@ export interface MockTracker {
   announceUrl: string;
   /** Raw request URLs (path + query) received. */
   requests: string[];
+  /** The peers it answers with; may be changed. */
+  peers: PeerAddress[];
   close(): Promise<void>;
 }
 
@@ -140,6 +142,7 @@ export async function startMockTracker(
   return {
     announceUrl: `http://127.0.0.1:${port}/announce`,
     requests,
+    peers,
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();

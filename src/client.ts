@@ -3,11 +3,14 @@ import * as path from 'path';
 import { Announcer } from './announcer';
 import { DEFAULT_DHT_BOOTSTRAP, DhtPeerFinder } from './dht';
 import {
+  CheckProgress,
   DEFAULT_LOW_PEER_THRESHOLD,
+  DownloadOutput,
   DownloadProgress,
   DownloadResult,
   DEFAULT_PEER_TIMEOUT_MS,
   downloadTorrent,
+  openOutput,
   PeersExhaustedError,
 } from './downloader';
 import { validateFilePaths } from './file-layout';
@@ -15,6 +18,7 @@ import { MagnetLink, parseMagnetLink } from './magnet';
 import { fetchMetadata } from './metadata';
 import { PeerListener } from './peer-listener';
 import { PeerPool, PeerPoolOptions } from './peer-pool';
+import { PART_SUFFIX } from './piece-writer';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 
@@ -27,7 +31,11 @@ export type ClientEvent =
   /** The torrent's metadata has to be fetched from peers first; `metadata` follows. */
   | { type: 'magnet'; magnet: MagnetLink }
   | { type: 'metadata'; torrent: TorrentMetadata; outputPath: string }
+  /** An earlier run's partial download is being checked; the last one has `checkedPieces === totalPieces`. */
+  | { type: 'checking'; progress: CheckProgress }
   | { type: 'peers'; count: number }
+  /** The download did not finish, but what there is of it was kept at `path` to be resumed. */
+  | { type: 'kept'; path: string }
   | { type: 'progress'; progress: ClientProgress }
   | { type: 'log'; message: string };
 
@@ -63,6 +71,11 @@ export interface ClientOptions {
    * Default `true`.
    */
   udp?: boolean;
+  /**
+   * Keep the partial download when interrupted or on failure, so that the next
+   * run continues it. Default `true`.
+   */
+  keepPartial?: boolean;
   signal?: AbortSignal;
   onEvent?: (event: ClientEvent) => void;
   trackerTimeoutMs?: number;
@@ -180,15 +193,44 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const emit = options.onEvent ?? (() => undefined);
   const { infoHash } = source;
   let { torrent } = source;
+  const keepPartial = options.keepPartial ?? true;
+  let output: DownloadOutput | undefined;
+  let verifiedBytes = 0;
   const chooseOutput = async (metadata: TorrentMetadata): Promise<string> => {
     const chosen = await resolveOutputPath(metadata.name, options.out, cwd, { multiFile: metadata.isMultiFile });
     emit({ type: 'metadata', torrent: metadata, outputPath: chosen });
+    let checking = false;
+    try {
+      output = await openOutput(metadata, {
+        outputPath: chosen,
+        keepPartial,
+        onCheck: (progress) => {
+          checking = true;
+          emit({ type: 'checking', progress });
+        },
+        ...(options.signal !== undefined && { signal: options.signal }),
+      });
+    } catch (err) {
+      if (checking && keepPartial) {
+        emit({ type: 'kept', path: chosen + PART_SUFFIX }); // interrupted during the check
+      }
+      throw err;
+    }
+    verifiedBytes = output.completedBytes;
     return chosen;
   };
+  /** Bytes downloaded by this run, not an earlier one. */
+  const newBytes = (): number => verifiedBytes - (output?.completedBytes ?? 0);
+  // Before the first announce, which says how much is left.
   let outputPath = torrent && (await chooseOutput(torrent));
 
   const log = (message: string): void => emit({ type: 'log', message });
   const peerId = generatePeerId();
+  if (torrent && output && outputPath !== undefined && output.completed.size === torrent.pieceHashes.length) {
+    // An earlier run had every piece, so nobody needs to be contacted.
+    const result = await downloadTorrent(torrent, [], { outputPath, output, peerId });
+    return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
+  }
   const listener = options.listen ? await openListener(infoHash, torrent?.pieceHashes.length, peerId, options, log) : undefined;
   const port = listener?.port ?? (options.port || DEFAULT_PORT);
 
@@ -196,7 +238,6 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const notSelf = (peer: PeerAddress): boolean => !(peer.port === port && isLoopbackIp(peer.ip));
   const newPool = (): PeerPool => new PeerPool({ ...options.reconnect, accept: notSelf });
   let pool = newPool();
-  let verifiedBytes = 0;
   let activePeers = 0;
   const wantMorePeers = (): boolean => activePeers < DEFAULT_LOW_PEER_THRESHOLD;
 
@@ -250,7 +291,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       announcer = new Announcer(trackerTorrent, peerId, {
         port,
         udp,
-        stats: () => ({ downloaded: verifiedBytes, left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT }),
+        stats: () => ({ downloaded: newBytes(), left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT }),
         onPeers: (peers, url) => {
           trackerPeers.add(peers);
           const added = addPeers(peers);
@@ -344,6 +385,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
 
     const result = await downloadTorrent(torrent, [], {
       outputPath,
+      ...(output !== undefined && { output }),
       peerId,
       pool,
       onPeersLow: () => {
@@ -364,7 +406,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       ...(options.peerTimeoutMs !== undefined && { peerTimeoutMs: options.peerTimeoutMs }),
     }).catch((err: Error) => {
       // Nobody ever gave us a peer: say what went wrong with the trackers instead.
-      if (err instanceof PeersExhaustedError && trackerError && pool.size === 0 && verifiedBytes === 0) {
+      if (err instanceof PeersExhaustedError && trackerError && pool.size === 0 && newBytes() === 0) {
         throw new Error(`No peers found${dht ? ' (the DHT found none either)' : ''}. ${trackerError.message}`);
       }
       throw err;
@@ -373,7 +415,12 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     return { ...result, name, isMultiFile, elapsedMs: Date.now() - started };
   } finally {
     clearInterval(tick);
-    await Promise.all([announcer?.stop(completed ? 'completed' : 'stopped'), dht?.stop(), listener?.close()]);
+    // A torrent that was complete from the start isn't a completed download (BEP 3).
+    const event = completed && newBytes() > 0 ? 'completed' : 'stopped';
+    await Promise.all([announcer?.stop(event), dht?.stop(), listener?.close(), output?.writer.abort()]);
+    if (output?.writer.isPartialKept) {
+      emit({ type: 'kept', path: output.writer.writePath });
+    }
   }
 }
 
