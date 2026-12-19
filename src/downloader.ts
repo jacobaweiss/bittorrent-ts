@@ -1,10 +1,11 @@
 import { PeerConnection, SelfConnectionError } from './peer';
-import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessionContext, runPeerSession } from './peer-session';
+import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessionContext, runPeerSession, SessionLifetime } from './peer-session';
 import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
 import { PeerOutcome, PeerPool, PeerPoolOptions } from './peer-pool';
 import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
+import { Uploader, UploaderOptions } from './uploader';
 
 export const DEFAULT_MAX_CONNECTIONS = 30;
 /** Fail the download after this long with no connected peer. */
@@ -121,6 +122,17 @@ export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {
   pex?: boolean;
   /** Peers that connect to us. */
   incoming?: IncomingPeers;
+  /** Share pieces with other peers. `limit` is in bytes per second. Default: on, with no limit. */
+  upload?: false | Pick<UploaderOptions, 'limit' | 'slots' | 'rechokeMs'>;
+  /** Called with the size of every block uploaded. */
+  onUpload?: (bytes: number) => void;
+  /**
+   * Once everything is downloaded, keep uploading until `signal` aborts; that
+   * is then a success. Default `false`.
+   */
+  seed?: boolean;
+  /** The download is complete and in place. With `seed`, seeding starts now. */
+  onComplete?: (result: DownloadResult) => void;
   onProgress?: (progress: DownloadProgress) => void;
   /** Receives details such as peer failures and hash mismatches. */
   log?: (message: string) => void;
@@ -171,7 +183,7 @@ function errorMessage(err: unknown): string {
 
 /**
  * Downloads a torrent from `peers` into `options.outputPath` (a file, or a
- * directory for a multi-file torrent).
+ * directory for a multi-file torrent), sharing finished pieces as it goes.
  *
  * Up to `maxConnections` peer workers run at once; when one exits, the next
  * unused peer is tried. Verified pieces are written by a single serialized
@@ -195,12 +207,42 @@ export async function downloadTorrent(
     ...(options.endGame !== undefined && { endGame: options.endGame }),
   });
 
+  const uploader =
+    options.upload === false
+      ? undefined
+      : new Uploader({
+          ...options.upload,
+          totalLength: torrent.length,
+          pieceLength: torrent.pieceLength,
+          have: completed,
+          read: (index, begin, length) => writer.readPiece(index, begin, length),
+          isSeeding: () => queue.isComplete,
+          ...(options.onUpload !== undefined && { onUpload: options.onUpload }),
+          ...(options.log !== undefined && { log: options.log }),
+        });
+
   const internal = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([options.signal, internal.signal])
     : internal.signal;
   const onAbort = (): void => queue.abort();
   signal.addEventListener('abort', onAbort, { once: true });
+  /** When peers are no longer needed: at the end of the download, or of seeding. */
+  const lifetime: SessionLifetime = !options.seed
+    ? queue
+    : {
+        get isFinished() {
+          return queue.isComplete ? signal.aborted : queue.isFinished;
+        },
+        onChange: (listener) => {
+          const unsubscribe = queue.onChange(listener);
+          signal.addEventListener('abort', listener);
+          return () => {
+            unsubscribe();
+            signal.removeEventListener('abort', listener);
+          };
+        },
+      };
 
   let fatalError: Error | undefined;
   let downloadedBytes = completedBytes;
@@ -222,6 +264,7 @@ export async function downloadTorrent(
         return; // aborted while queued
       }
       await writer.writePiece(task.index, data);
+      uploader?.addPiece(task.index);
       queue.complete(task);
       downloadedBytes += data.length;
       report();
@@ -255,6 +298,8 @@ export async function downloadTorrent(
 
   const ctx: PeerSessionContext = {
     queue,
+    lifetime,
+    ...(uploader !== undefined && { uploader }),
     onCorrupt,
     pieceLength: torrent.pieceLength,
     onPiece,
@@ -324,11 +369,17 @@ export async function downloadTorrent(
   armPeerTimer();
   report(); // an initial state, so a display has something to show before any peer connects
 
+  const result: DownloadResult = {
+    outputPath: options.outputPath,
+    totalBytes: torrent.length,
+    totalPieces: queue.total,
+    resumedBytes: completedBytes,
+  };
   const peerErrors: string[] = [];
   try {
-    await runPeerPool({
+    const peersDone = runPeerPool({
       pool,
-      queue,
+      queue: lifetime,
       limit: options.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
       lowPeerThreshold: options.lowPeerThreshold ?? DEFAULT_LOW_PEER_THRESHOLD,
       connectedCount: () => activePeers,
@@ -364,10 +415,28 @@ export async function downloadTorrent(
         return delivered > 0 ? 'productive' : 'failed';
       },
     });
+    if (options.seed) {
+      // Move the files into place as soon as they're complete, while peers stay connected.
+      await Promise.race([peersDone, finished(queue)]);
+      if (queue.isComplete) {
+        clearTimeout(peerTimer);
+        try {
+          await writer.finish();
+          options.onComplete?.(result);
+        } catch (err) {
+          fatalError = err as Error;
+          internal.abort();
+        }
+      }
+    }
+    await peersDone;
     await writeChain;
 
     if (fatalError) {
       throw fatalError;
+    }
+    if (options.seed && queue.isComplete) {
+      return result;
     }
     if (options.signal?.aborted) {
       throw new Error('Download aborted');
@@ -383,13 +452,28 @@ export async function downloadTorrent(
     }
 
     await writer.finish();
-    return { outputPath: options.outputPath, totalBytes: torrent.length, totalPieces: queue.total, resumedBytes: completedBytes };
+    options.onComplete?.(result);
+    return result;
   } finally {
     clearTimeout(peerTimer);
     signal.removeEventListener('abort', onAbort);
     queue.abort(); // release any waiters if we exit early
-    await writer.abort(); // no-op after a successful finish()
+    uploader?.close();
+    await writer.abort(); // after a successful finish(), only closes files read for seeding
   }
+}
+
+function finished(queue: PieceWorkQueue): Promise<void> {
+  return new Promise((resolve) => {
+    const check = (): void => {
+      if (queue.isFinished) {
+        unsubscribe();
+        resolve();
+      }
+    };
+    const unsubscribe = queue.onChange(check);
+    check();
+  });
 }
 
 export function formatMs(ms: number): string {

@@ -131,7 +131,7 @@ describe('pipelining across pieces', () => {
 });
 
 describe('peer behavior', () => {
-  it('sends Interested but never Unchoke, and never uploads', async () => {
+  it('never sends Have, Unchoke, or a block when uploading is off', async () => {
     const torrent = makeTestTorrent(BLOCK * 4, BLOCK);
     const request = serializeMessage(MessageId.Request, Buffer.alloc(12));
     const cancel = serializeMessage(MessageId.Cancel, Buffer.alloc(12));
@@ -139,9 +139,10 @@ describe('peer behavior', () => {
     const unknown = serializeMessage(200, Buffer.from('whatever'));
     const peer = await startPeer(torrent, { extraMessages: [request, port, unknown, cancel] });
 
-    await download(torrent, [peer]);
+    await download(torrent, [peer], { upload: false });
 
     expect(peer.stats.messageIds[0]).toBe(MessageId.Interested);
+    expect(peer.stats.messageIds).not.toContain(MessageId.Have);
     expect(peer.stats.messageIds).not.toContain(MessageId.Unchoke);
     expect(peer.stats.messageIds).not.toContain(MessageId.Piece);
     expect(peer.stats.connections).toBe(1);
@@ -154,7 +155,12 @@ describe('peer behavior', () => {
 
     const { logs } = await download(torrent, [partial, full], { maxConnections: 1, idleTimeoutMs: 100 });
 
-    expect(partial.stats.messageIds).toEqual([MessageId.Interested, MessageId.Request, MessageId.NotInterested]);
+    expect(partial.stats.messageIds).toEqual([
+      MessageId.Interested,
+      MessageId.Request,
+      MessageId.Have,
+      MessageId.NotInterested,
+    ]);
     expect(full.stats.blocksServed).toBe(2);
     expect(logs.some((l) => /had nothing we need for 100ms/.test(l))).toBe(true);
   });
@@ -297,7 +303,7 @@ describe('extension protocol and peer exchange', () => {
     expect(sent[0]).toBe(0);
     expect(parseExtendedHandshake(sent.subarray(1))).toEqual({
       extensions: new Map([['ut_pex', 1]]),
-      reqq: 64,
+      reqq: 256,
       version: 'bittorrent-ts 1.0.0',
     });
     expect(known.stats.extended).toHaveLength(1); // we never send PEX ourselves

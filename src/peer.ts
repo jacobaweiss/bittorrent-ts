@@ -5,6 +5,7 @@ import {
   formatCancel,
   formatExtended,
   formatHave,
+  formatPiece,
   formatRequest,
   FramedMessage,
   Message,
@@ -415,6 +416,18 @@ export class PeerConnection {
   async sendNotInterested(): Promise<void> {
     this.interested = false;
     await this.write(serializeMessage(MessageId.NotInterested));
+  }
+
+  sendBitfield(bits: Buffer): Promise<void> {
+    return this.write(serializeMessage(MessageId.Bitfield, bits));
+  }
+
+  sendChoke(): Promise<void> {
+    return this.write(serializeMessage(MessageId.Choke));
+  }
+
+  sendBlock(index: number, begin: number, block: Buffer): Promise<void> {
+    return this.write(formatPiece(index, begin, block));
   }
 
   sendUnchoke(): Promise<void> {

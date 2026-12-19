@@ -31,6 +31,9 @@ Options:
                        instead of keeping it to be resumed
   --peer-timeout <s>   Give up after this many seconds with no connected peer
                        (default: ${DEFAULT_PEER_TIMEOUT_MS / 1000})
+  --upload-limit <n>   Upload at most this many KiB per second to other peers
+                       (default: no limit). 0 turns uploading off.
+  --seed               Keep uploading after the download ends, until Ctrl+C
   -v, --verbose        Print details about peers, trackers, and the DHT
   -h, --help           Show this help
 
@@ -52,6 +55,10 @@ export interface CliArgs {
   keep: boolean;
   /** `host:port` of DHT nodes to start from; undefined means the well-known ones. */
   dhtBootstrap?: string[];
+  /** KiB per second; 0 means no uploading, undefined no limit. */
+  uploadLimit?: number;
+  /** Keep uploading once the download is complete. */
+  seed: boolean;
   /** Seconds; undefined means the default. */
   peerTimeout?: number;
 }
@@ -72,6 +79,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
         'no-dht': { type: 'boolean' },
         'no-udp': { type: 'boolean' },
         'no-keep': { type: 'boolean' },
+        'upload-limit': { type: 'string' },
+        seed: { type: 'boolean' },
         'dht-bootstrap': { type: 'string', multiple: true },
         verbose: { type: 'boolean', short: 'v' },
         help: { type: 'boolean', short: 'h' },
@@ -116,6 +125,18 @@ export function parseCliArgs(argv: string[]): CliArgs {
       throw new UsageError(`Invalid peer timeout "${rawTimeout}": must be a whole number of seconds, at least 1`);
     }
   }
+  let uploadLimit: number | undefined;
+  const rawLimit = values['upload-limit'];
+  if (rawLimit !== undefined) {
+    uploadLimit = Number(rawLimit);
+    if (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(uploadLimit * 1024)) {
+      throw new UsageError(`Invalid upload limit "${rawLimit}": must be a whole number of KiB per second`);
+    }
+  }
+  const seed = values.seed === true;
+  if (seed && uploadLimit === 0) {
+    throw new UsageError('--seed cannot be used with --upload-limit 0, which turns uploading off');
+  }
   const udp = values['no-udp'] !== true;
   const keep = values['no-keep'] !== true;
   const dht = udp && values['no-dht'] !== true;
@@ -126,7 +147,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, port, dht, udp, keep };
+    return { help, verbose, port, dht, udp, keep, seed };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
@@ -152,8 +173,10 @@ export function parseCliArgs(argv: string[]): CliArgs {
     dht,
     udp,
     keep,
+    seed,
     torrentPath: source,
     ...(values.out !== undefined && { out: values.out }),
+    ...(uploadLimit !== undefined && { uploadLimit }),
     ...(peerTimeout !== undefined && { peerTimeout }),
     ...(dhtBootstrap !== undefined && { dhtBootstrap }),
   };
@@ -189,6 +212,11 @@ const BAR_WIDTH = 20;
 
 /** One progress line, e.g. `[#####...] 45.2%  12.3 MiB / 27.2 MiB  1.2 MiB/s  ETA 0:12  6 peers`. */
 export function formatProgressLine(progress: ClientProgress, bytesPerSecond: number): string {
+  const peerCount = `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
+  const uploaded = `uploaded ${formatBytes(progress.uploadedBytes)}`;
+  if (progress.seeding) {
+    return `Seeding: ${uploaded}  ${formatSpeed(bytesPerSecond)}  ${peerCount}`;
+  }
   const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
   const filled = Math.round(fraction * BAR_WIDTH);
   const bar = `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`;
@@ -197,11 +225,12 @@ export function formatProgressLine(progress: ClientProgress, bytesPerSecond: num
   const peers =
     progress.activePeers === 0 && progress.nextAnnounceInMs !== undefined
       ? `waiting for peers (next announce in ${formatDuration(progress.nextAnnounceInMs)})`
-      : `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
+      : peerCount;
   return (
     `${bar} ${(fraction * 100).toFixed(1).padStart(5)}%  ` +
     `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
-    `${formatSpeed(bytesPerSecond)}  ETA ${eta}  ${peers}`
+    `${formatSpeed(bytesPerSecond)}  ETA ${eta}  ${peers}` +
+    (progress.uploadedBytes > 0 ? `  ${uploaded}` : '')
   );
 }
 
@@ -234,9 +263,12 @@ export class ProgressDisplay {
 
   update(progress: ClientProgress): void {
     const time = this.now();
+    if (progress.seeding && !this.latest?.seeding) {
+      this.samples.length = 0; // from now on, the speed is that of uploading
+    }
     this.latest = progress;
     this.dirty = true;
-    this.samples.push({ time, bytes: progress.downloadedBytes });
+    this.samples.push({ time, bytes: progress.seeding ? progress.uploadedBytes : progress.downloadedBytes });
     while (this.samples.length > 2 && (this.samples[0] as { time: number }).time < time - SPEED_WINDOW_MS) {
       this.samples.shift();
     }
@@ -344,6 +376,19 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       case 'checking':
         onCheck(event.progress);
         break;
+      case 'complete': {
+        display.finish();
+        const { result } = event;
+        const seconds = Math.max(result.elapsedMs, 1) / 1000;
+        io.stdout.write(
+          `Done: saved ${result.outputPath}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
+            `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed((result.totalBytes - result.resumedBytes) / seconds)}\n`,
+        );
+        if (args.seed) {
+          io.stdout.write('Seeding to other peers. Press Ctrl+C to stop.\n');
+        }
+        break;
+      }
       case 'kept':
         keptPath = event.path;
         break;
@@ -387,6 +432,8 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       listen: true,
       udp: args.udp,
       keepPartial: args.keep,
+      seed: args.seed,
+      ...(args.uploadLimit !== undefined && { uploadLimit: args.uploadLimit * 1024 }),
       dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
       signal: controller.signal,
       ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
@@ -394,11 +441,9 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       ...(args.out !== undefined && { out: args.out }),
     });
     display.finish();
-    const seconds = Math.max(result.elapsedMs, 1) / 1000;
-    io.stdout.write(
-      `Done: saved ${result.outputPath}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
-        `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed((result.totalBytes - result.resumedBytes) / seconds)}\n`,
-    );
+    if (args.seed) {
+      io.stdout.write(`Uploaded ${formatBytes(result.uploadedBytes)} in total.\n`);
+    }
     return 0;
   } catch (err) {
     display.finish();

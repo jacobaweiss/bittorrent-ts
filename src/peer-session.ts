@@ -19,6 +19,7 @@ import {
   verifyPiece,
 } from './piece-queue';
 import { formatPeer, isLoopbackIp, PeerAddress } from './tracker';
+import { ADVERTISED_REQUESTS, Uploader, UploadPeer } from './uploader';
 import { CLIENT_VERSION } from './version';
 
 /** Most `Request` messages in flight per peer (1 MiB of blocks). */
@@ -52,8 +53,15 @@ export class IdlePeerError extends Error {
   }
 }
 
+/** Says when a session should end: usually the piece queue itself. */
+export type SessionLifetime = Pick<PieceWorkQueue, 'isFinished' | 'onChange'>;
+
 export interface PeerSessionContext {
   queue: PieceWorkQueue;
+  /** Outlasts `queue` when we go on seeding. Default `queue`. */
+  lifetime?: SessionLifetime;
+  /** Shares our pieces with the peer. Without it, nothing is uploaded. */
+  uploader?: Uploader;
   /** The torrent's piece length, used to bound how many pieces one peer holds. */
   pieceLength: number;
   /** Most requests in flight. Default 64; the peer's `reqq` lowers it. */
@@ -96,7 +104,8 @@ interface HeldPiece {
 }
 
 /**
- * Downloads from one connected peer until the queue finishes, then closes the
+ * Downloads from one connected peer (and uploads to it, with an `uploader`)
+ * until the queue or `lifetime` finishes, then closes the
  * connection and returns. Rejects if the peer fails (connection error,
  * timeout, too many corrupt pieces) or has nothing we need; every piece it was
  * still downloading goes back to the queue first, with the blocks received.
@@ -117,6 +126,8 @@ export async function runPeerSession(conn: PeerConnection, label: string, ctx: P
  */
 class PeerSession {
   private readonly queue: PieceWorkQueue;
+  private readonly lifetime: SessionLifetime;
+  private upload: UploadPeer | undefined;
   private readonly availability: PieceAvailability;
   private readonly maxDepth: number;
   private readonly held = new Map<number, HeldPiece>();
@@ -137,6 +148,7 @@ class PeerSession {
   private workChanged = true;
   /** The pieces we have told the queue this peer has. */
   private readonly counted: Uint8Array;
+  private countedTotal = 0;
   private lastPexAt = -Infinity;
   private warnedMalformed = false;
 
@@ -152,6 +164,7 @@ class PeerSession {
     private readonly ctx: PeerSessionContext,
   ) {
     this.queue = ctx.queue;
+    this.lifetime = ctx.lifetime ?? ctx.queue;
     this.maxDepth = ctx.pipelineDepth ?? DEFAULT_PIPELINE_DEPTH;
     if (!Number.isInteger(this.maxDepth) || this.maxDepth < 1) {
       throw new RangeError(`Invalid pipelineDepth: ${this.maxDepth}`);
@@ -161,18 +174,22 @@ class PeerSession {
   }
 
   async run(): Promise<void> {
-    const unsubscribe = this.queue.onChange(() => {
+    const unsubscribe = this.lifetime.onChange(() => {
       this.workChanged = true;
       this.wake();
     });
     try {
+      this.upload = this.ctx.uploader?.add(this.conn); // sends our Bitfield, which must come first
       this.sendExtendedHandshake();
-      while (!this.queue.isFinished) {
+      while (!this.lifetime.isFinished) {
+        if (this.queue.isComplete && this.countedTotal === this.queue.total) {
+          throw new IdlePeerError(`Peer ${this.label} has every piece too`);
+        }
         this.dropFinishedPieces();
         this.updateInterest();
         this.fillPipeline();
         await this.waitForEvent();
-        if (this.queue.isFinished) {
+        if (this.lifetime.isFinished) {
           break;
         }
         if (this.inbox !== undefined) {
@@ -187,6 +204,7 @@ class PeerSession {
       }
     } finally {
       unsubscribe();
+      this.upload?.close();
       this.releaseAll();
       this.counted.forEach((has, index) => has && this.queue.countPeer(index, -1));
       await this.conn.close();
@@ -231,7 +249,10 @@ class PeerSession {
       });
     }
     if (!this.signalled && limit !== undefined) {
-      throw limit.error();
+      const now = this.nextTimeout(); // later by now, if we have been uploading
+      if (now && now.at <= limit.at) {
+        throw limit.error();
+      }
     }
     this.signalled = false;
   }
@@ -247,9 +268,12 @@ class PeerSession {
       };
     }
     if (!this.conn.interested) {
+      if (this.queue.isComplete && this.upload?.interested) {
+        return undefined; // it's waiting for its turn to download from us
+      }
       const ms = this.ctx.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
       return {
-        at: this.notInterestedSince + ms,
+        at: Math.max(this.notInterestedSince, this.upload?.lastSentAt ?? 0) + ms,
         error: () => new IdlePeerError(`Peer ${this.label} had nothing we need for ${ms}ms`),
       };
     }
@@ -422,9 +446,14 @@ class PeerSession {
       case MessageId.Extended:
         this.handleExtended(msg.payload);
         break;
-      default:
-        // Request and Cancel (we never upload, and never unchoke anyone), Port, unknown ids.
+      case MessageId.Interested:
+      case MessageId.NotInterested:
+      case MessageId.Request:
+      case MessageId.Cancel:
+        this.upload?.handle(msg);
         break;
+      default:
+        break; // Port, unknown ids
     }
   }
 
@@ -433,6 +462,7 @@ class PeerSession {
     const has = this.conn.bitfield.hasPiece(index) ? 1 : 0;
     if (this.counted[index] !== has) {
       this.counted[index] = has;
+      this.countedTotal += has ? 1 : -1;
       this.queue.countPeer(index, has ? 1 : -1);
     }
   }
@@ -457,6 +487,7 @@ class PeerSession {
     piece.sources[block] = this.conn.address;
     piece.receivedCount += 1;
     this.removeOutstanding(blockKey(index, block));
+    this.upload?.addReceived(bytes.length);
     this.arrivals.push(Date.now());
     if (this.arrivals.length > this.maxDepth) {
       this.arrivals.shift();
@@ -519,7 +550,7 @@ class PeerSession {
     const payload = encodeExtendedHandshake({
       pex: this.ctx.onPexPeers !== undefined,
       version: CLIENT_VERSION,
-      reqq: this.maxDepth,
+      reqq: ADVERTISED_REQUESTS,
       ...(this.ctx.listenPort !== undefined && { port: this.ctx.listenPort }),
     });
     this.send(this.conn.sendExtended(EXTENDED_HANDSHAKE_ID, payload));

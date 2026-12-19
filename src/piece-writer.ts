@@ -85,10 +85,13 @@ async function checkOutputDirectoryFree(outputPath: string): Promise<void> {
  *
  * Call `finish()` once every piece is written, or `abort()` on failure. Both
  * close every file handle; `abort()` also deletes the partial output, unless
- * `keepPartial` is set. Calls are serialized internally.
+ * `keepPartial` is set. After `finish()`, `readPiece()` reads the finished
+ * files, and `abort()` only closes them. Calls are serialized internally.
  */
 export class PieceWriter {
   private closed = false;
+  /** The output is complete and in place: it can only be read. */
+  private finished = false;
   private hasData = false;
   private partialKept = false;
   /** Open handles in least-recently-used order (Map keeps insertion order). */
@@ -257,7 +260,9 @@ export class PieceWriter {
    */
   readPiece(index: number, begin: number, length: number): Promise<Buffer | undefined> {
     return this.serialize(async () => {
-      this.assertOpen();
+      if (!this.finished) {
+        this.assertOpen();
+      }
       const data = Buffer.alloc(length);
       for (const seg of this.layout.segments(index * this.pieceLength + begin, length)) {
         if (this.layout.files[seg.fileIndex]?.padding) {
@@ -314,6 +319,7 @@ export class PieceWriter {
       this.closed = true;
       await this.closeAll();
       if (this.writePath === this.outputPath) {
+        this.finished = true;
         return;
       }
       try {
@@ -327,11 +333,18 @@ export class PieceWriter {
         throw new Error(`Download complete, but it could not be moved to "${this.outputPath}" (${reason}); the files are in "${this.writePath}"`);
       }
       await fs.rm(this.multiFile ? path.join(this.outputPath, PART_MARKER) : (this.markerPath as string), { force: true });
+      this.finished = true;
     });
   }
 
   /** Closes every file, and deletes the incomplete output unless it's to be kept. Safe to call more than once. */
   async abort(): Promise<void> {
+    if (this.finished) {
+      this.finished = false;
+      await this.chain.catch(() => undefined);
+      await this.closeAll();
+      return;
+    }
     if (this.closed) {
       return;
     }
@@ -368,10 +381,11 @@ export class PieceWriter {
   }
 
   private filePath(index: number): string {
+    const root = this.finished ? this.outputPath : this.writePath;
     if (!this.multiFile) {
-      return this.writePath;
+      return root;
     }
-    return resolveInside(this.writePath, (this.layout.files[index] as LayoutFile).path);
+    return resolveInside(root, (this.layout.files[index] as LayoutFile).path);
   }
 
   /** Returns an open handle for file `index`, evicting the least recently used if at the limit. */
@@ -390,7 +404,7 @@ export class PieceWriter {
     const filePath = this.filePath(index);
     let handle: fs.FileHandle;
     if (this.created.has(index)) {
-      handle = await fs.open(filePath, 'r+');
+      handle = await fs.open(filePath, this.finished ? 'r' : 'r+');
     } else {
       await fs.mkdir(path.dirname(filePath), { recursive: true });
       handle = await fs.open(filePath, 'w');

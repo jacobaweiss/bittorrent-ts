@@ -1,6 +1,6 @@
 # bittorrent-ts
 
-A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, from a `.torrent` file or a magnet link, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange.
+A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, from a `.torrent` file or a magnet link, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange. It uploads to other peers while it downloads.
 
 It parses the `.torrent` file and looks for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 64 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
 
@@ -52,6 +52,8 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `--dht-bootstrap <host:port>` | well-known routers | DHT node to start from. Can be repeated. |
 | `--no-keep` | kept | Delete the partial download when it's interrupted or fails, instead of keeping it to be resumed. |
 | `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
+| `--upload-limit <KiB/s>` | no limit | Upload at most this much to all peers together. `0` turns uploading off. |
+| `--seed` | off | Keep uploading after the download ends, until Ctrl+C. See [Uploading](#uploading). |
 | `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, connection failures, timeouts, corrupt pieces. |
 | `-h, --help` | | Print usage and exit. |
 
@@ -157,6 +159,20 @@ After the first 4 pieces, which are picked at random, the client requests the pi
 
 If a peer chokes the client or disconnects halfway through a piece, the blocks it sent are kept (up to 64 MiB in memory), and the next peer is asked only for the rest. If a piece put together from several peers fails its hash check, it's downloaded again from a single peer. Comparing the two copies then shows who sent the bad data.
 
+### Uploading
+
+While it downloads, the client shares the pieces it already has. Most clients prefer to send data to peers that send some back, so this also makes downloads faster. It uploads to at most 5 peers at once: the 4 that sent it the most in the last 10 seconds, and one more that changes every 30 seconds, so that new peers get a chance. The amount uploaded is shown at the end of the progress line and reported to the trackers.
+
+By default, uploading stops when the download ends. With `--seed`, the client moves the files into place and goes on uploading until you press Ctrl+C, which then counts as success (exit code 0):
+
+```
+Done: saved /home/you/downloads/demo.iso (8.0 MiB) in 0:05, average 1.6 MiB/s
+Seeding to other peers. Press Ctrl+C to stop.
+Seeding: uploaded 3.2 MiB  512.0 KiB/s  2 peers
+```
+
+Other peers find you more easily if they can [connect to you](#letting-peers-connect-to-you). `--seed` only works as part of a download: the client can't seed files that were finished by an earlier run.
+
 ### How the client finds peers
 
 Peers come from four places:
@@ -175,7 +191,7 @@ The client announces to **every** HTTP(S) and UDP (BEP 15) tracker in the torren
 - **UDP trackers:** a request that gets no answer is sent again after about 2 and 6 seconds, and fails after 15. An IPv6 address is used only if the tracker has no working IPv4 one.
 - **Reconnects:** a peer that drops the connection is tried again after 15 s, then 30 s, 60 s, ... up to 5 minutes. After 5 failures in a row it's dropped until a tracker lists it again. A peer that sends corrupt data is never retried.
 - **Tracker failures** after the first announce are warnings (shown with `-v`). The tracker is retried after 30 s, then 60 s, 120 s, ... up to 5 minutes, and the download carries on with the peers it has.
-- **Idle peers:** a peer that has nothing the client still needs is disconnected after 60 seconds, which frees its slot. At most 30 peers are connected at once.
+- **Idle peers:** a peer that has nothing the client still needs, and hasn't been sent anything either, is disconnected after 60 seconds, which frees its slot. While seeding, peers that want something are kept. At most 30 peers are connected at once.
 - **Giving up:** the download fails only after `--peer-timeout` (5 minutes by default) with no connected peer.
 
 With `-v`, warnings go to stderr as they happen, for example:
@@ -209,7 +225,7 @@ See [Resuming a download](#resuming-a-download). Pressing Ctrl+C a second time e
 
 | Code | Meaning |
 |---|---|
-| `0` | Download finished and every piece verified. |
+| `0` | Download finished and every piece verified (with `--seed`, also after Ctrl+C ended the seeding). |
 | `1` | Error: invalid arguments, unreadable or invalid torrent, tracker failure, or every peer failed. |
 | `130` | Interrupted by Ctrl+C (`SIGINT`). |
 | `143` | Terminated by `SIGTERM`. |
@@ -291,6 +307,6 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - Every file in a torrent is downloaded; you can't choose a subset.
 - BitTorrent v2 and hybrid torrents are rejected.
 - For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
-- Download only: the client never uploads to peers.
+- Files finished by an earlier run can't be seeded.
 - The DHT is used over IPv4 only, and the client doesn't announce itself there.
 - No UPnP or NAT-PMP: forward the port yourself to accept peers from outside your network.

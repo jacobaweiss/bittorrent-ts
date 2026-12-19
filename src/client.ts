@@ -22,8 +22,12 @@ import { PART_SUFFIX } from './piece-writer';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 
-/** Download progress plus, while no peer is connected, when the next tracker announce is due. */
+/** Download progress, plus what the client knows. */
 export interface ClientProgress extends DownloadProgress {
+  uploadedBytes: number;
+  /** The download is complete, and we only upload now. */
+  seeding?: true;
+  /** While no peer is connected: when the next tracker announce is due. */
   nextAnnounceInMs?: number;
 }
 
@@ -34,6 +38,8 @@ export type ClientEvent =
   /** An earlier run's partial download is being checked; the last one has `checkedPieces === totalPieces`. */
   | { type: 'checking'; progress: CheckProgress }
   | { type: 'peers'; count: number }
+  /** The download is complete and in place. With `seed`, seeding starts now. */
+  | { type: 'complete'; result: ClientResult }
   /** The download did not finish, but what there is of it was kept at `path` to be resumed. */
   | { type: 'kept'; path: string }
   | { type: 'progress'; progress: ClientProgress }
@@ -76,6 +82,13 @@ export interface ClientOptions {
    * run continues it. Default `true`.
    */
   keepPartial?: boolean;
+  /** Most bytes per second to upload, for all peers together; 0 turns uploading off. Default: no limit. */
+  uploadLimit?: number;
+  /**
+   * Once everything is downloaded, go on uploading until `signal` aborts, and
+   * then resolve. Default `false`.
+   */
+  seed?: boolean;
   signal?: AbortSignal;
   onEvent?: (event: ClientEvent) => void;
   trackerTimeoutMs?: number;
@@ -98,7 +111,9 @@ export interface ClientResult extends DownloadResult {
   name: string;
   /** `outputPath` is a directory holding the torrent's files. */
   isMultiFile: boolean;
+  /** Time until the download was complete, without seeding. */
   elapsedMs: number;
+  uploadedBytes: number;
 }
 
 /**
@@ -226,10 +241,21 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
 
   const log = (message: string): void => emit({ type: 'log', message });
   const peerId = generatePeerId();
-  if (torrent && output && outputPath !== undefined && output.completed.size === torrent.pieceHashes.length) {
+  const seed = options.seed === true && options.uploadLimit !== 0;
+  let uploadedBytes = 0;
+  const describe = (result: DownloadResult, { name, isMultiFile }: TorrentMetadata): ClientResult => ({
+    ...result,
+    name,
+    isMultiFile,
+    uploadedBytes,
+    elapsedMs: Date.now() - started,
+  });
+  const isComplete = (): boolean => torrent !== undefined && verifiedBytes === torrent.length;
+  if (torrent && output && outputPath !== undefined && isComplete() && !seed) {
     // An earlier run had every piece, so nobody needs to be contacted.
-    const result = await downloadTorrent(torrent, [], { outputPath, output, peerId });
-    return { ...result, name: torrent.name, isMultiFile: torrent.isMultiFile, elapsedMs: Date.now() - started };
+    const result = describe(await downloadTorrent(torrent, [], { outputPath, output, peerId, upload: false }), torrent);
+    emit({ type: 'complete', result });
+    return result;
   }
   const listener = options.listen ? await openListener(infoHash, torrent?.pieceHashes.length, peerId, options, log) : undefined;
   const port = listener?.port ?? (options.port || DEFAULT_PORT);
@@ -239,7 +265,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const newPool = (): PeerPool => new PeerPool({ ...options.reconnect, accept: notSelf });
   let pool = newPool();
   let activePeers = 0;
-  const wantMorePeers = (): boolean => activePeers < DEFAULT_LOW_PEER_THRESHOLD;
+  const wantMorePeers = (): boolean => !isComplete() && activePeers < DEFAULT_LOW_PEER_THRESHOLD;
 
   // Peers of a private torrent may come only from its trackers (BEP 27).
   const udp = options.udp ?? true;
@@ -291,7 +317,11 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       announcer = new Announcer(trackerTorrent, peerId, {
         port,
         udp,
-        stats: () => ({ downloaded: newBytes(), left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT }),
+        stats: () => ({
+          uploaded: uploadedBytes,
+          downloaded: newBytes(),
+          left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT,
+        }),
         onPeers: (peers, url) => {
           trackerPeers.add(peers);
           const added = addPeers(peers);
@@ -332,7 +362,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     // With the DHT there may be peers later. With only a listener, peers can
     // still reach us if a tracker answered, since it now lists us.
     const canWait = dht !== undefined || (listener !== undefined && trackerAnswered);
-    if (trackerError && !canWait && pool.size === 0) {
+    if (trackerError && !canWait && pool.size === 0 && !isComplete()) {
       throw trackerError as Error;
     }
 
@@ -369,7 +399,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       listener?.setNumPieces(torrent.pieceHashes.length);
       outputPath = await chooseOutput(torrent);
     }
-    const { name, isMultiFile, isPrivate } = torrent;
+    const metadata = torrent;
 
     let latest: DownloadProgress | undefined;
     const emitProgress = (): void => {
@@ -378,19 +408,40 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       const next = waiting ? announcer?.nextAnnounceAt() : undefined;
       emit({
         type: 'progress',
-        progress: next === undefined ? latest : { ...latest, nextAnnounceInMs: Math.max(0, next - Date.now()) },
+        progress: {
+          ...latest,
+          uploadedBytes,
+          ...(completed && { seeding: true as const }),
+          ...(next !== undefined && { nextAnnounceInMs: Math.max(0, next - Date.now()) }),
+        },
       });
     };
     tick = setInterval(emitProgress, PROGRESS_TICK_MS);
 
-    const result = await downloadTorrent(torrent, [], {
+    let clientResult: ClientResult | undefined;
+    await downloadTorrent(metadata, [], {
       outputPath,
       ...(output !== undefined && { output }),
       peerId,
       pool,
       onPeersLow: () => {
-        announcer?.requestMorePeers();
-        dht?.requestMorePeers();
+        if (wantMorePeers()) {
+          announcer?.requestMorePeers();
+          dht?.requestMorePeers();
+        }
+      },
+      upload: options.uploadLimit !== 0 && { ...(options.uploadLimit !== undefined && { limit: options.uploadLimit }) },
+      onUpload: (bytes) => {
+        uploadedBytes += bytes;
+      },
+      seed,
+      onComplete: (result) => {
+        completed = true;
+        clientResult = describe(result, metadata);
+        emit({ type: 'complete', result: clientResult });
+        if (seed && newBytes() > 0) {
+          void announcer?.announceCompleted();
+        }
       },
       onProgress: (progress) => {
         latest = progress;
@@ -399,7 +450,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         emitProgress();
       },
       log,
-      pex: !isPrivate,
+      pex: !metadata.isPrivate,
       ...(listener !== undefined && { incoming: listener }),
       ...(options.signal !== undefined && { signal: options.signal }),
       ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
@@ -411,12 +462,12 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       }
       throw err;
     });
-    completed = true;
-    return { ...result, name, isMultiFile, elapsedMs: Date.now() - started };
+    return { ...(clientResult as unknown as ClientResult), uploadedBytes };
   } finally {
     clearInterval(tick);
     // A torrent that was complete from the start isn't a completed download (BEP 3).
-    const event = completed && newBytes() > 0 ? 'completed' : 'stopped';
+    // After seeding, the trackers have already heard `completed`.
+    const event = completed && !seed && newBytes() > 0 ? 'completed' : 'stopped';
     await Promise.all([announcer?.stop(event), dht?.stop(), listener?.close(), output?.writer.abort()]);
     if (output?.writer.isPartialKept) {
       emit({ type: 'kept', path: output.writer.writePath });

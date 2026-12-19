@@ -9,7 +9,7 @@ import {
   USAGE,
   UsageError,
 } from '../src/cli';
-import { DownloadProgress } from '../src/downloader';
+import { ClientProgress } from '../src/client';
 import { captureIO } from './helpers/io';
 
 describe('parseCliArgs', () => {
@@ -29,6 +29,7 @@ describe('parseCliArgs', () => {
       dht: true,
       udp: true,
       keep: true,
+      seed: false,
       torrentPath: 'file.torrent',
     });
   });
@@ -41,6 +42,7 @@ describe('parseCliArgs', () => {
       dht: true,
       udp: true,
       keep: true,
+      seed: false,
       torrentPath: 'a.torrent',
       out: 'out.iso',
     });
@@ -68,6 +70,15 @@ describe('parseCliArgs', () => {
 
   it('turns off keeping partial downloads with --no-keep', () => {
     expect(parseCliArgs(['a.torrent', '--no-keep'])).toMatchObject({ keep: false });
+  });
+
+  it('parses the upload options', () => {
+    expect(parseCliArgs(['a.torrent', '--upload-limit', '500', '--seed'])).toMatchObject({ uploadLimit: 500, seed: true });
+    expect(parseCliArgs(['a.torrent', '--upload-limit=0'])).toMatchObject({ uploadLimit: 0, seed: false });
+    for (const bad of ['-1', '1.5', 'fast', '']) {
+      expect(() => parseCliArgs(['a.torrent', `--upload-limit=${bad}`])).toThrow(/Invalid upload limit/);
+    }
+    expect(() => parseCliArgs(['a.torrent', '--seed', '--upload-limit', '0'])).toThrow(/--seed cannot be used/);
   });
 
   it('allows --help without a torrent path', () => {
@@ -115,21 +126,26 @@ describe('formatting', () => {
   });
 
   it('formats a progress line with percentage, sizes, speed, ETA, and peers', () => {
-    const progress: DownloadProgress = {
+    const progress: ClientProgress = {
       completedPieces: 1,
       totalPieces: 4,
       downloadedBytes: 1024 * 1024,
       totalBytes: 4 * 1024 * 1024,
       activePeers: 3,
+      uploadedBytes: 0,
     };
     expect(formatProgressLine(progress, 1024 * 1024)).toBe(
       '[#####...............]  25.0%  1.0 MiB / 4.0 MiB  1.0 MiB/s  ETA 0:03  3 peers',
     );
     expect(formatProgressLine({ ...progress, activePeers: 1 }, 0)).toContain('ETA --:--  1 peer');
+    expect(formatProgressLine({ ...progress, uploadedBytes: 2048 }, 0)).toMatch(/3 peers  uploaded 2\.0 KiB$/);
+    expect(formatProgressLine({ ...progress, uploadedBytes: 2048, seeding: true }, 1024)).toBe(
+      'Seeding: uploaded 2.0 KiB  1.0 KiB/s  3 peers',
+    );
   });
 
   it('says when it is waiting for peers and when the next announce is due', () => {
-    const waiting = { completedPieces: 0, totalPieces: 4, downloadedBytes: 0, totalBytes: 4096, activePeers: 0 };
+    const waiting = { completedPieces: 0, totalPieces: 4, downloadedBytes: 0, totalBytes: 4096, activePeers: 0, uploadedBytes: 0 };
     expect(formatProgressLine({ ...waiting, nextAnnounceInMs: 42_000 }, 0)).toMatch(
       /ETA --:--  waiting for peers \(next announce in 0:42\)$/,
     );
@@ -139,12 +155,13 @@ describe('formatting', () => {
 });
 
 describe('ProgressDisplay', () => {
-  const progressAt = (bytes: number): DownloadProgress => ({
+  const progressAt = (bytes: number): ClientProgress => ({
     completedPieces: 0,
     totalPieces: 10,
     downloadedBytes: bytes,
     totalBytes: 10_000,
     activePeers: 2,
+    uploadedBytes: 0,
   });
 
   it('throttles updates and rewrites one line on a TTY', () => {

@@ -350,6 +350,26 @@ describe('end-to-end', () => {
     expect((await fs.readdir(dir)).sort()).toEqual([TORRENT_NAME, 'test.torrent']);
   }, 20_000);
 
+  it('seeds with --seed until Ctrl+C, then exits 0', async () => {
+    const { torrentPath, payload, tracker, peers } = await setupSwarm([{}]);
+    const port = await freePort();
+    const { child, result, output } = runCli(['--no-dht', '--seed', '-p', String(port), torrentPath]);
+    await waitFor(() => output().includes('Seeding to other peers'));
+    await peers[0]?.close();
+    tracker.peers.splice(0, Infinity, { ip: '127.0.0.1', port });
+
+    const io = captureIO();
+    expect(await main(['--no-dht', '-p', '0', '-o', path.join(dir, 'copy.bin'), torrentPath], io)).toBe(0);
+    expect((await fs.readFile(path.join(dir, 'copy.bin'))).equals(payload)).toBe(true);
+
+    child.kill('SIGINT');
+    const { code, stdout } = await result;
+    expect(code).toBe(0);
+    expect(stdout).toContain('Done: saved');
+    expect(stdout).toMatch(/Uploaded (97\.7|1\d\d\.\d) KiB in total\.\n$/);
+    expect(tracker.requests.at(-1)).toMatch(/&uploaded=1\d{5}&downloaded=100000&left=0&.*event=stopped/);
+  }, 20_000);
+
   it('exits promptly on Ctrl+C even when the tracker never answers the stopped announce', async () => {
     const { torrentPath, peers } = await setupSwarm([{ stall: true }], {
       respond: (url) => (url.includes('event=stopped') ? 'hang' : undefined),
@@ -431,7 +451,7 @@ describe('end-to-end', () => {
   it('reports when every peer fails and exits 1', async () => {
     const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);
     const io = captureIO();
-    const code = await main(['--no-dht', torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
+    const code = await main(['--no-dht', '--no-keep', torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
     expect(code).toBe(1);
     expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining \(no peer connected for 1 s\)/);
     expect(await exists(path.join(dir, 'out.bin' + PART_SUFFIX))).toBe(false);

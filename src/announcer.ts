@@ -27,8 +27,8 @@ export const DEFAULT_STOP_TIMEOUT_MS = 1_500;
 
 export interface AnnouncerOptions extends TrackerSelection {
   port?: number;
-  /** Current totals reported to trackers. `uploaded` is always 0 (download-only). */
-  stats: () => { downloaded: number; left: number };
+  /** Current totals reported to trackers. `uploaded` is 0 if left out. */
+  stats: () => { downloaded: number; left: number; uploaded?: number };
   /** Receives each tracker's peers as soon as it answers, from the first announce on. */
   onPeers?: (peers: PeerAddress[], trackerUrl: string) => void;
   /**
@@ -165,6 +165,16 @@ export class Announcer {
   }
 
   /**
+   * Tells every tracker that heard `started` that the download is complete,
+   * and goes on announcing (for seeding). Best effort: never throws.
+   */
+  async announceCompleted(): Promise<void> {
+    if (!this.stopped) {
+      await this.sendEvent('completed', this.options.timeoutMs, this.controller.signal);
+    }
+  }
+
+  /**
    * Stops all announcing and tells every tracker that heard `started` that we
    * are done (`completed`) or leaving (`stopped`). Never throws, and never
    * takes longer than `stopTimeoutMs`.
@@ -176,7 +186,10 @@ export class Announcer {
     this.stopped = true;
     this.clearTimers();
     this.controller.abort();
-    const timeoutMs = this.options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+    await this.sendEvent(event, this.options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
+  }
+
+  private async sendEvent(event: AnnounceEvent, timeoutMs?: number, signal?: AbortSignal): Promise<void> {
     await Promise.all(
       this.trackers
         .filter((t) => t.started)
@@ -184,16 +197,18 @@ export class Announcer {
           announce(this.torrent, this.peerId, t.url, this.port, {
             ...this.announceParams(t),
             event,
-            timeoutMs,
+            ...(timeoutMs !== undefined && { timeoutMs }),
             retryDelaysMs: [],
+            ...(signal !== undefined && { signal }),
           }).catch(() => undefined),
         ),
     );
   }
 
   private announceParams(t: TrackerState): AnnounceOptions {
-    const { downloaded, left } = this.options.stats();
+    const { downloaded, left, uploaded = 0 } = this.options.stats();
     return {
+      uploaded,
       downloaded,
       left,
       ...(this.options.numwant !== undefined && { numwant: this.options.numwant }),
