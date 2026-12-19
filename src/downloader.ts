@@ -1,5 +1,5 @@
 import { PeerConnection, SelfConnectionError } from './peer';
-import { CorruptPeerError, IdlePeerError, PeerSessionContext, runPeerSession } from './peer-session';
+import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessionContext, runPeerSession } from './peer-session';
 import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
 import { PeerOutcome, PeerPool, PeerPoolOptions } from './peer-pool';
 import { PieceWriter } from './piece-writer';
@@ -239,8 +239,23 @@ export async function downloadTorrent(
   const pool = options.pool ?? new PeerPool(options.reconnect);
   pool.add(peers);
 
+  /** How many pieces each peer corrupted, also across reconnects. */
+  const corruptions = new Map<string, number>();
+  const connections = new Map<string, PeerConnection>();
+  const onCorrupt = (source: PeerAddress): number => {
+    const key = formatPeer(source);
+    const count = (corruptions.get(key) ?? 0) + 1;
+    corruptions.set(key, count);
+    if (count >= MAX_HASH_FAILURES_PER_PEER) {
+      pool.ban(source);
+      void connections.get(key)?.close();
+    }
+    return count;
+  };
+
   const ctx: PeerSessionContext = {
     queue,
+    onCorrupt,
     pieceLength: torrent.pieceLength,
     onPiece,
     ...(options.pex !== false && {
@@ -290,6 +305,7 @@ export async function downloadTorrent(
       throw new Error('already connected to this peer');
     }
     connectedIds.add(id);
+    connections.set(formatPeer(conn.address), conn);
     activePeers += 1;
     clearTimeout(peerTimer);
     report();
@@ -297,6 +313,7 @@ export async function downloadTorrent(
       await runPeerSession(conn, label, peerCtx);
     } finally {
       connectedIds.delete(id);
+      connections.delete(formatPeer(conn.address));
       activePeers -= 1;
       if (activePeers === 0 && !queue.isFinished) {
         armPeerTimer();

@@ -120,7 +120,7 @@ describe('downloadTorrent', () => {
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(flaky.stats.blocksServed).toBe(2);
-    expect(backup.stats.blocksServed).toBe(4);
+    expect(backup.stats.blocksServed).toBe(2); // only the missing blocks
     expect(logs.some((l) => l.includes(`127.0.0.1:${flaky.port}`))).toBe(true);
   });
 
@@ -139,7 +139,7 @@ describe('downloadTorrent', () => {
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(idle.stats.blocksServed).toBe(0);
-    expect(late.stats.blocksServed).toBe(4);
+    expect(late.stats.blocksServed).toBe(2);
   });
 
   it('requeues a piece when its peer chokes mid-piece', async () => {
@@ -151,7 +151,7 @@ describe('downloadTorrent', () => {
 
     expect(output.equals(torrent.payload)).toBe(true);
     expect(choker.stats.blocksServed).toBe(1);
-    expect(backup.stats.blocksServed).toBe(4);
+    expect(backup.stats.requested.map(([, begin]) => begin)).toEqual([16384, 32768, 49152]); // only the missing blocks
   });
 
   it('requeues a piece when its peer stalls past the request timeout', async () => {

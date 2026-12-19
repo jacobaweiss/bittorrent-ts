@@ -151,6 +151,12 @@ The progress line shows a bar, the percentage, bytes done out of the total, the 
 
 While no peer is connected, the peer count is replaced by when the client will next ask the trackers for peers, for example `waiting for peers (next announce in 0:42)`.
 
+### Which pieces come first
+
+After the first 4 pieces, which are picked at random, the client requests the piece that the fewest connected peers have. That way a piece isn't lost when the only peer that has it leaves.
+
+If a peer chokes the client or disconnects halfway through a piece, the blocks it sent are kept (up to 64 MiB in memory), and the next peer is asked only for the rest. If a piece put together from several peers fails its hash check, it's downloaded again from a single peer. Comparing the two copies then shows who sent the bad data.
+
 ### How the client finds peers
 
 Peers come from four places:
@@ -179,7 +185,7 @@ warning: Peer failed: 203.0.113.7:51413: Peer 203.0.113.7:51413 timed out after 
 warning: Piece 1204 from 198.51.100.4:6881 failed SHA-1 verification (1/3)
 ```
 
-Peer failures are normal in a real swarm. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that sends 3 corrupt pieces is disconnected.
+Peer failures are normal in a real swarm. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that corrupts 3 pieces is disconnected and not used again.
 
 #### Letting peers connect to you
 
@@ -288,4 +294,3 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - Download only: the client never uploads to peers.
 - The DHT is used over IPv4 only, and the client doesn't announce itself there.
 - No UPnP or NAT-PMP: forward the port yourself to accept peers from outside your network.
-- Pieces are requested in order, not rarest first.

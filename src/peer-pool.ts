@@ -115,6 +115,15 @@ export class PeerPool {
     return [...this.entries.values()].filter((e) => e.state !== 'banned').map((e) => e.address);
   }
 
+  /** Never tries `peer` again, and refuses incoming connections from its IP address. */
+  ban(peer: PeerAddress): void {
+    const entry = this.entries.get(formatPeer(peer));
+    if (entry) {
+      entry.state = 'banned';
+    }
+    this.banIp(peer.ip);
+  }
+
   /** Refuses incoming connections from `ip` for the rest of the session. */
   banIp(ip: string): void {
     this.bannedIps.add(ip);
@@ -159,8 +168,7 @@ export class PeerPool {
       return;
     }
     if (outcome === 'banned') {
-      entry.state = 'banned';
-      this.banIp(peer.ip);
+      this.ban(peer);
       return;
     }
     entry.failures = outcome === 'productive' ? 0 : entry.failures + 1;

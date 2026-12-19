@@ -101,14 +101,14 @@ describe('pipelining across pieces', () => {
     expect(backup.stats.blocksServed).toBe(6);
   });
 
-  it('starts over after a choke, dropping every held piece', async () => {
+  it('asks only for the missing blocks after a choke', async () => {
     const torrent = makeTestTorrent(BLOCK * 8, BLOCK * 2);
     const peer = await startPeer(torrent, { latencyMs: 5, chokeAfterBlocks: 3, unchokeAfterMs: 50 });
 
     await download(torrent, [peer]);
 
-    // Piece 0 was finished before the choke. The other 6 blocks were asked for again.
-    expect(peer.stats.requests).toBe(14);
+    // All 8 blocks were requested at once; the 5 that the choke discarded were asked for again.
+    expect(peer.stats.requests).toBe(13);
     expect(peer.stats.connections).toBe(1);
   });
 
@@ -121,10 +121,10 @@ describe('pipelining across pieces', () => {
 
   it('times out a request the peer skips, even while other blocks keep arriving', async () => {
     const torrent = makeTestTorrent(BLOCK * 200, BLOCK);
-    const skipping = await startPeer(torrent, { stallPieces: [0], blockEveryMs: 5 });
+    const skipping = await startPeer(torrent, { stallPieces: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], blockEveryMs: 5 });
     await expect(
       download(torrent, [skipping], { requestTimeoutMs: 100, maxConnections: 1, reconnect: { maxFailures: 1 }, peerTimeoutMs: 200, onPeersLow: () => undefined }),
-    ).rejects.toThrow(/timed out after 100ms on piece 0/);
+    ).rejects.toThrow(/timed out after 100ms on piece \d\b/);
     expect(skipping.stats.blocksServed).toBeGreaterThan(5);
     expect(skipping.stats.blocksServed).toBeLessThan(199);
   });
@@ -175,6 +175,52 @@ describe('peer behavior', () => {
     const slow = await startPeer(torrent, { latencyMs: 250 });
     await download(torrent, [slow], { keepAliveMs: 50 });
     expect(slow.stats.keepAlives).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('piece selection', () => {
+  it('first requests the pieces that only a peer about to leave has', async () => {
+    const torrent = makeTestTorrent(BLOCK * 40, BLOCK);
+    const common = Array.from({ length: 36 }, (_, i) => i);
+    const rare = [36, 37, 38, 39];
+    const slow = [
+      await startPeer(torrent, { pieces: common, blockEveryMs: 15 }),
+      await startPeer(torrent, { pieces: common, blockEveryMs: 15 }),
+    ];
+    // It has everything, but only stays for as many blocks as it alone has.
+    const leaving = await startPeer(torrent, { announceAfterMs: 60, latencyMs: 5, closeAfterBlocks: rare.length });
+
+    await download(torrent, [...slow, leaving], { endGame: false, reconnect: { reconnectBaseMs: 60_000 } });
+
+    expect(leaving.stats.connections).toBe(1);
+    expect(leaving.stats.requested.slice(0, 4).map(([index]) => index).sort()).toEqual(rare);
+  });
+
+  it('downloads a mixed piece again from one peer when it fails, and finds out who sent the bad block', async () => {
+    const torrent = makeTestTorrent(BLOCK * 4, BLOCK * 4);
+    const liar = await startPeer(torrent, { corruptPieces: [0], batchMs: 60, closeAfterBlocks: 2 });
+    const honest = await startPeer(torrent, { announceAfterMs: 30 });
+
+    const { logs } = await download(torrent, [liar, honest], { endGame: false });
+
+    expect(honest.stats.requested.map(([, begin]) => (begin as number) / BLOCK)).toEqual([2, 3, 0, 1, 2, 3]);
+    expect(logs).toContainEqual(expect.stringMatching(/Piece 0 failed SHA-1 verification; its blocks came from several peers/));
+    expect(logs).toContainEqual(`Bad data in the earlier copy of piece 0 came from 127.0.0.1:${liar.port} (1/3)`);
+    expect(logs.join()).not.toContain(`127.0.0.1:${honest.port} failed SHA-1`);
+  });
+
+  it('bans a peer for pieces it corrupted only in part', async () => {
+    const torrent = makeTestTorrent(BLOCK * 4 * 3, BLOCK * 4); // 3 pieces
+    // Two whole pieces and half of the third, then it chokes us for good.
+    const liar = await startPeer(torrent, { corruptPieces: [0, 1, 2], chokeAfterBlocks: 10 });
+    const honest = await startPeer(torrent, { announceAfterMs: 100 });
+    const pool = new PeerPool({ reconnectBaseMs: 10 });
+
+    const { logs } = await download(torrent, [liar, honest], { endGame: false, pool });
+
+    expect(logs.join('\n')).toMatch(/failed SHA-1 verification \(2\/3\)[^]*Bad data in the earlier copy of piece \d came from .*\(3\/3\)/);
+    expect(pool.stateOf(liar.address)).toBe('banned');
+    expect(pool.isBannedIp('127.0.0.1')).toBe(true);
   });
 });
 

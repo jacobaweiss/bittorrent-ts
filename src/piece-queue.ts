@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import { TorrentMetadata } from './torrent';
+import { formatPeer, PeerAddress } from './tracker';
 
 /** Standard block size requested from peers (16 KiB). */
 export const BLOCK_SIZE = 16384;
@@ -74,11 +75,34 @@ export const MAX_PIECE_HOLDERS = 3;
 /** Most bytes of duplicate pieces requested at once during end-game. */
 export const MAX_DUPLICATE_BYTES = 32 * 1024 * 1024;
 
+/** This many pieces are picked at random before rarest-first starts. */
+export const RANDOM_FIRST_PIECES = 4;
+/** Most bytes kept for partly downloaded pieces that nobody is working on. */
+export const MAX_PARTIAL_BYTES = 64 * 1024 * 1024;
+
+/** A partly downloaded piece. */
+export interface PieceBlocks {
+  /** As long as the piece. */
+  data: Buffer;
+  /** For each block, the peer it came from, or `undefined` if it's missing. */
+  sources: Array<PeerAddress | undefined>;
+}
+
+function countBlocks(blocks: PieceBlocks): number {
+  return blocks.sources.filter((source) => source !== undefined).length;
+}
+
+export function samePeer(a: PeerAddress, b: PeerAddress): boolean {
+  return a === b || formatPeer(a) === formatPeer(b);
+}
+
 export interface PieceWorkQueueOptions {
   /** Let idle workers duplicate in-flight pieces once nothing is queued. Default `true`. */
   endGame?: boolean;
   /** Pieces we already have (a resumed download). */
   completed?: Iterable<number>;
+  /** Returns a number from 0 up to 1. Default `Math.random`. */
+  random?: () => number;
 }
 
 interface InFlightPiece {
@@ -98,7 +122,15 @@ interface InFlightPiece {
  * `onChange` event, so nobody polls.
  */
 export class PieceWorkQueue {
+  /** In random order, except that requeued pieces go to the back. */
   private readonly pending: PieceTask[];
+  /** How many connected peers have each piece. */
+  private readonly peerCounts: Uint32Array;
+  /** Blocks of pieces that were given up halfway, oldest first. */
+  private readonly partials = new Map<number, PieceBlocks>();
+  private partialBytes = 0;
+  /** Failed copies of pieces that had blocks from several peers. */
+  private readonly suspects = new Map<number, PieceBlocks>();
   private readonly inFlight = new Map<number, InFlightPiece>();
   private readonly completed: Set<number>;
   private readonly listeners = new Set<() => void>();
@@ -109,7 +141,9 @@ export class PieceWorkQueue {
   constructor(tasks: PieceTask[], options: PieceWorkQueueOptions = {}) {
     this.completed = new Set(options.completed);
     this.pending = tasks.filter((task) => !this.completed.has(task.index));
+    shuffle(this.pending, options.random ?? Math.random);
     this.total = tasks.length;
+    this.peerCounts = new Uint32Array(this.total);
     this.endGame = options.endGame ?? true;
     if (this.isComplete) {
       this.finish();
@@ -159,15 +193,122 @@ export class PieceWorkQueue {
     return false;
   }
 
-  /** Takes the first queued piece the peer has, marking it in flight. */
+  /** A peer turned out to have the piece (`1`), or it left (`-1`). */
+  countPeer(index: number, change: 1 | -1): void {
+    this.peerCounts[index] = (this.peerCounts[index] as number) + change;
+  }
+
+  /**
+   * Takes a queued piece the peer has, marking it in flight. A piece that is
+   * partly downloaded comes first. Then the first few are picked at random, so
+   * that we soon have something whole; after that, the one fewest connected
+   * peers have, with ties broken at random.
+   */
   take(availability: PieceAvailability): PieceTask | undefined {
-    const idx = this.pending.findIndex((task) => availability.hasPiece(task.index));
-    if (idx === -1) {
+    const at = this.choosePending(availability);
+    if (at === -1) {
       return undefined;
     }
-    const [task] = this.pending.splice(idx, 1) as [PieceTask];
+    const [task] = this.pending.splice(at, 1) as [PieceTask];
     this.inFlight.set(task.index, { task, holders: 1, verified: false });
     return task;
+  }
+
+  private choosePending(availability: PieceAvailability): number {
+    for (const index of this.partials.keys()) {
+      if (!this.inFlight.has(index) && availability.hasPiece(index)) {
+        return this.pending.findIndex((task) => task.index === index);
+      }
+    }
+    const random = this.completed.size + this.inFlight.size < RANDOM_FIRST_PIECES;
+    let best = -1;
+    let bestCount = Infinity;
+    // `pending` is in random order, so the first of several equally rare pieces is a random one.
+    for (let at = 0; at < this.pending.length; at += 1) {
+      const { index } = this.pending[at] as PieceTask;
+      const count = this.peerCounts[index] as number;
+      if (count < bestCount && availability.hasPiece(index)) {
+        best = at;
+        bestCount = count;
+        if (random || count <= 1) {
+          break; // it can't get any rarer
+        }
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The blocks already received of a piece that was just taken, if any. The
+   * caller owns them from now on. A suspect piece has to come from one peer,
+   * so only the peer that sent its blocks so far (`source`) gets them.
+   */
+  takeBlocks(index: number, source: PeerAddress): PieceBlocks | undefined {
+    const blocks = this.partials.get(index);
+    if (!blocks || (this.suspects.has(index) && !blocks.sources.every((s) => s === undefined || samePeer(s, source)))) {
+      return undefined;
+    }
+    this.partials.delete(index);
+    this.partialBytes -= blocks.data.length;
+    return blocks;
+  }
+
+  private keepBlocks(index: number, blocks: PieceBlocks): void {
+    const existing = this.partials.get(index);
+    if (existing && this.suspects.has(index)) {
+      if (countBlocks(existing) >= countBlocks(blocks)) {
+        return; // from different peers: they can't be combined
+      }
+      this.partialBytes -= existing.data.length;
+    } else if (existing) {
+      // Another worker gave up its own copy of the piece earlier (end-game).
+      blocks.sources.forEach((source, block) => {
+        if (source !== undefined && existing.sources[block] === undefined) {
+          const begin = block * BLOCK_SIZE;
+          blocks.data.copy(existing.data, begin, begin, begin + BLOCK_SIZE);
+          existing.sources[block] = source;
+        }
+      });
+      return;
+    }
+    this.partials.set(index, blocks);
+    this.partialBytes += blocks.data.length;
+    for (const [oldest, { data }] of this.partials) {
+      if (this.partialBytes <= MAX_PARTIAL_BYTES || oldest === index) {
+        break;
+      }
+      this.partials.delete(oldest);
+      this.partialBytes -= data.length;
+    }
+  }
+
+  /**
+   * A piece put together from several peers' blocks failed its hash check, so
+   * one of them sent bad data. From now on the piece is only accepted whole
+   * from one peer. `failed` is kept to compare with the good copy.
+   */
+  markSuspect(index: number, failed: PieceBlocks): void {
+    if (!this.suspects.has(index)) {
+      this.suspects.set(index, failed);
+    }
+  }
+
+  /**
+   * With a verified copy of a suspect piece: returns the peers whose blocks in
+   * the failed one were wrong. Empty for any other piece.
+   */
+  findCulprits(index: number, good: Buffer): PeerAddress[] {
+    const failed = this.suspects.get(index);
+    this.suspects.delete(index);
+    const culprits: PeerAddress[] = [];
+    failed?.sources.forEach((source, block) => {
+      const begin = block * BLOCK_SIZE;
+      const same = failed.data.subarray(begin, begin + BLOCK_SIZE).equals(good.subarray(begin, begin + BLOCK_SIZE));
+      if (!same && source !== undefined && !culprits.some((c) => samePeer(c, source))) {
+        culprits.push(source);
+      }
+    });
+    return culprits;
   }
 
   /**
@@ -204,12 +345,16 @@ export class PieceWorkQueue {
 
   /**
    * One worker gives up an in-flight piece (failed or abandoned). It goes to
-   * the back of the queue unless another worker still holds it.
+   * the back of the queue unless another worker still holds it. `blocks` is
+   * what the worker received, for the next one to continue from.
    */
-  requeue(task: PieceTask): void {
+  requeue(task: PieceTask, blocks?: PieceBlocks): void {
     const entry = this.inFlight.get(task.index);
     if (!entry) {
       return; // not in flight: already complete, requeued, or never taken
+    }
+    if (blocks && !entry.verified && !this.finished && blocks.sources.some((source) => source !== undefined)) {
+      this.keepBlocks(task.index, blocks);
     }
     entry.holders -= 1;
     if (entry.holders === 0) {
@@ -232,6 +377,11 @@ export class PieceWorkQueue {
       return false;
     }
     entry.verified = true;
+    const partial = this.partials.get(task.index);
+    if (partial) {
+      this.partials.delete(task.index);
+      this.partialBytes -= partial.data.length;
+    }
     if (entry.holders > 1) {
       this.notify();
     }
@@ -278,6 +428,15 @@ export class PieceWorkQueue {
     }
     this.finished = true;
     this.pending.length = 0;
+    this.partials.clear();
+    this.suspects.clear();
     this.notify();
+  }
+}
+
+function shuffle(items: unknown[], random: () => number): void {
+  for (let i = items.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
   }
 }

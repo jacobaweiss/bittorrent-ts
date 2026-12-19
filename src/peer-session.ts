@@ -6,7 +6,7 @@ import {
   parsePex,
   UT_PEX_ID,
 } from './extension';
-import { FramedMessage, Message, MessageId, parsePiece } from './message';
+import { FramedMessage, Message, MessageId, parseHave, parsePiece } from './message';
 import { PeerConnection } from './peer';
 import {
   BLOCK_SIZE,
@@ -15,9 +15,10 @@ import {
   PieceAvailability,
   PieceTask,
   PieceWorkQueue,
+  samePeer,
   verifyPiece,
 } from './piece-queue';
-import { isLoopbackIp, PeerAddress } from './tracker';
+import { formatPeer, isLoopbackIp, PeerAddress } from './tracker';
 import { CLIENT_VERSION } from './version';
 
 /** Most `Request` messages in flight per peer (1 MiB of blocks). */
@@ -32,7 +33,7 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_UNCHOKE_TIMEOUT_MS = 60_000;
 /** Disconnect a peer that has had nothing we need for this long. */
 export const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
-/** Disconnect a peer after this many pieces from it fail SHA-1 verification. */
+/** Disconnect and ban a peer after it corrupted this many pieces. */
 export const MAX_HASH_FAILURES_PER_PEER = 3;
 
 /** The peer sent too many corrupt pieces; it should not be retried. */
@@ -62,6 +63,11 @@ export interface PeerSessionContext {
   idleTimeoutMs?: number;
   /** Hands off a verified piece; resolves once it is safely stored. */
   onPiece: (task: PieceTask, data: Buffer) => Promise<void>;
+  /**
+   * `source` sent bad data in a piece. Returns how many times it has now done
+   * so. If that reaches `MAX_HASH_FAILURES_PER_PEER`, the callee bans it.
+   */
+  onCorrupt: (source: PeerAddress) => number;
   /** Receives addresses from peer exchange. Without it, PEX is not offered. */
   onPexPeers?: (peers: PeerAddress[]) => void;
   /** Port we accept connections on, told to peers that support extensions. */
@@ -80,7 +86,9 @@ interface HeldPiece {
   task: PieceTask;
   data: Buffer;
   blocks: Uint8Array;
-  /** First block not requested yet. */
+  /** Which peer sent each received block; other peers' blocks were there when we took the piece. */
+  sources: Array<PeerAddress | undefined>;
+  /** First block not requested or received yet. */
   nextBlock: number;
   receivedCount: number;
   /** Taken in end-game while another worker also holds it. */
@@ -91,7 +99,7 @@ interface HeldPiece {
  * Downloads from one connected peer until the queue finishes, then closes the
  * connection and returns. Rejects if the peer fails (connection error,
  * timeout, too many corrupt pieces) or has nothing we need; every piece it was
- * still downloading goes back to the queue first.
+ * still downloading goes back to the queue first, with the blocks received.
  */
 export async function runPeerSession(conn: PeerConnection, label: string, ctx: PeerSessionContext): Promise<void> {
   await new PeerSession(conn, label, ctx).run();
@@ -127,7 +135,8 @@ class PeerSession {
   private notInterestedSince = Date.now();
   /** Something changed that could give this peer work (or take it away). */
   private workChanged = true;
-  private hashFailures = 0;
+  /** The pieces we have told the queue this peer has. */
+  private readonly counted: Uint8Array;
   private lastPexAt = -Infinity;
   private warnedMalformed = false;
 
@@ -147,6 +156,7 @@ class PeerSession {
     if (!Number.isInteger(this.maxDepth) || this.maxDepth < 1) {
       throw new RangeError(`Invalid pipelineDepth: ${this.maxDepth}`);
     }
+    this.counted = new Uint8Array(this.queue.total);
     this.availability = { hasPiece: (i) => conn.bitfield.hasPiece(i) };
   }
 
@@ -178,6 +188,7 @@ class PeerSession {
     } finally {
       unsubscribe();
       this.releaseAll();
+      this.counted.forEach((has, index) => has && this.queue.countPeer(index, -1));
       await this.conn.close();
       await Promise.all(this.writes);
     }
@@ -296,8 +307,8 @@ class PeerSession {
       }
       const block = piece.nextBlock;
       const begin = block * BLOCK_SIZE;
-      piece.nextBlock += 1;
       piece.blocks[block] = BlockState.Requested;
+      advance(piece);
       if (this.outstanding.size === 0) {
         this.oldestSince = Date.now();
       }
@@ -331,14 +342,15 @@ class PeerSession {
       this.workChanged = false; // don't search again until something changes
       return undefined;
     }
-    const piece: HeldPiece = {
-      task,
-      data: Buffer.alloc(task.length),
-      blocks: new Uint8Array(blockCount(task.length)),
-      nextBlock: 0,
-      receivedCount: 0,
-      duplicate,
-    };
+    const count = blockCount(task.length);
+    const {
+      data = Buffer.alloc(task.length),
+      sources = new Array<PeerAddress | undefined>(count).fill(undefined),
+    } = this.queue.takeBlocks(task.index, this.conn.address) ?? {};
+    const blocks = Uint8Array.from(sources, (source) => (source ? BlockState.Received : BlockState.Missing));
+    const receivedCount = blocks.filter((state) => state === BlockState.Received).length;
+    const piece: HeldPiece = { task, data, blocks, sources, nextBlock: 0, receivedCount, duplicate };
+    advance(piece);
     this.held.set(task.index, piece);
     return piece;
   }
@@ -377,7 +389,7 @@ class PeerSession {
     const pieces = [...this.held.values()];
     this.held.clear();
     this.outstanding.clear();
-    pieces.forEach((piece) => this.queue.requeue(piece.task));
+    pieces.forEach(({ task, data, sources }) => this.queue.requeue(task, { data, sources }));
   }
 
   // --- Receiving ---------------------------------------------------------------
@@ -397,7 +409,11 @@ class PeerSession {
         this.workChanged = true;
         break;
       case MessageId.Have:
+        this.countPiece(parseHave(msg));
+        this.workChanged = true;
+        break;
       case MessageId.Bitfield:
+        this.counted.forEach((_, index) => this.countPiece(index));
         this.workChanged = true;
         break;
       case MessageId.Piece:
@@ -409,6 +425,15 @@ class PeerSession {
       default:
         // Request and Cancel (we never upload, and never unchoke anyone), Port, unknown ids.
         break;
+    }
+  }
+
+  /** Keeps the queue's count of who has this piece up to date. */
+  private countPiece(index: number): void {
+    const has = this.conn.bitfield.hasPiece(index) ? 1 : 0;
+    if (this.counted[index] !== has) {
+      this.counted[index] = has;
+      this.queue.countPeer(index, has ? 1 : -1);
     }
   }
 
@@ -429,6 +454,7 @@ class PeerSession {
     }
     bytes.copy(piece.data, begin);
     piece.blocks[block] = BlockState.Received;
+    piece.sources[block] = this.conn.address;
     piece.receivedCount += 1;
     this.removeOutstanding(blockKey(index, block));
     this.arrivals.push(Date.now());
@@ -440,22 +466,37 @@ class PeerSession {
     }
   }
 
-  private finishPiece({ task, data }: HeldPiece): void {
+  private finishPiece({ task, data, sources }: HeldPiece): void {
     this.held.delete(task.index);
     this.workChanged = true; // there may be room for another piece now
     if (!verifyPiece(data, task)) {
+      const { address } = this.conn;
+      if (sources.some((source) => source !== undefined && !samePeer(source, address))) {
+        this.queue.markSuspect(task.index, { data, sources });
+        this.queue.requeue(task);
+        this.ctx.log?.(
+          `Piece ${task.index} failed SHA-1 verification; its blocks came from several peers, so it will be downloaded again from one`,
+        );
+        return;
+      }
       this.queue.requeue(task);
-      this.hashFailures += 1;
+      const failures = this.ctx.onCorrupt(address);
       this.ctx.log?.(
-        `Piece ${task.index} from ${this.label} failed SHA-1 verification (${this.hashFailures}/${MAX_HASH_FAILURES_PER_PEER})`,
+        `Piece ${task.index} from ${this.label} failed SHA-1 verification (${failures}/${MAX_HASH_FAILURES_PER_PEER})`,
       );
-      if (this.hashFailures >= MAX_HASH_FAILURES_PER_PEER) {
-        throw new CorruptPeerError(`Peer ${this.label} sent ${this.hashFailures} corrupt pieces`);
+      if (failures >= MAX_HASH_FAILURES_PER_PEER) {
+        throw new CorruptPeerError(`Peer ${this.label} sent ${failures} corrupt pieces`);
       }
       return;
     }
     if (!this.queue.claimVerified(task)) {
       return; // another worker's copy was first
+    }
+    for (const culprit of this.queue.findCulprits(task.index, data)) {
+      const failures = this.ctx.onCorrupt(culprit);
+      this.ctx.log?.(
+        `Bad data in the earlier copy of piece ${task.index} came from ${formatPeer(culprit)} (${failures}/${MAX_HASH_FAILURES_PER_PEER})`,
+      );
     }
     // Keep the pipeline moving while the piece is stored.
     const write: Promise<void> = this.ctx
@@ -515,6 +556,13 @@ class PeerSession {
         );
       }
     }
+  }
+}
+
+/** Moves `nextBlock` on to the next missing block. */
+function advance(piece: HeldPiece): void {
+  while (piece.nextBlock < piece.blocks.length && piece.blocks[piece.nextBlock] !== BlockState.Missing) {
+    piece.nextBlock += 1;
   }
 }
 
