@@ -19,6 +19,7 @@ import { fetchMetadata } from './metadata';
 import { PeerListener } from './peer-listener';
 import { PeerPool, PeerPoolOptions } from './peer-pool';
 import { PART_SUFFIX } from './piece-writer';
+import { PortMapper, PortMapperOptions } from './port-mapper';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 
@@ -68,12 +69,18 @@ export interface ClientOptions {
   /** Accept connections from peers. Default `false`. */
   listen?: boolean | { host?: string };
   /**
+   * With `listen`, ask the router to forward the port (PCP, NAT-PMP, or UPnP),
+   * so that peers outside the local network can connect. These use UDP, so
+   * `udp: false` turns them off too. Default `false`.
+   */
+  mapPort?: boolean | Omit<PortMapperOptions, 'port' | 'log' | 'onMapped'>;
+  /**
    * Also find peers through the DHT (never for a private torrent). Default
    * `false`. `bootstrap` lists `host:port` of nodes to start from.
    */
   dht?: boolean | { bootstrap?: readonly string[] };
   /**
-   * `false` sends no UDP traffic at all: no DHT, and no `udp://` trackers.
+   * `false` sends no UDP traffic at all: no DHT, no `udp://` trackers, and no `mapPort`.
    * Default `true`.
    */
   udp?: boolean;
@@ -300,9 +307,24 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const trackerPeers = new PeerPool();
 
   let announcer: Announcer | undefined;
+  const portMapper =
+    listener && udp && options.mapPort
+      ? new PortMapper({
+          ...(typeof options.mapPort === 'object' && options.mapPort),
+          port: listener.port,
+          log,
+          onMapped: (externalPort) => {
+            if (listener.publicPort !== externalPort) {
+              listener.publicPort = externalPort;
+              announcer?.requestMorePeers(); // correct the port we announced at the start
+            }
+          },
+        })
+      : undefined;
   let completed = false;
   let tick: NodeJS.Timeout | undefined;
   try {
+    portMapper?.start();
     /** Why the trackers gave us nothing to start with. The DHT or incoming peers may still save the download. */
     let trackerError: Error | undefined;
     let trackerAnswered = false;
@@ -315,7 +337,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         ...(source.announceList !== undefined && { announceList: source.announceList }),
       };
       announcer = new Announcer(trackerTorrent, peerId, {
-        port,
+        port: () => listener?.publicPort ?? port,
         udp,
         stats: () => ({
           uploaded: uploadedBytes,
@@ -468,7 +490,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     // A torrent that was complete from the start isn't a completed download (BEP 3).
     // After seeding, the trackers have already heard `completed`.
     const event = completed && !seed && newBytes() > 0 ? 'completed' : 'stopped';
-    await Promise.all([announcer?.stop(event), dht?.stop(), listener?.close(), output?.writer.abort()]);
+    await Promise.all([announcer?.stop(event), dht?.stop(), listener?.close(), portMapper?.stop(), output?.writer.abort()]);
     if (output?.writer.isPartialKept) {
       emit({ type: 'kept', path: output.writer.writePath });
     }

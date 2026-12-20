@@ -7,6 +7,7 @@ import { decode, encode } from '../src/bencode';
 import { ClientEvent, downloadFromTorrentFile, resolveOutputPath, safeFileName } from '../src/client';
 import { startMockDhtNode } from './helpers/mock-dht';
 import { MockPeer } from './helpers/mock-peer';
+import { pcpReply, startMockNatPmpRouter } from './helpers/mock-router';
 import { startMockUdpTracker } from './helpers/mock-udp-tracker';
 import { compactPeers, makeTorrentFile, MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
 
@@ -220,6 +221,26 @@ describe('downloadFromTorrentFile with the DHT and incoming peers', () => {
     const { dht } = await setup((await tracker({ respond: () => 'hang' })).announceUrl);
     await run({ dht });
     expect(await saved()).toBe(true);
+  });
+
+  it('tells trackers the port the router forwards, and removes the mapping at the end', async () => {
+    const router = await startMockNatPmpRouter((r) => [pcpReply(r, { externalPort: 7123 })]);
+    cleanups.push(router.close);
+    const mapPort = { gateway: { host: '127.0.0.1', port: router.port }, ssdp: false } as const;
+    // The seed is announced only once the router has answered.
+    const seedAddress: Array<{ ip: string; port: number }> = [];
+    const t = await tracker({ interval: 1, respond: () => (router.requests.length > 0 ? undefined : { interval: 1, peers: Buffer.alloc(0) }) }, seedAddress);
+    const { seed } = await setup(t.announceUrl);
+    seedAddress.push(seed.address);
+
+    await run({ listen: { host: '127.0.0.1' }, port: 0, mapPort, minAnnounceGapMs: 50 });
+    expect(await saved()).toBe(true);
+    expect(t.requests.at(-1)).toMatch(/&port=7123&.*event=completed/);
+    expect(router.requests.at(-1)?.readUInt32BE(4)).toBe(0);
+
+    const before = router.requests.length;
+    await run({ listen: { host: '127.0.0.1' }, port: 0, mapPort, udp: false, out: 'again.bin' });
+    expect(router.requests).toHaveLength(before); // `udp: false` means no UDP at all
   });
 
   it('starts with the peers of one tracker while another hangs, without the DHT', async () => {

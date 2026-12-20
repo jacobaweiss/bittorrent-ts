@@ -48,7 +48,8 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
 | `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
 | `--no-dht` | DHT on | Don't look for peers in the DHT. UDP trackers are still used. |
-| `--no-udp` | UDP on | Send no UDP traffic at all: no DHT and no UDP trackers. |
+| `--no-udp` | UDP on | Send no UDP traffic at all: no DHT, no UDP trackers, and no port mapping. |
+| `--no-port-mapping` | on | Don't ask the router to forward the port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
 | `--dht-bootstrap <host:port>` | well-known routers | DHT node to start from. Can be repeated. |
 | `--no-keep` | kept | Delete the partial download when it's interrupted or fails, instead of keeping it to be resumed. |
 | `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
@@ -207,7 +208,9 @@ Peer failures are normal in a real swarm. Many peers are unreachable or slow, an
 
 The client listens on `--port` (6881 by default). Many peers are behind a router that blocks incoming connections, and those can only send you data if they can connect to you.
 
-If you're behind a router too, forward that TCP port to your computer in the router's settings (often called "port forwarding"), and allow it in your firewall. The client doesn't do this for you (no UPnP or NAT-PMP). Without it, downloads still work through the peers you can connect to.
+If you're behind a router too, the client asks it to forward that TCP port to your computer, first with PCP or NAT-PMP, then with UPnP. With `-v` it says whether that worked. The router may pick a different port on its side, which is then the one reported to trackers and peers. The forwarding is asked for an hour at a time, renewed while the client runs, and removed when it exits. After a crash it ends by itself within the hour, except on routers that only allow permanent forwarding. Use `--no-port-mapping` to leave the router alone.
+
+If the router doesn't support this or refuses, forward the port by hand in its settings (often called "port forwarding"). Either way, your firewall must allow the port. Without it, downloads still work through the peers you can connect to.
 
 ### Stopping a download
 
@@ -309,4 +312,4 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
 - Files finished by an earlier run can't be seeded.
 - The DHT is used over IPv4 only, and the client doesn't announce itself there.
-- No UPnP or NAT-PMP: forward the port yourself to accept peers from outside your network.
+- The router is asked to forward the port for IPv4 only.

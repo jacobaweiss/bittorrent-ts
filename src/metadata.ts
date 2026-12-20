@@ -147,7 +147,7 @@ async function fetchFromPeer(
   if (!conn.supportsExtensions) {
     throw new Error('it does not support the extension protocol');
   }
-  const listenPort = options.incoming?.port;
+  const listenPort = options.incoming?.publicPort;
   const send = (extendedId: number, payload: Buffer): void => {
     conn.sendExtended(extendedId, payload).catch(() => undefined); // a pending read reports it
   };

@@ -154,7 +154,7 @@ it('runs from the command line, without printing escapes from the link', async (
   const seed = await peer({ metadata: { info } });
   const io = captureIO();
   const link = magnet(`${tr(await tracker([seed]))}&dn=Nice%1b%5B31mname`);
-  const code = await main([link, '--no-dht', '-p', '0', '-o', path.join(dir, 'magnet.bin')], io);
+  const code = await main([link, '--no-dht', '--no-port-mapping', '-p', '0', '-o', path.join(dir, 'magnet.bin')], io);
   expect({ code, err: io.err() }).toEqual({ code: 0, err: '' });
   expect(io.out()).toContain('Fetching metadata for Nice[31mname from peers...\n');
   expect(io.out()).toContain('Torrent:   magnet.bin\n');

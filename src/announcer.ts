@@ -26,7 +26,8 @@ export const DEFAULT_FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
 export const DEFAULT_STOP_TIMEOUT_MS = 1_500;
 
 export interface AnnouncerOptions extends TrackerSelection {
-  port?: number;
+  /** The port peers can reach us on. A function is asked before every announce. */
+  port?: number | (() => number);
   /** Current totals reported to trackers. `uploaded` is 0 if left out. */
   stats: () => { downloaded: number; left: number; uploaded?: number };
   /** Receives each tracker's peers as soon as it answers, from the first announce on. */
@@ -79,7 +80,6 @@ export class Announcer {
   private readonly trackers: TrackerState[];
   private readonly controller = new AbortController();
   private stopped = false;
-  private readonly port: number;
   private readonly gapMs: number;
 
   constructor(
@@ -87,7 +87,6 @@ export class Announcer {
     private readonly peerId: Buffer,
     private readonly options: AnnouncerOptions,
   ) {
-    this.port = options.port ?? DEFAULT_PORT;
     this.gapMs = options.minAnnounceGapMs ?? DEFAULT_MIN_ANNOUNCE_GAP_MS;
     const urls = selectTrackerUrls(torrent, options);
     if (urls.length === 0) {
@@ -203,6 +202,11 @@ export class Announcer {
           }).catch(() => undefined),
         ),
     );
+  }
+
+  private get port(): number {
+    const { port = DEFAULT_PORT } = this.options;
+    return typeof port === 'function' ? port() : port;
   }
 
   private announceParams(t: TrackerState): AnnounceOptions {

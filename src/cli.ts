@@ -23,7 +23,9 @@ Options:
                        of the 10 after it is used. 0 picks any free port.
   --no-dht             Don't look for peers in the DHT. UDP trackers are still
                        used; see --no-udp.
-  --no-udp             Send no UDP traffic: no DHT and no UDP trackers
+  --no-udp             Send no UDP traffic: no DHT, no UDP trackers, and no
+                       port mapping
+  --no-port-mapping    Don't ask the router to forward the port to this computer
   --dht-bootstrap <host:port>
                        DHT node to start from instead of the well-known ones
                        (can be repeated)
@@ -51,6 +53,8 @@ export interface CliArgs {
   port: number;
   dht: boolean;
   udp: boolean;
+  /** Ask the router to forward the port. */
+  mapPort: boolean;
   /** Keep the partial download if it doesn't finish. */
   keep: boolean;
   /** `host:port` of DHT nodes to start from; undefined means the well-known ones. */
@@ -78,6 +82,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         'peer-timeout': { type: 'string' },
         'no-dht': { type: 'boolean' },
         'no-udp': { type: 'boolean' },
+        'no-port-mapping': { type: 'boolean' },
         'no-keep': { type: 'boolean' },
         'upload-limit': { type: 'string' },
         seed: { type: 'boolean' },
@@ -138,6 +143,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError('--seed cannot be used with --upload-limit 0, which turns uploading off');
   }
   const udp = values['no-udp'] !== true;
+  const mapPort = udp && values['no-port-mapping'] !== true;
   const keep = values['no-keep'] !== true;
   const dht = udp && values['no-dht'] !== true;
   const dhtBootstrap = values['dht-bootstrap'];
@@ -147,7 +153,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, port, dht, udp, keep, seed };
+    return { help, verbose, port, dht, udp, mapPort, keep, seed };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
@@ -172,6 +178,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     port,
     dht,
     udp,
+    mapPort,
     keep,
     seed,
     torrentPath: source,
@@ -431,6 +438,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       port: args.port,
       listen: true,
       udp: args.udp,
+      mapPort: args.mapPort,
       keepPartial: args.keep,
       seed: args.seed,
       ...(args.uploadLimit !== undefined && { uploadLimit: args.uploadLimit * 1024 }),

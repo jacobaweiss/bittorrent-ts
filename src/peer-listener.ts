@@ -27,6 +27,8 @@ export class PeerListener {
   private readonly waiting: PeerConnection[] = [];
   private pendingHandshakes = 0;
   private numPieces: number | undefined;
+  /** The port peers reach us on from outside, once a router forwards a different one. */
+  publicPort: number;
   private handler: ((conn: PeerConnection) => void) | undefined;
 
   private constructor(
@@ -36,6 +38,7 @@ export class PeerListener {
     private readonly options: PeerListenerOptions,
   ) {
     this.numPieces = options.numPieces;
+    this.publicPort = port;
     server.on('connection', (socket) => void this.accept(socket));
     server.on('error', (err) => options.log?.(`Listening for peers failed: ${err.message}`));
   }

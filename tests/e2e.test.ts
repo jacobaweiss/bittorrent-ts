@@ -9,7 +9,7 @@ import * as fs from 'fs/promises';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
-import { main } from '../src/cli';
+import { CliIO, main } from '../src/cli';
 import { PART_SUFFIX } from '../src/piece-writer';
 import { PeerAddress, percentEncodeBuffer } from '../src/tracker';
 import { captureIO } from './helpers/io';
@@ -56,6 +56,11 @@ interface RunResult {
   code: number | null;
   stdout: string;
   stderr: string;
+}
+
+/** Runs the CLI here. Like `runCli`, it must never change the settings of a real router. */
+function runInProcess(args: string[], io: CliIO): Promise<number> {
+  return main(['--no-port-mapping', ...args], io);
 }
 
 describe('end-to-end', () => {
@@ -136,7 +141,7 @@ describe('end-to-end', () => {
 
   /** Runs the CLI as a separate Node process (TypeScript via ts-node). */
   function runCli(args: string[]): { child: ChildProcess; result: Promise<RunResult>; output: () => string } {
-    const child = spawn(process.execPath, ['-r', TS_NODE_REGISTER, CLI_ENTRY, ...args], {
+    const child = spawn(process.execPath, ['-r', TS_NODE_REGISTER, CLI_ENTRY, '--no-port-mapping', ...args], {
       cwd: dir,
       env: { ...process.env, TS_NODE_PROJECT: path.join(REPO_ROOT, 'tsconfig.json') },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -175,7 +180,7 @@ describe('end-to-end', () => {
     const io = captureIO();
 
     const port = await freePort();
-    const code = await main(['--no-dht', torrentPath, '-o', `${dir}/downloads/`, '-p', String(port)], io);
+    const code = await runInProcess(['--no-dht', torrentPath, '-o', `${dir}/downloads/`, '-p', String(port)], io);
 
     expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
     const outputPath = path.join(dir, 'downloads', TORRENT_NAME);
@@ -208,7 +213,7 @@ describe('end-to-end', () => {
     ]);
     const io = captureIO();
 
-    const code = await main(['--no-dht', torrentPath, '-o', path.join(dir, 'downloads')], io);
+    const code = await runInProcess(['--no-dht', torrentPath, '-o', path.join(dir, 'downloads')], io);
 
     expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
     const root = path.join(dir, 'downloads', MULTI_NAME);
@@ -273,7 +278,7 @@ describe('end-to-end', () => {
     );
     const io = captureIO();
 
-    const code = await main(['--no-dht', torrentPath], io);
+    const code = await runInProcess(['--no-dht', torrentPath], io);
 
     expect(code).toBe(1);
     expect(io.err()).toMatch(/^Error: Could not load torrent file .*Unsafe file path "\.\.\/\.\.\/evil\.sh"/);
@@ -340,7 +345,7 @@ describe('end-to-end', () => {
     const before = tracker.requests.length;
     tracker.peers.splice(0, Infinity, fresh.address);
     const io = captureIO();
-    expect(await main(['--no-dht', '-p', '0', '-o', path.join(dir, TORRENT_NAME), torrentPath], io)).toBe(0);
+    expect(await runInProcess(['--no-dht', '-p', '0', '-o', path.join(dir, TORRENT_NAME), torrentPath], io)).toBe(0);
 
     expect(io.out()).toContain(`Resuming: ${saved.length} of 4 pieces already downloaded`);
     expect([...new Set(fresh.stats.requested.map(([index]) => index))].sort()).toEqual([0, 1, 2, 3].filter((i) => !saved.includes(i)));
@@ -359,7 +364,7 @@ describe('end-to-end', () => {
     tracker.peers.splice(0, Infinity, { ip: '127.0.0.1', port });
 
     const io = captureIO();
-    expect(await main(['--no-dht', '-p', '0', '-o', path.join(dir, 'copy.bin'), torrentPath], io)).toBe(0);
+    expect(await runInProcess(['--no-dht', '-p', '0', '-o', path.join(dir, 'copy.bin'), torrentPath], io)).toBe(0);
     expect((await fs.readFile(path.join(dir, 'copy.bin'))).equals(payload)).toBe(true);
 
     child.kill('SIGINT');
@@ -403,7 +408,7 @@ describe('end-to-end', () => {
     const { torrentPath } = await setupSwarm([{}]);
     const node = await startMockDhtNode();
     cleanups.push(node.close);
-    const code = await main(
+    const code = await runInProcess(
       [torrentPath, '--no-dht', '--dht-bootstrap', `127.0.0.1:${node.port}`, '-p', '0', '-o', path.join(dir, 'x')],
       captureIO(),
     );
@@ -441,7 +446,7 @@ describe('end-to-end', () => {
     const { torrentPath } = await setupSwarm([], { failureReason: 'torrent not registered' });
     const io = captureIO();
 
-    const code = await main(['--no-dht', torrentPath], io);
+    const code = await runInProcess(['--no-dht', torrentPath], io);
 
     expect(code).toBe(1);
     expect(io.err()).toMatch(/^Error: All trackers failed:[\s\S]*torrent not registered/);
@@ -451,7 +456,7 @@ describe('end-to-end', () => {
   it('reports when every peer fails and exits 1', async () => {
     const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);
     const io = captureIO();
-    const code = await main(['--no-dht', '--no-keep', torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
+    const code = await runInProcess(['--no-dht', '--no-keep', torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
     expect(code).toBe(1);
     expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining \(no peer connected for 1 s\)/);
     expect(await exists(path.join(dir, 'out.bin' + PART_SUFFIX))).toBe(false);

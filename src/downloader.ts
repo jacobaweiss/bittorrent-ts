@@ -157,7 +157,8 @@ export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {
 
 /** Where incoming connections come from: a `PeerListener`. */
 export interface IncomingPeers {
-  readonly port: number;
+  /** The port to tell peers about. */
+  readonly publicPort: number;
   setHandler(handler: (conn: PeerConnection) => void): void;
 }
 
@@ -309,7 +310,6 @@ export async function downloadTorrent(
         options.log?.(`Peer exchange returned ${found.length} peer${found.length === 1 ? '' : 's'} (${added} new or retried)`);
       },
     }),
-    ...(options.incoming !== undefined && { listenPort: options.incoming.port }),
     ...(options.pipelineDepth !== undefined && { pipelineDepth: options.pipelineDepth }),
     ...(options.requestTimeoutMs !== undefined && { requestTimeoutMs: options.requestTimeoutMs }),
     ...(options.unchokeTimeoutMs !== undefined && { unchokeTimeoutMs: options.unchokeTimeoutMs }),
@@ -394,6 +394,7 @@ export async function downloadTorrent(
         let delivered = 0;
         const peerCtx: PeerSessionContext = {
           ...ctx,
+          ...(options.incoming !== undefined && { listenPort: options.incoming.publicPort }),
           onPiece: async (task, data) => {
             await onPiece(task, data);
             delivered += 1;
