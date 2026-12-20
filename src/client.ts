@@ -299,6 +299,8 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           }
         },
         wantMorePeers,
+        // A magnet link's torrent may be private until its metadata says otherwise.
+        announcePort: () => (torrent && !torrent.isPrivate ? listener?.publicPort : undefined),
         log,
       })
     : undefined;
@@ -316,6 +318,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           onMapped: (externalPort) => {
             if (listener.publicPort !== externalPort) {
               listener.publicPort = externalPort;
+              dht?.announceNow();
               announcer?.requestMorePeers(); // correct the port we announced at the start
             }
           },
@@ -417,6 +420,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         pool.add(trackerPeers.addresses());
       } else {
         pool.add(known.addresses());
+        dht?.announceNow();
       }
       listener?.setNumPieces(torrent.pieceHashes.length);
       outputPath = await chooseOutput(torrent);

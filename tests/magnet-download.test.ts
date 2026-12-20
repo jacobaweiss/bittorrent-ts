@@ -105,6 +105,8 @@ it('turns off the DHT and peer exchange once the metadata says the torrent is pr
   let connectionsAtMetadata = -1;
   await run(magnet(tr(t), of.infoHash), {
     dht,
+    listen: { host: '127.0.0.1' },
+    port: 0,
     onEvent: (e) => {
       if (e.type === 'metadata') {
         expect(e.torrent.isPrivate).toBe(true);
@@ -115,6 +117,7 @@ it('turns off the DHT and peer exchange once the metadata says the torrent is pr
   });
   expect(await saved()).toBe(true);
   expect(node.queries).toHaveLength(queriesAtMetadata);
+  expect(node.queries.map((q) => String(q['q']))).not.toContain('announce_peer');
   expect(unlisted.stats.connections).toBe(connectionsAtMetadata);
   expect(unlisted.stats.blocksServed).toBe(0);
   // The first connection asked for metadata; the one for the download offers no extension.

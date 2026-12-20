@@ -1,4 +1,5 @@
 import * as dgram from 'dgram';
+import * as os from 'os';
 import { encode } from '../src/bencode';
 import { DhtClient, DhtPeerFinder, MAX_LOOKUP_PEERS, MAX_LOOKUP_QUERIES, parseHostPort } from '../src/dht';
 import { PeerAddress } from '../src/tracker';
@@ -203,6 +204,99 @@ describe('DhtPeerFinder', () => {
     hurried.start();
     await hurried.stop();
     expect(logs).toHaveLength(1);
+  });
+});
+
+/** Queries of one kind that a node received. */
+const received = (target: MockDhtNode, method: string) => target.queries.filter((q) => String(q['q']) === method).map((q) => q['a']);
+
+describe('announcing', () => {
+  it('announces to the closest nodes with the token each gave, and to no others', async () => {
+    const reply = (query: Record<string, any>, r: object) => [encode({ t: query['t'], y: 'r', r })];
+    const tokenNode = (id: Buffer, token?: string) => node({ id, respond: (q) => reply(q, { id, ...(token && { token }) }) });
+    const near = await Promise.all(Array.from({ length: 8 }, (_, i) => tokenNode(idAt(4, i + 1), `token-${i}`)));
+    const far = await tokenNode(idAt(1, 1), 'far');
+    const bootstrap = await node({ id: idAt(0, 4), nodes: [...near, far] });
+    const dht = await client([bootstrap]);
+    expect(await dht.announce(INFO_HASH, 7000)).toBe(0); // no tokens yet
+
+    await lookup(dht);
+    expect(await dht.announce(INFO_HASH, 7000)).toBe(8);
+    near.forEach((n, i) => {
+      const [args, ...more] = received(n, 'announce_peer');
+      expect(args).toMatchObject({ info_hash: INFO_HASH, port: 7000, implied_port: 0 });
+      expect(String(args.token)).toBe(`token-${i}`);
+      expect(more).toEqual([]);
+    });
+    expect(received(far, 'announce_peer')).toEqual([]);
+    expect(near[0]?.queries.at(-1)?.['ro']).toBe(1);
+  });
+
+  it('announces once the port may be told, and again when that is due', async () => {
+    const only = await node();
+    const logs: string[] = [];
+    let port: number | undefined;
+    const finder = new DhtPeerFinder(INFO_HASH, {
+      bootstrap: [`127.0.0.1:${only.port}`],
+      queryTimeoutMs: 100,
+      minGapMs: 20,
+      intervalMs: 20,
+      announceIntervalMs: 60,
+      onPeers: () => undefined,
+      wantMorePeers: () => false,
+      announcePort: () => port,
+      log: (m) => logs.push(m),
+    });
+    cleanups.push(() => finder.stop());
+    finder.start();
+    await waitFor(() => logs.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(received(only, 'announce_peer')).toEqual([]);
+
+    port = 7001;
+    finder.announceNow();
+    await waitFor(() => received(only, 'announce_peer').length >= 2);
+    expect(received(only, 'announce_peer')[0]).toMatchObject({ port: 7001 });
+    expect(logs).toContain('Announced port 7001 to 1 DHT node');
+  });
+});
+
+const hasIPv6 = Object.values(os.networkInterfaces()).some((list) => list?.some(({ address }) => address === '::1'));
+
+(hasIPv6 ? describe : describe.skip)('the IPv6 DHT', () => {
+  const PEER_6 = { ip: '2001:db8::1', port: 6881 };
+  const compact6 = Buffer.concat([Buffer.from('20010db8000000000000000000000001', 'hex'), Buffer.from([0x1a, 0xe1])]);
+
+  it('walks to the closest IPv6 node, and announces there', async () => {
+    const closest = await node({ ipv6: true, id: idAt(8, 1), values: [compact6] });
+    const bootstrap = await node({ ipv6: true, id: idAt(0, 4), nodes: [closest] });
+    const dht = await DhtClient.open({ bootstrap: [`[0:0::1]:${bootstrap.port}`, '127.0.0.1:1'], queryTimeoutMs: 200 }, 6);
+    cleanups.push(() => dht.close());
+
+    expect((await lookup(dht)).found).toEqual([PEER_6]);
+    expect(String(received(closest, 'get_peers')[0].want)).toBe('n6');
+    expect(await dht.announce(INFO_HASH, 7000)).toBe(2);
+    expect(received(closest, 'announce_peer')[0]).toMatchObject({ port: 7000 });
+  });
+
+  it('is searched along with the IPv4 one, and each peer is passed on once', async () => {
+    const v4 = await node({ values: [compactPeers([PEER_A]), compact6] });
+    const v6 = await node({ ipv6: true, values: [compact6] });
+    const found: PeerAddress[] = [];
+    const logs: string[] = [];
+    const finder = new DhtPeerFinder(INFO_HASH, {
+      bootstrap: [`127.0.0.1:${v4.port}`, `[::1]:${v6.port}`],
+      queryTimeoutMs: 200,
+      onPeers: (peers) => found.push(...peers),
+      wantMorePeers: () => true,
+      log: (m) => logs.push(m),
+    });
+    cleanups.push(() => finder.stop());
+    finder.start();
+    await waitFor(() => logs.length > 0);
+    expect(found).toHaveLength(2);
+    expect(found).toEqual(expect.arrayContaining([PEER_A, PEER_6]));
+    expect(logs[0]).toMatch(/^DHT lookup found 2 peers/);
   });
 });
 

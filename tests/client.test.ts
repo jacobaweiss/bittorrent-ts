@@ -331,6 +331,30 @@ describe('downloadFromTorrentFile with the DHT and incoming peers', () => {
     await expect(seed.dial(announced, torrent)).resolves.toBeUndefined();
   });
 
+  it('lists itself in the DHT only while it accepts connections', async () => {
+    const announced = (node: { queries: Array<Record<string, any>> }) =>
+      node.queries.filter((q) => String(q['q']) === 'announce_peer').map((q) => q['a']);
+    const { node, dht, seed, torrent } = await setup((await tracker({})).announceUrl);
+    const logs: string[] = [];
+    const done = run({
+      dht: { bootstrap: [...dht.bootstrap] },
+      listen: { host: '127.0.0.1' },
+      port: 0,
+      seed: true,
+      signal: AbortSignal.timeout(1500),
+      onEvent: (e: ClientEvent) => e.type === 'log' && logs.push(e.message),
+    });
+    await waitFor(() => announced(node).length > 0);
+    const { port } = announced(node)[0];
+    expect(logs).toContain(`Listening for peers on port ${port}`);
+    await seed.dial(port, torrent);
+    await done;
+
+    const before = announced(node).length;
+    await run({ dht, out: 'again.bin' });
+    expect(announced(node)).toHaveLength(before);
+  });
+
   it('still fails at once when no tracker, DHT, or incoming peer can help', async () => {
     await setup((await tracker({})).announceUrl);
     await expect(run()).rejects.toThrow('Tracker returned no peers');

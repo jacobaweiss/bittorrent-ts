@@ -179,7 +179,7 @@ Other peers find you more easily if they can [connect to you](#letting-peers-con
 Peers come from four places:
 
 - **Trackers.** See below.
-- **The DHT** (BEP 5), a network of peers that works without a tracker. The client only reads from it (BEP 43): it answers no queries and doesn't announce itself. It searches at the start, then again while fewer than 5 peers are connected, after 1, 2, 4, and then every 5 minutes. If every tracker is down, or the torrent has none, the DHT alone is enough. DHT nodes listed in the `.torrent` file are used too.
+- **The DHT** (BEP 5), a network of peers that works without a tracker. The IPv4 and the IPv6 network (BEP 32) are both searched. The client answers no queries from others (BEP 43). If it accepts connections, it announces its port there after every search, and at least every 15 to 20 minutes, so that peers can find it. For a magnet link this starts only once the metadata shows that the torrent isn't private. It searches at the start, then again while fewer than 5 peers are connected, after 1, 2, 4, and then every 5 minutes. If every tracker is down, or the torrent has none, the DHT alone is enough. DHT nodes listed in the `.torrent` file are used too.
 - **Peer exchange** (BEP 11). Connected peers tell the client about others, at most once a minute each.
 - **Peers that connect to you.** See [Letting peers connect to you](#letting-peers-connect-to-you).
 
@@ -311,5 +311,5 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - BitTorrent v2 and hybrid torrents are rejected.
 - For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
 - Files finished by an earlier run can't be seeded.
-- The DHT is used over IPv4 only, and the client doesn't announce itself there.
+- The client doesn't answer DHT queries from other nodes.
 - The router is asked to forward the port for IPv4 only.

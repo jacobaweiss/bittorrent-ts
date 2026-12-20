@@ -1,16 +1,17 @@
 import * as crypto from 'crypto';
 import * as dgram from 'dgram';
 import { Resolver } from 'dns/promises';
-import { isIPv4 } from 'net';
+import { isIPv4, isIPv6 } from 'net';
 import { asBuffer, asDict, BencodeDict, decode, encode } from './bencode';
-import { isConnectablePeer, isLoopbackIp, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
+import { isConnectablePeer, isLoopbackIp, normalizePeerIp, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
 
 /**
- * Read-only DHT client (BEP 5, BEP 43): finds peers for a torrent by walking
- * the DHT toward its info hash. It marks every query `ro: 1` and answers none,
- * so other nodes don't add it to their routing tables.
+ * DHT client (BEP 5): finds peers for a torrent by walking the DHT toward its
+ * info hash, and lists us there as a peer. It's a read-only node (BEP 43): it
+ * marks every query `ro: 1` and answers none, so other nodes don't add it to
+ * their routing tables.
  *
- * IPv4 nodes only. Peers may still be IPv6, if a node returns any.
+ * The IPv4 and IPv6 DHTs are separate networks (BEP 32), with one client each.
  */
 
 export const DEFAULT_DHT_BOOTSTRAP: readonly string[] = [
@@ -31,7 +32,17 @@ export const MAX_LOOKUP_PEERS = 1_000;
 const MAX_PER_RESPONSE = 100;
 
 const NODE_ID_LENGTH = 20;
-const COMPACT_NODE_LENGTH = NODE_ID_LENGTH + 6;
+/** Nodes accept a token for 10 minutes (BEP 5). Stop using one a little earlier. */
+const TOKEN_LIFETIME_MS = 9 * 60_000;
+/** Longer tokens than any real node sends aren't kept. */
+const MAX_TOKEN_LENGTH = 128;
+
+/** What differs between the two networks (BEP 32). */
+const FAMILIES = {
+  4: { socket: 'udp4', nodes: 'nodes', want: 'n4', addressLength: 6, isIP: isIPv4, parse: parseCompactPeers },
+  6: { socket: 'udp6', nodes: 'nodes6', want: 'n6', addressLength: 18, isIP: isIPv6, parse: parseCompactPeers6 },
+} as const;
+export type DhtFamily = keyof typeof FAMILIES;
 
 interface PendingQuery {
   address: string;
@@ -44,7 +55,17 @@ interface LookupNode {
   port: number;
   /** Unknown for bootstrap nodes until they answer. */
   id?: Buffer;
+  token?: Buffer;
   state: 'new' | 'querying' | 'answered' | 'failed';
+}
+
+/** A node that answered a lookup. */
+interface KnownNode {
+  ip: string;
+  port: number;
+  id: Buffer;
+  /** Must be shown to this node to announce to it. */
+  token?: Buffer;
 }
 
 export interface DhtClientOptions {
@@ -72,15 +93,20 @@ export function parseHostPort(value: string): { host: string; port: number } {
   return { host, port };
 }
 
-/** Decodes a `nodes` string: 26 bytes each, a 20-byte id and a compact IPv4 address. */
-function parseCompactNodes(nodes: Buffer): Array<{ id: Buffer; ip: string; port: number }> {
-  if (nodes.length % COMPACT_NODE_LENGTH !== 0) {
-    throw new Error(`Invalid compact "nodes": byte length ${nodes.length} is not a multiple of ${COMPACT_NODE_LENGTH}`);
+/** Decodes a `nodes` or `nodes6` string: a 20-byte id and a compact address each. */
+function parseCompactNodes(nodes: Buffer, family: DhtFamily): KnownNode[] {
+  const { nodes: name, addressLength, parse, isIP } = FAMILIES[family];
+  const nodeLength = NODE_ID_LENGTH + addressLength;
+  if (nodes.length % nodeLength !== 0) {
+    throw new Error(`Invalid compact "${name}": byte length ${nodes.length} is not a multiple of ${nodeLength}`);
   }
-  const result = [];
-  for (let at = 0; at < nodes.length && result.length < MAX_PER_RESPONSE; at += COMPACT_NODE_LENGTH) {
-    const [address] = parseCompactPeers(nodes.subarray(at + NODE_ID_LENGTH, at + COMPACT_NODE_LENGTH));
-    result.push({ id: Buffer.from(nodes.subarray(at, at + NODE_ID_LENGTH)), ...(address as PeerAddress) });
+  const result: KnownNode[] = [];
+  for (let at = 0; at < nodes.length && result.length < MAX_PER_RESPONSE; at += nodeLength) {
+    const [address] = parse(nodes.subarray(at + NODE_ID_LENGTH, at + nodeLength)) as [PeerAddress];
+    // An IPv6 address can be an IPv4 one in disguise, which the IPv6 socket can't reach.
+    if (isIP(address.ip)) {
+      result.push({ id: Buffer.from(nodes.subarray(at, at + NODE_ID_LENGTH)), ip: address.ip, port: address.port });
+    }
   }
   return result;
 }
@@ -115,7 +141,8 @@ export class DhtClient {
   private readonly nodeId = crypto.randomBytes(NODE_ID_LENGTH);
   private readonly pending = new Map<string, PendingQuery>();
   /** Nodes that answered the last lookup: the next one starts from them. */
-  private knownNodes: Array<{ ip: string; port: number; id: Buffer }> = [];
+  private knownNodes: KnownNode[] = [];
+  private lastLookupAt = -Infinity;
   private nextTransaction = crypto.randomInt(0x10000);
   private closed = false;
   // Not dns.lookup(), which can't be cancelled and would hold up Ctrl+C.
@@ -124,6 +151,7 @@ export class DhtClient {
   private constructor(
     private readonly socket: dgram.Socket,
     private readonly options: DhtClientOptions,
+    private readonly family: DhtFamily,
   ) {
     socket.on('message', (packet, from) => this.handlePacket(packet, from));
     // For example an unreachable network: the affected queries just time out.
@@ -131,16 +159,19 @@ export class DhtClient {
   }
 
   /** Opens the UDP socket on a port chosen by the OS. */
-  static async open(options: DhtClientOptions = {}): Promise<DhtClient> {
-    const socket = dgram.createSocket('udp4');
+  static async open(options: DhtClientOptions = {}, family: DhtFamily = 4): Promise<DhtClient> {
+    const socket = dgram.createSocket({ type: FAMILIES[family].socket, ipv6Only: family === 6 });
     await new Promise<void>((resolve, reject) => {
-      socket.once('error', reject);
+      socket.once('error', (err) => {
+        socket.close();
+        reject(err);
+      });
       socket.bind(0, () => {
-        socket.off('error', reject);
+        socket.removeAllListeners('error');
         resolve();
       });
     });
-    return new DhtClient(socket, options);
+    return new DhtClient(socket, options, family);
   }
 
   /** Closes the socket. Queries in progress end unanswered, and so do lookups. */
@@ -164,6 +195,8 @@ export class DhtClient {
   async lookup(infoHash: Buffer, onPeers: (peers: PeerAddress[]) => void): Promise<LookupResult> {
     const nodes = new Map<string, LookupNode>();
     const seenPeers = new Set<string>();
+    const { nodes: nodesKey, want: family } = FAMILIES[this.family];
+    const want = [family];
     let answered = 0;
     let queries = 0;
 
@@ -198,8 +231,8 @@ export class DhtClient {
       node.state = 'querying';
       // Routers are for joining the DHT, so ask them only for nodes.
       const response = node.id
-        ? await this.query(node, 'get_peers', { info_hash: infoHash, want: ['n4'] })
-        : await this.query(node, 'find_node', { target: infoHash, want: ['n4'] });
+        ? await this.query(node, 'get_peers', { info_hash: infoHash, want })
+        : await this.query(node, 'find_node', { target: infoHash, want });
       if (!response) {
         node.state = 'failed';
         return;
@@ -213,7 +246,11 @@ export class DhtClient {
         const local = isLoopbackIp(node.ip);
         const usable = (address: PeerAddress): boolean =>
           isConnectablePeer(address) && (local || !isLoopbackIp(address.ip));
-        const found = response['nodes'] === undefined ? [] : parseCompactNodes(asBuffer(response['nodes'], 'nodes'));
+        const found = response[nodesKey] === undefined ? [] : parseCompactNodes(asBuffer(response[nodesKey], nodesKey), this.family);
+        const { token } = response;
+        if (Buffer.isBuffer(token) && token.length <= MAX_TOKEN_LENGTH) {
+          node.token = Buffer.from(token);
+        }
         const peers = parseValues(response['values']).filter((peer) => {
           const key = `${peer.ip}|${peer.port}`;
           if (!usable(peer) || seenPeers.has(key) || seenPeers.size >= MAX_LOOKUP_PEERS) {
@@ -256,13 +293,33 @@ export class DhtClient {
     const good = [...nodes.values()].filter((n) => n.state === 'answered');
     if (good.length > 0) {
       this.knownNodes = good
-        .map((n) => ({ ip: n.ip, port: n.port, id: n.id as Buffer }))
+        .map((n) => ({ ip: n.ip, port: n.port, id: n.id as Buffer, ...(n.token && { token: n.token }) }))
         .sort((a, b) => compareDistance(infoHash, a.id, b.id))
         .slice(0, 4 * K);
     } else {
       this.knownNodes = []; // start from the routers again
     }
+    this.lastLookupAt = Date.now();
     return { peers: seenPeers.size, answered };
+  }
+
+  /**
+   * Lists us as a peer, reachable on TCP `port`, with the closest nodes that
+   * answered the last lookup. Returns how many accepted.
+   */
+  async announce(infoHash: Buffer, port: number): Promise<number> {
+    if (Date.now() - this.lastLookupAt > TOKEN_LIFETIME_MS) {
+      return 0;
+    }
+    const accepted = await Promise.all(
+      this.knownNodes
+        .filter((node) => node.token)
+        .slice(0, K)
+        .map((node) =>
+          this.query(node, 'announce_peer', { info_hash: infoHash, port, implied_port: 0, token: node.token as Buffer }),
+        ),
+    );
+    return accepted.filter((response) => response !== undefined).length;
   }
 
   private async resolveBootstrap(): Promise<PeerAddress[]> {
@@ -270,7 +327,13 @@ export class DhtClient {
       (this.options.bootstrap ?? DEFAULT_DHT_BOOTSTRAP).map(async (entry): Promise<PeerAddress[]> => {
         try {
           const { host, port } = parseHostPort(entry);
-          const ip = isIPv4(host) ? host : (await this.resolver.resolve4(host))[0];
+          const { isIP } = FAMILIES[this.family];
+          if (isIPv4(host) || isIPv6(host)) {
+            // The URL parser writes an IPv6 address the way it will look in answers.
+            const ip = isIPv4(host) ? host : new URL(`http://[${host}]`).hostname.slice(1, -1);
+            return isIP(ip) ? [{ ip, port }] : [];
+          }
+          const ip = (await (this.family === 4 ? this.resolver.resolve4(host) : this.resolver.resolve6(host)))[0];
           return ip === undefined ? [] : [{ ip, port }];
         } catch {
           return []; // this one is unavailable; the caller warns if none answers
@@ -285,7 +348,7 @@ export class DhtClient {
     if (this.closed) {
       return Promise.resolve(undefined);
     }
-    // At most ALPHA queries are pending, so a free 2-byte id is always near.
+    // Only a few queries are pending at once, so a free 2-byte id is always near.
     const transaction = Buffer.alloc(2);
     do {
       this.nextTransaction = (this.nextTransaction + 1) % 0x10000;
@@ -311,7 +374,7 @@ export class DhtClient {
     try {
       const message = asDict(decode(packet));
       const query = this.pending.get(asBuffer(message['t']).toString('hex'));
-      if (!query || query.address !== from.address || query.port !== from.port) {
+      if (!query || query.address !== normalizePeerIp(from.address) || query.port !== from.port) {
         return;
       }
       const type = asBuffer(message['y']).toString('latin1');
@@ -326,6 +389,8 @@ export class DhtClient {
   }
 }
 
+/** Nodes forget a peer after about 30 minutes, so announce again well before that. */
+export const DEFAULT_DHT_ANNOUNCE_INTERVAL_MS = 15 * 60_000;
 /** While the download is short of peers, look again after this long, doubling each time. */
 export const DEFAULT_DHT_MIN_GAP_MS = 60_000;
 /** The longest time between lookups while more peers would help. */
@@ -335,13 +400,24 @@ export interface DhtPeerFinderOptions extends DhtClientOptions {
   onPeers: (peers: PeerAddress[]) => void;
   /** Whether more peers would help. Lookups are skipped while this returns `false`. */
   wantMorePeers: () => boolean;
+  /**
+   * The TCP port to announce in the DHT. `undefined` (for now) if we don't
+   * accept connections, or the torrent is or might be private.
+   */
+  announcePort?: () => number | undefined;
+  announceIntervalMs?: number;
   minGapMs?: number;
   intervalMs?: number;
 }
 
-/** Runs DHT lookups for one torrent for the length of a download: one at the start, then more while peers are short. */
+/**
+ * Runs DHT lookups for one torrent for the length of a download: one at the
+ * start, then more while peers are short. Each lookup ends by announcing us,
+ * and one is also run when the announce has to be repeated.
+ */
 export class DhtPeerFinder {
-  private client: DhtClient | undefined;
+  private clients: DhtClient[] | undefined;
+  private lastAnnounceAt = -Infinity;
   private timer: NodeJS.Timeout | undefined;
   private nextAt = 0;
   private lastLookupAt = 0;
@@ -369,12 +445,47 @@ export class DhtPeerFinder {
     }
   }
 
-  /** Ends any lookup and closes the socket. */
+  /** `announcePort` has changed: announce now, unless a lookup is running, which ends with that anyway. */
+  announceNow(): void {
+    if (this.timer && !this.stopped) {
+      void this.announce();
+    }
+  }
+
+  /** Ends any lookup and closes the sockets. */
   async stop(): Promise<void> {
     this.stopped = true;
     clearTimeout(this.timer);
-    await this.client?.close();
+    await this.closeClients();
     await this.running;
+  }
+
+  private async closeClients(): Promise<void> {
+    await Promise.all((this.clients ?? []).map((client) => client.close()));
+  }
+
+  private announceIsDue(): boolean {
+    const interval = this.options.announceIntervalMs ?? DEFAULT_DHT_ANNOUNCE_INTERVAL_MS;
+    return this.options.announcePort?.() !== undefined && Date.now() - this.lastAnnounceAt >= interval;
+  }
+
+  private async announce(): Promise<void> {
+    const port = this.options.announcePort?.();
+    if (port === undefined || !this.clients) {
+      return;
+    }
+    const accepted = (await Promise.all(this.clients.map((client) => client.announce(this.infoHash, port)))).reduce((a, b) => a + b, 0);
+    if (accepted > 0 && !this.stopped) {
+      this.lastAnnounceAt = Date.now();
+      this.options.log?.(`Announced port ${port} to ${accepted} DHT node${accepted === 1 ? '' : 's'}`);
+    }
+  }
+
+  /** IPv6 is an extra: many networks don't have it. */
+  private async openClients(): Promise<DhtClient[]> {
+    const ipv4 = await DhtClient.open(this.options, 4);
+    const ipv6 = await DhtClient.open(this.options, 6).catch(() => undefined);
+    return ipv6 ? [ipv4, ipv6] : [ipv4];
   }
 
   private schedule(at: number): void {
@@ -382,7 +493,7 @@ export class DhtPeerFinder {
     this.nextAt = at;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      if (this.options.wantMorePeers()) {
+      if (this.options.wantMorePeers() || this.announceIsDue()) {
         this.start();
       } else {
         this.gapMs = this.options.minGapMs ?? DEFAULT_DHT_MIN_GAP_MS;
@@ -394,12 +505,23 @@ export class DhtPeerFinder {
   private async run(): Promise<void> {
     const { log } = this.options;
     try {
-      this.client ??= await DhtClient.open(this.options);
+      this.clients ??= await this.openClients();
       if (this.stopped) {
-        await this.client.close(); // stop() ran while the socket was opening
+        await this.closeClients(); // stop() ran while the sockets were opening
         return;
       }
-      const { peers, answered } = await this.client.lookup(this.infoHash, this.options.onPeers);
+      // Both networks may know the same peers.
+      const seen = new Set<string>();
+      const onPeers = (found: PeerAddress[]): void => {
+        const fresh = found.filter(({ ip, port }) => !seen.has(`${ip}|${port}`));
+        fresh.forEach(({ ip, port }) => seen.add(`${ip}|${port}`));
+        if (fresh.length > 0) {
+          this.options.onPeers(fresh);
+        }
+      };
+      const results = await Promise.all(this.clients.map((client) => client.lookup(this.infoHash, onPeers)));
+      const peers = seen.size;
+      const answered = results.reduce((sum, result) => sum + result.answered, 0);
       if (this.stopped) {
         return;
       }
@@ -407,6 +529,7 @@ export class DhtPeerFinder {
         log?.('DHT lookup failed: no DHT node answered (is UDP blocked?)');
       } else {
         log?.(`DHT lookup found ${peers} peer${peers === 1 ? '' : 's'} (${answered} nodes answered)`);
+        await this.announce();
       }
     } catch (err) {
       log?.(`DHT lookup failed: ${err instanceof Error ? err.message : String(err)}`);

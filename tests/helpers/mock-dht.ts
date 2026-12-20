@@ -16,6 +16,8 @@ export interface MockDhtNodeOptions {
   nodes?: Array<{ id: Buffer; port: number }>;
   /** Compact peers returned for `get_peers`. */
   values?: Buffer[];
+  /** Listen on ::1, and speak of IPv6 nodes. */
+  ipv6?: boolean;
   /** Never answer. */
   silent?: boolean;
   /** Replaces the answer: packets to send back for a query. */
@@ -28,11 +30,18 @@ export function compactNodes(nodes: Array<{ id: Buffer; port: number }>): Buffer
   );
 }
 
-/** A DHT node on 127.0.0.1. */
+/** Like `compactNodes`, on ::1. */
+export function compactNodes6(nodes: Array<{ id: Buffer; port: number }>): Buffer {
+  return Buffer.concat(
+    nodes.map(({ id, port }) => Buffer.concat([id, Buffer.alloc(15), Buffer.from([1, port >> 8, port & 0xff])])),
+  );
+}
+
+/** A DHT node on 127.0.0.1 (or ::1). */
 export async function startMockDhtNode(options: MockDhtNodeOptions = {}): Promise<MockDhtNode> {
   const id = options.id ?? crypto.randomBytes(20);
   const queries: Array<Record<string, any>> = [];
-  const socket = dgram.createSocket('udp4');
+  const socket = dgram.createSocket(options.ipv6 ? 'udp6' : 'udp4');
   socket.on('message', (packet, from) => {
     const query = decode(packet) as Record<string, any>;
     queries.push(query);
@@ -44,14 +53,17 @@ export async function startMockDhtNode(options: MockDhtNodeOptions = {}): Promis
         y: 'r',
         r: {
           id,
-          nodes: compactNodes(options.nodes ?? []),
+          ...(options.ipv6 ? { nodes6: compactNodes6(options.nodes ?? []) } : { nodes: compactNodes(options.nodes ?? []) }),
           ...(isGetPeers && { token: 'tok', ...(options.values && { values: options.values }) }),
         },
       }),
     ];
     replies.forEach((reply) => socket.send(reply, from.port, from.address));
   });
-  await new Promise<void>((resolve) => socket.bind(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(0, options.ipv6 ? '::1' : '127.0.0.1', resolve);
+  });
   return {
     id,
     port: socket.address().port,
