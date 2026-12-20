@@ -5,6 +5,7 @@ import {
   formatSpeed,
   main,
   parseCliArgs,
+  PeerFailureSummary,
   ProgressDisplay,
   USAGE,
   UsageError,
@@ -24,7 +25,7 @@ describe('parseCliArgs', () => {
   it('parses a torrent path with defaults', () => {
     expect(parseCliArgs(['file.torrent'])).toEqual({
       help: false,
-      verbose: false,
+      verbose: 0,
       port: 6881,
       dht: true,
       udp: true,
@@ -38,7 +39,7 @@ describe('parseCliArgs', () => {
   it('parses short and long options', () => {
     expect(parseCliArgs(['-o', 'out.iso', '-p', '7000', '-v', 'a.torrent'])).toEqual({
       help: false,
-      verbose: true,
+      verbose: 1,
       port: 7000,
       dht: true,
       udp: true,
@@ -82,6 +83,11 @@ describe('parseCliArgs', () => {
       expect(() => parseCliArgs(['a.torrent', `--upload-limit=${bad}`])).toThrow(/Invalid upload limit/);
     }
     expect(() => parseCliArgs(['a.torrent', '--seed', '--upload-limit', '0'])).toThrow(/--seed cannot be used/);
+  });
+
+  it('counts -v', () => {
+    expect(parseCliArgs(['a.torrent', '-vv']).verbose).toBe(2);
+    expect(parseCliArgs(['a.torrent', '-v', '--verbose', '-v']).verbose).toBe(2);
   });
 
   it('allows --help without a torrent path', () => {
@@ -200,6 +206,18 @@ describe('ProgressDisplay', () => {
     expect(writes).toHaveLength(3); // nothing new to show, no stray newline
   });
 
+  it('shows the line again below something else that was printed', () => {
+    const writes: string[] = [];
+    const write = (s: string) => void writes.push(s);
+    const display = new ProgressDisplay({ write, isTTY: true, now: () => 0 });
+    display.interrupt(() => write('early\n'));
+    expect(writes.splice(0)).toEqual(['early\n']);
+    display.update(progressAt(0));
+    const [line] = writes.splice(0);
+    display.interrupt(() => write('log\n'));
+    expect(writes).toEqual(['\r\x1b[2K', 'log\n', line]);
+  });
+
   it('computes speed over a moving window', () => {
     let now = 0;
     const display = new ProgressDisplay({ write: () => undefined, isTTY: true, now: () => now });
@@ -218,6 +236,28 @@ describe('ProgressDisplay', () => {
     const writes: string[] = [];
     new ProgressDisplay({ write: (s) => writes.push(s), isTTY: true }).finish();
     expect(writes).toEqual([]);
+  });
+});
+
+describe('PeerFailureSummary', () => {
+  it('reports the number of failures once per interval, and the rest at the end', () => {
+    jest.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const summary = new PeerFailureSummary((line) => lines.push(line));
+      summary.flush();
+      for (let i = 0; i < 12; i += 1) summary.add();
+      jest.advanceTimersByTime(29_000);
+      expect(lines).toEqual([]);
+      jest.advanceTimersByTime(60_000);
+      expect(lines).toEqual(['12 peer connections failed in the last 30 s (normal in a large swarm; -vv lists them)']);
+      summary.add();
+      summary.flush();
+      expect(lines[1]).toMatch(/^1 peer connection failed in the last 1 s/);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

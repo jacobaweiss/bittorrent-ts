@@ -1,4 +1,5 @@
 import { findGateway } from './gateway';
+import { Log } from './log';
 import { mapWithNatPmp, PortMapping } from './nat-pmp';
 import { mapWithUpnp } from './upnp';
 
@@ -14,7 +15,7 @@ export const DEFAULT_UNMAP_TIMEOUT_MS = 1_500;
 export interface PortMapperOptions {
   /** The local TCP port. The same number is asked for on the router. */
   port: number;
-  log?: (message: string) => void;
+  log?: Log;
   /** Called when the port on the router's side is known, and when it changes. */
   onMapped?: (externalPort: number) => void;
   /** The router to ask with PCP and NAT-PMP. Default: the default gateway. `false` skips them. */
@@ -78,7 +79,7 @@ export class PortMapper {
         : await this.map();
       this.mapping = mapping;
       if (mapping.externalPort !== previous?.externalPort) {
-        log?.(`The router forwards port ${mapping.externalPort} to this computer (${mapping.method})`);
+        log?.(`The router forwards port ${mapping.externalPort} to this computer (${mapping.method})`, 'info');
         this.options.onMapped?.(mapping.externalPort);
       }
       const lifetimeMs = (mapping.lifetimeSeconds || DEFAULT_MAPPING_LIFETIME_S) * 1000;
@@ -87,7 +88,7 @@ export class PortMapper {
       if (this.controller.signal.aborted) {
         return;
       }
-      log?.(`Could not open port ${this.options.port} on the router: ${err instanceof Error ? err.message : String(err)}`);
+      log?.(`Could not open port ${this.options.port} on the router: ${err instanceof Error ? err.message : String(err)}`, 'info');
       if (previous) {
         this.schedule(RETRY_MS); // this router did it before
       }

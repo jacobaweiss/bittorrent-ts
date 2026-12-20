@@ -453,6 +453,27 @@ describe('end-to-end', () => {
     expect(await fs.readdir(dir)).toEqual(['test.torrent']);
   });
 
+  it('labels only real problems as warnings with -v, and sums up failed peers', async () => {
+    const run = async (verbosity: string) => {
+      const { torrentPath } = await setupSwarm([{ corruptPieces: [0] }, { latencyMs: 20 }, { closeAfterBlocks: 0 }]);
+      const io = captureIO();
+      const out = path.join(dir, `${verbosity}.bin`);
+      expect(await runInProcess(['--no-dht', verbosity, '-p', '0', torrentPath, '-o', out], io)).toBe(0);
+      return io.err();
+    };
+    const brief = await run('-v');
+    expect(brief).toMatch(/^info: Listening for peers on port \d+$/m);
+    expect(brief).toMatch(/^info: Tracker http.* returned 3 peers/m);
+    expect(brief).toMatch(/^warning: Piece 0 .*failed SHA-1 verification/m);
+    expect(brief).toMatch(/^info: \d+ peer connections? failed in the last \d+ s/m);
+    expect(brief).not.toContain('Peer failed');
+    expect(brief.split('\n').filter((l) => l.startsWith('warning:')).every((l) => /SHA-1|Bad data/.test(l))).toBe(true);
+
+    const full = await run('-vv');
+    expect(full).toMatch(/^info: Peer failed: 127\.0\.0\.1:\d+/m);
+    expect(full).not.toContain('failed in the last');
+  }, 20_000);
+
   it('reports when every peer fails and exits 1', async () => {
     const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);
     const io = captureIO();

@@ -6,6 +6,7 @@ import {
   parsePex,
   UT_PEX_ID,
 } from './extension';
+import { Log } from './log';
 import { FramedMessage, Message, MessageId, parseHave, parsePiece } from './message';
 import { PeerConnection } from './peer';
 import {
@@ -80,7 +81,7 @@ export interface PeerSessionContext {
   onPexPeers?: (peers: PeerAddress[]) => void;
   /** Port we accept connections on, told to peers that support extensions. */
   listenPort?: number;
-  log?: (message: string) => void;
+  log?: Log;
 }
 
 const enum BlockState {
@@ -507,6 +508,7 @@ class PeerSession {
         this.queue.requeue(task);
         this.ctx.log?.(
           `Piece ${task.index} failed SHA-1 verification; its blocks came from several peers, so it will be downloaded again from one`,
+          'warning',
         );
         return;
       }
@@ -514,6 +516,7 @@ class PeerSession {
       const failures = this.ctx.onCorrupt(address);
       this.ctx.log?.(
         `Piece ${task.index} from ${this.label} failed SHA-1 verification (${failures}/${MAX_HASH_FAILURES_PER_PEER})`,
+        'warning',
       );
       if (failures >= MAX_HASH_FAILURES_PER_PEER) {
         throw new CorruptPeerError(`Peer ${this.label} sent ${failures} corrupt pieces`);
@@ -527,6 +530,7 @@ class PeerSession {
       const failures = this.ctx.onCorrupt(culprit);
       this.ctx.log?.(
         `Bad data in the earlier copy of piece ${task.index} came from ${formatPeer(culprit)} (${failures}/${MAX_HASH_FAILURES_PER_PEER})`,
+        'warning',
       );
     }
     // Keep the pipeline moving while the piece is stored.
@@ -567,6 +571,7 @@ class PeerSession {
         const names = [...handshake.extensions.keys()].filter((name) => /^[\w-]{1,32}$/.test(name)).slice(0, 10).join(', ');
         this.ctx.log?.(
           `Peer ${this.label} is ${handshake.version ?? 'an unnamed client'} (extensions: ${names || 'none'})`,
+          'info',
         );
       } else if (extendedId === UT_PEX_ID && this.ctx.onPexPeers) {
         const now = Date.now();
@@ -584,6 +589,7 @@ class PeerSession {
         this.warnedMalformed = true;
         this.ctx.log?.(
           `Ignoring a malformed extension message from ${this.label}: ${err instanceof Error ? err.message : String(err)}`,
+          'info',
         );
       }
     }

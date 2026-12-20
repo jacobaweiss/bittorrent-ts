@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'timers/promises';
 import { Bitfield } from './bitfield';
+import { Log } from './log';
 import { Message, MessageId, parseRequest } from './message';
 import { pieceCount, pieceLengthAt } from './piece-queue';
 
@@ -42,7 +43,7 @@ export interface UploaderOptions {
   rechokeMs?: number;
   /** Called with the size of every block sent. */
   onUpload?: (bytes: number) => void;
-  log?: (message: string) => void;
+  log?: Log;
 }
 
 interface QueuedRequest {
@@ -208,7 +209,7 @@ export class Uploader {
     } catch (err) {
       if (!this.warnedRead) {
         this.warnedRead = true;
-        this.options.log?.(`Could not read piece ${index} to upload it: ${err instanceof Error ? err.message : String(err)}`);
+        this.options.log?.(`Could not read piece ${index} to upload it: ${err instanceof Error ? err.message : String(err)}`, 'warning');
       }
       return undefined;
     }

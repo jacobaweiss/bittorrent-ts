@@ -9,6 +9,7 @@ import {
   parseMetadataMessage,
   UT_METADATA_ID,
 } from './extension';
+import { Log } from './log';
 import { MessageId } from './message';
 import { PeerConnection, SelfConnectionError } from './peer';
 import { PeerOutcome, PeerPool } from './peer-pool';
@@ -51,7 +52,7 @@ export interface FetchMetadataOptions {
   requestTimeoutMs?: number;
   maxConnections?: number;
   onPeersLow?: () => void;
-  log?: (message: string) => void;
+  log?: Log;
 }
 
 /** Resolves with the raw info dictionary, verified against the info hash. */
@@ -102,8 +103,9 @@ export async function fetchMetadata(options: FetchMetadataOptions): Promise<Buff
       }
       const message = `${label}: ${err instanceof Error ? err.message : String(err)}`;
       peerErrors.push(message);
-      log?.(`No metadata from ${message}`);
-      return err instanceof CorruptMetadataError || err instanceof SelfConnectionError ? 'banned' : 'failed';
+      const corrupt = err instanceof CorruptMetadataError;
+      log?.(`No metadata from ${message}`, corrupt ? 'warning' : 'peer-failure');
+      return corrupt || err instanceof SelfConnectionError ? 'banned' : 'failed';
     } finally {
       await conn?.close();
     }

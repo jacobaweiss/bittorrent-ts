@@ -55,7 +55,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `--peer-timeout <seconds>` | `300` | Give up after this long with no connected peer. Until then the client keeps asking the trackers for peers and retrying peers that dropped. |
 | `--upload-limit <KiB/s>` | no limit | Upload at most this much to all peers together. `0` turns uploading off. |
 | `--seed` | off | Keep uploading after the download ends, until Ctrl+C. See [Uploading](#uploading). |
-| `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, connection failures, timeouts, corrupt pieces. |
+| `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, how many connections failed, corrupt pieces. `-vv` also lists every connection that failed, and why. |
 | `-h, --help` | | Print usage and exit. |
 
 Options can come before or after the torrent path, and long options also take `--name=value` (for example `--out=downloads/`).
@@ -127,7 +127,7 @@ bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -o ~/isos/debian.iso
 # Download from a magnet link (in quotes)
 bittorrent-ts 'magnet:?xt=urn:btih:...&tr=...' -o ~/Downloads/
 
-# Report a different port and show peer warnings
+# Report a different port and show details
 bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent -p 51413 -v
 
 # Keep a log of a long download (progress prints a line every 5 s when not on a terminal)
@@ -195,14 +195,15 @@ The client announces to **every** HTTP(S) and UDP (BEP 15) tracker in the torren
 - **Idle peers:** a peer that has nothing the client still needs, and hasn't been sent anything either, is disconnected after 60 seconds, which frees its slot. While seeding, peers that want something are kept. At most 30 peers are connected at once.
 - **Giving up:** the download fails only after `--peer-timeout` (5 minutes by default) with no connected peer.
 
-With `-v`, warnings go to stderr as they happen, for example:
+With `-v`, details go to stderr as they happen. Routine ones start with `info:`, real problems with `warning:`, for example:
 
 ```
-warning: Peer failed: 203.0.113.7:51413: Peer 203.0.113.7:51413 timed out after 30000ms on piece 812
+info: Tracker http://tracker.example/announce returned 50 peers (48 new or retried)
+info: 31 peer connections failed in the last 30 s (normal in a large swarm; -vv lists them)
 warning: Piece 1204 from 198.51.100.4:6881 failed SHA-1 verification (1/3)
 ```
 
-Peer failures are normal in a real swarm. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that corrupts 3 pieces is disconnected and not used again.
+Peer failures are normal in a real swarm, so they're summed up every 30 seconds. Many peers are unreachable or slow, and the client moves their unfinished pieces to other peers. A peer that corrupts 3 pieces is disconnected and not used again.
 
 #### Letting peers connect to you
 
@@ -256,7 +257,7 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `All trackers failed: ...` | No tracker gave a usable answer. Each tracker's reason is listed underneath, such as `HTTP 503 Service Unavailable (after 3 attempts)`, a connection timeout, or the tracker's own `failure reason`. Temporary failures (HTTP 5xx or 429, timeouts, network errors) are retried twice, after 2 s and then 5 s, before the client gives up. A UDP tracker that times out isn't, since the request has already been sent three times. If it still fails, the tracker is probably overloaded or down; try again later. This is only fatal at once with `--no-dht` or a private torrent. |
 | `No peers found (the DHT found none either). ...` | Neither the trackers nor the DHT gave a single peer within `--peer-timeout`. If `-v` shows `no DHT node answered`, your network may block UDP. |
 | `Tracker returned no peers` | The tracker answered but knows no peers for this torrent, and the client can neither use the DHT nor accept connections. |
-| `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-v` to see them all, along with what each tracker returned. |
+| `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-vv` to see them all, along with what each tracker returned. |
 
 ## Development
 

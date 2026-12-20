@@ -16,6 +16,7 @@ import {
   TrackerSelection,
   TrackerTorrent,
 } from './tracker';
+import { Log } from './log';
 
 /** Never announce to a tracker more often than this, whatever it asks for. */
 export const DEFAULT_MIN_ANNOUNCE_GAP_MS = 30_000;
@@ -38,8 +39,8 @@ export interface AnnouncerOptions extends TrackerSelection {
    * growing gap, while this returns `true`.
    */
   wantMorePeers?: () => boolean;
-  /** Warnings: tracker failures and `warning message`s. */
-  log?: (message: string) => void;
+  /** Receives tracker failures and `warning message`s. */
+  log?: Log;
   /** Per-request timeout. */
   timeoutMs?: number;
   /** Retries for the first announce (tracker defaults when omitted). Later announces use backoff instead. */
@@ -258,7 +259,7 @@ export class Announcer {
       t.trackerId = response.trackerId;
     }
     if (response.warning !== undefined) {
-      this.options.log?.(`Tracker ${t.url} warning: ${response.warning}`);
+      this.options.log?.(`Tracker ${t.url} warning: ${response.warning}`, 'warning');
     }
     const floor = Math.max(t.minIntervalMs, this.gapMs);
     let delay = Math.max(t.intervalMs, floor);
@@ -276,7 +277,7 @@ export class Announcer {
     const base = this.options.failureBackoffMs ?? DEFAULT_FAILURE_BACKOFF_MS;
     const max = this.options.failureBackoffMaxMs ?? DEFAULT_FAILURE_BACKOFF_MAX_MS;
     const delay = Math.min(max, base * 2 ** (t.failures - 1));
-    this.options.log?.(`Tracker ${t.url} failed: ${message} (retrying in ${Math.round(delay / 1000)} s)`);
+    this.options.log?.(`Tracker ${t.url} failed: ${message} (retrying in ${Math.round(delay / 1000)} s)`, 'warning');
     this.schedule(t, Date.now() + delay);
   }
 

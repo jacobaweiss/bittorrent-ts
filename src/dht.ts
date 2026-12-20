@@ -3,6 +3,7 @@ import * as dgram from 'dgram';
 import { Resolver } from 'dns/promises';
 import { isIPv4, isIPv6 } from 'net';
 import { asBuffer, asDict, BencodeDict, decode, encode } from './bencode';
+import { Log } from './log';
 import { isConnectablePeer, isLoopbackIp, normalizePeerIp, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
 
 /**
@@ -72,7 +73,7 @@ export interface DhtClientOptions {
   /** `host:port` of nodes to start from. */
   bootstrap?: readonly string[];
   queryTimeoutMs?: number;
-  log?: (message: string) => void;
+  log?: Log;
 }
 
 export interface LookupResult {
@@ -477,7 +478,7 @@ export class DhtPeerFinder {
     const accepted = (await Promise.all(this.clients.map((client) => client.announce(this.infoHash, port)))).reduce((a, b) => a + b, 0);
     if (accepted > 0 && !this.stopped) {
       this.lastAnnounceAt = Date.now();
-      this.options.log?.(`Announced port ${port} to ${accepted} DHT node${accepted === 1 ? '' : 's'}`);
+      this.options.log?.(`Announced port ${port} to ${accepted} DHT node${accepted === 1 ? '' : 's'}`, 'info');
     }
   }
 
@@ -526,13 +527,13 @@ export class DhtPeerFinder {
         return;
       }
       if (answered === 0) {
-        log?.('DHT lookup failed: no DHT node answered (is UDP blocked?)');
+        log?.('DHT lookup failed: no DHT node answered (is UDP blocked?)', 'warning');
       } else {
-        log?.(`DHT lookup found ${peers} peer${peers === 1 ? '' : 's'} (${answered} nodes answered)`);
+        log?.(`DHT lookup found ${peers} peer${peers === 1 ? '' : 's'} (${answered} nodes answered)`, 'info');
         await this.announce();
       }
     } catch (err) {
-      log?.(`DHT lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+      log?.(`DHT lookup failed: ${err instanceof Error ? err.message : String(err)}`, 'warning');
     }
     if (!this.stopped) {
       this.lastLookupAt = Date.now();

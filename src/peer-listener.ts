@@ -1,4 +1,5 @@
 import * as net from 'net';
+import { Log } from './log';
 import { PeerConnection, PeerSessionOptions } from './peer';
 
 /** If the port is taken, try this many ports after it. */
@@ -15,7 +16,7 @@ export interface PeerListenerOptions extends Omit<PeerSessionOptions, 'signal' |
   port: number;
   /** Address to listen on. Default: every interface, IPv4 and IPv6. */
   host?: string;
-  log?: (message: string) => void;
+  log?: Log;
 }
 
 /**
@@ -40,7 +41,7 @@ export class PeerListener {
     this.numPieces = options.numPieces;
     this.publicPort = port;
     server.on('connection', (socket) => void this.accept(socket));
-    server.on('error', (err) => options.log?.(`Listening for peers failed: ${err.message}`));
+    server.on('error', (err) => options.log?.(`Listening for peers failed: ${err.message}`, 'warning'));
   }
 
   /** Binds `port`, or the next free one after it. Rejects if none can be bound. */
@@ -108,7 +109,7 @@ export class PeerListener {
       }
     } catch (err) {
       if (!this.controller.signal.aborted) {
-        this.options.log?.(`Incoming peer rejected: ${err instanceof Error ? err.message : String(err)}`);
+        this.options.log?.(`Incoming peer rejected: ${err instanceof Error ? err.message : String(err)}`, 'peer-failure');
       }
     } finally {
       this.pendingHandshakes -= 1;

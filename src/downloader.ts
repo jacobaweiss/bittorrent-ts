@@ -1,3 +1,4 @@
+import { Log } from './log';
 import { PeerConnection, SelfConnectionError } from './peer';
 import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessionContext, runPeerSession, SessionLifetime } from './peer-session';
 import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
@@ -135,7 +136,7 @@ export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {
   onComplete?: (result: DownloadResult) => void;
   onProgress?: (progress: DownloadProgress) => void;
   /** Receives details such as peer failures and hash mismatches. */
-  log?: (message: string) => void;
+  log?: Log;
   /**
    * Where peers come from. Pass one to add peers during the download (for
    * example from tracker re-announces); `peers` are added to it too. Default:
@@ -307,7 +308,7 @@ export async function downloadTorrent(
     ...(options.pex !== false && {
       onPexPeers: (found: PeerAddress[]): void => {
         const added = pool.add(found);
-        options.log?.(`Peer exchange returned ${found.length} peer${found.length === 1 ? '' : 's'} (${added} new or retried)`);
+        options.log?.(`Peer exchange returned ${found.length} peer${found.length === 1 ? '' : 's'} (${added} new or retried)`, 'info');
       },
     }),
     ...(options.pipelineDepth !== undefined && { pipelineDepth: options.pipelineDepth }),
@@ -405,7 +406,7 @@ export async function downloadTorrent(
         } catch (err) {
           const message = `${label}: ${errorMessage(err)}`;
           peerErrors.push(message);
-          options.log?.(`Peer failed: ${message}`);
+          options.log?.(`Peer failed: ${message}`, 'peer-failure');
           if (err instanceof CorruptPeerError || err instanceof SelfConnectionError) {
             return 'banned';
           }

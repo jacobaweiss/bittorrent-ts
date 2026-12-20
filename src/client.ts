@@ -14,6 +14,7 @@ import {
   PeersExhaustedError,
 } from './downloader';
 import { validateFilePaths } from './file-layout';
+import { Log, LogLevel } from './log';
 import { MagnetLink, parseMagnetLink } from './magnet';
 import { fetchMetadata } from './metadata';
 import { PeerListener } from './peer-listener';
@@ -44,7 +45,7 @@ export type ClientEvent =
   /** The download did not finish, but what there is of it was kept at `path` to be resumed. */
   | { type: 'kept'; path: string }
   | { type: 'progress'; progress: ClientProgress }
-  | { type: 'log'; message: string };
+  | { type: 'log'; level: LogLevel; message: string };
 
 /**
  * Reported as `left` until a magnet link's metadata says how large the
@@ -246,7 +247,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   // Before the first announce, which says how much is left.
   let outputPath = torrent && (await chooseOutput(torrent));
 
-  const log = (message: string): void => emit({ type: 'log', message });
+  const log: Log = (message, level) => emit({ type: 'log', level, message });
   const peerId = generatePeerId();
   const seed = options.seed === true && options.uploadLimit !== 0;
   let uploadedBytes = 0;
@@ -350,7 +351,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         onPeers: (peers, url) => {
           trackerPeers.add(peers);
           const added = addPeers(peers);
-          log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`);
+          log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`, 'info');
         },
         wantMorePeers,
         log,
@@ -520,7 +521,7 @@ async function openListener(
   numPieces: number | undefined,
   peerId: Buffer,
   options: ClientOptions,
-  log: (message: string) => void,
+  log: Log,
 ): Promise<PeerListener | undefined> {
   const port = options.port ?? DEFAULT_PORT;
   try {
@@ -532,10 +533,10 @@ async function openListener(
       log,
       ...(typeof options.listen === 'object' && options.listen.host !== undefined && { host: options.listen.host }),
     });
-    log(`Listening for peers on port ${listener.port}${port !== 0 && listener.port !== port ? ` (port ${port} is not available)` : ''}`);
+    log(`Listening for peers on port ${listener.port}${port !== 0 && listener.port !== port ? ` (port ${port} is not available)` : ''}`, 'info');
     return listener;
   } catch (err) {
-    log(`Not accepting incoming peers: ${err instanceof Error ? err.message : String(err)}`);
+    log(`Not accepting incoming peers: ${err instanceof Error ? err.message : String(err)}`, 'warning');
     return undefined;
   }
 }

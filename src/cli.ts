@@ -36,7 +36,8 @@ Options:
   --upload-limit <n>   Upload at most this many KiB per second to other peers
                        (default: no limit). 0 turns uploading off.
   --seed               Keep uploading after the download ends, until Ctrl+C
-  -v, --verbose        Print details about peers, trackers, and the DHT
+  -v, --verbose        Print details about peers, trackers, and the DHT. Twice
+                       (-vv) also lists every peer connection that fails.
   -h, --help           Show this help
 
 Press Ctrl+C to stop. Run the same command again to continue the download.
@@ -46,7 +47,8 @@ export class UsageError extends Error {}
 
 export interface CliArgs {
   help: boolean;
-  verbose: boolean;
+  /** 0: only results and errors, 1: details, 2: also every peer that fails. */
+  verbose: number;
   /** A `.torrent` file or a magnet link. */
   torrentPath?: string;
   out?: string;
@@ -87,7 +89,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         'upload-limit': { type: 'string' },
         seed: { type: 'boolean' },
         'dht-bootstrap': { type: 'string', multiple: true },
-        verbose: { type: 'boolean', short: 'v' },
+        verbose: { type: 'boolean', short: 'v', multiple: true },
         help: { type: 'boolean', short: 'h' },
       },
     });
@@ -113,7 +115,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     }
   }
   const help = values.help === true;
-  const verbose = values.verbose === true;
+  const verbose = Math.min(values.verbose?.length ?? 0, 2);
 
   let port = DEFAULT_PORT;
   if (values.port !== undefined) {
@@ -284,6 +286,17 @@ export class ProgressDisplay {
     }
   }
 
+  /** Prints something else, then shows the progress line again below it. */
+  interrupt(print: () => void): void {
+    if (!this.lineOpen) {
+      print();
+      return;
+    }
+    this.options.write('\r\x1b[2K');
+    print();
+    this.render(this.now());
+  }
+
   /** Bytes per second over the recent window. */
   speed(): number {
     const first = this.samples[0];
@@ -317,6 +330,42 @@ export class ProgressDisplay {
       this.lineOpen = true;
     } else {
       this.options.write(`${line}\n`);
+    }
+  }
+}
+
+/** Sum up failed peers this often. */
+export const PEER_FAILURE_SUMMARY_MS = 30_000;
+
+/** Counts failed peers, and reports the total now and then instead of each one. */
+export class PeerFailureSummary {
+  private count = 0;
+  private since = 0;
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly print: (message: string) => void,
+    private readonly intervalMs = PEER_FAILURE_SUMMARY_MS,
+  ) {}
+
+  add(): void {
+    if (this.count === 0) {
+      this.since = Date.now();
+      this.timer = setTimeout(() => this.flush(), this.intervalMs);
+    }
+    this.count += 1;
+  }
+
+  /** Reports what hasn't been reported yet, and stops the timer. */
+  flush(): void {
+    clearTimeout(this.timer);
+    if (this.count > 0) {
+      const seconds = Math.max(1, Math.round((Date.now() - this.since) / 1000));
+      this.print(
+        `${this.count} peer connection${this.count === 1 ? '' : 's'} failed in the last ${seconds} s ` +
+          '(normal in a large swarm; -vv lists them)',
+      );
+      this.count = 0;
     }
   }
 }
@@ -366,6 +415,9 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     write: (text) => io.stdout.write(text),
     isTTY: io.stdout.isTTY === true,
   });
+  const printLog = (prefix: 'info' | 'warning', message: string): void =>
+    display.interrupt(() => io.stderr.write(`${prefix}: ${message}\n`));
+  const peerFailures = new PeerFailureSummary((message) => printLog('info', message));
   let keptPath: string | undefined;
   let lastCheckShown = -Infinity;
   const onCheck = ({ checkedPieces, totalPieces, validPieces }: CheckProgress): void => {
@@ -424,9 +476,10 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
         display.update(event.progress);
         break;
       case 'log':
-        if (args.verbose) {
-          display.finish();
-          io.stderr.write(`warning: ${event.message}\n`);
+        if (event.level === 'peer-failure' && args.verbose === 1) {
+          peerFailures.add();
+        } else if (args.verbose > 0) {
+          printLog(event.level === 'warning' ? 'warning' : 'info', event.message);
         }
         break;
     }
@@ -448,12 +501,14 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
       onEvent,
       ...(args.out !== undefined && { out: args.out }),
     });
+    peerFailures.flush();
     display.finish();
     if (args.seed) {
       io.stdout.write(`Uploaded ${formatBytes(result.uploadedBytes)} in total.\n`);
     }
     return 0;
   } catch (err) {
+    peerFailures.flush();
     display.finish();
     io.stderr.write(interrupted ? 'Download interrupted.\n' : `Error: ${err instanceof Error ? err.message : String(err)}\n`);
     if (keptPath !== undefined) {
