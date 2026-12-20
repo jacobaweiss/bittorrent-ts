@@ -1,6 +1,6 @@
 # bittorrent-ts
 
-A minimal BitTorrent client for Node.js, written in TypeScript with no runtime dependencies. It downloads single-file and multi-file torrents, from a `.torrent` file or a magnet link, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange. It uploads to other peers while it downloads.
+A minimal BitTorrent client for Node.js, written in TypeScript. Its only runtime dependency is [Chalk](https://github.com/chalk/chalk), for colors. It downloads single-file and multi-file torrents, from a `.torrent` file or a magnet link, finding peers through HTTP(S) and UDP trackers, the DHT, and peer exchange. It uploads to other peers while it downloads.
 
 It parses the `.torrent` file and looks for peers. Then it downloads pieces from several peers at once, requesting 16 KiB blocks with up to 64 in flight per peer. Every piece is checked against its SHA-1 hash before being written to disk.
 
@@ -56,6 +56,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `--upload-limit <KiB/s>` | no limit | Upload at most this much to all peers together. `0` turns uploading off. |
 | `--seed` | off | Keep uploading after the download ends, until Ctrl+C. See [Uploading](#uploading). |
 | `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, how many connections failed, corrupt pieces. `-vv` also lists every connection that failed, and why. |
+| `--no-color` | color on | Don't use color. Setting `NO_COLOR` does the same. Output that doesn't go to a terminal is never colored. |
 | `-h, --help` | | Print usage and exit. |
 
 Options can come before or after the torrent path, and long options also take `--name=value` (for example `--out=downloads/`).

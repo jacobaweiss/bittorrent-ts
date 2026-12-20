@@ -11,6 +11,7 @@ import {
   UsageError,
 } from '../src/cli';
 import { ClientProgress } from '../src/client';
+import { createTheme } from '../src/theme';
 import { captureIO } from './helpers/io';
 
 describe('parseCliArgs', () => {
@@ -26,6 +27,7 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['file.torrent'])).toEqual({
       help: false,
       verbose: 0,
+      color: true,
       port: 6881,
       dht: true,
       udp: true,
@@ -40,6 +42,7 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['-o', 'out.iso', '-p', '7000', '-v', 'a.torrent'])).toEqual({
       help: false,
       verbose: 1,
+      color: true,
       port: 7000,
       dht: true,
       udp: true,
@@ -151,6 +154,13 @@ describe('formatting', () => {
     expect(formatProgressLine({ ...progress, uploadedBytes: 2048, seeding: true }, 1024)).toBe(
       'Seeding: uploaded 2.0 KiB  1.0 KiB/s  3 peers',
     );
+  });
+
+  it('uses a colored bar on a terminal', () => {
+    const progress = { completedPieces: 1, totalPieces: 4, downloadedBytes: 1024, totalBytes: 4096, activePeers: 3, uploadedBytes: 0 };
+    const line = formatProgressLine(progress, 1024, createTheme(1));
+    expect(line).toContain(`\x1b[36m${'━'.repeat(5)}\x1b[39m\x1b[2m${'─'.repeat(15)}`);
+    expect(line.replace(/\x1b\[\d+m/g, '')).toContain(' 25.0%  1.0 KiB / 4.0 KiB  1.0 KiB/s  ETA 0:03  3 peers');
   });
 
   it('says when it is waiting for peers and when the next announce is due', () => {
@@ -267,6 +277,20 @@ describe('main', () => {
     await expect(main(['--help'], io)).resolves.toBe(0);
     expect(io.out()).toBe(USAGE);
     expect(io.err()).toBe('');
+  });
+
+  it('colors the output only on a terminal, and not with --no-color', async () => {
+    const help = async (args: string[], isTTY: boolean) => {
+      const io = { ...captureIO(isTTY), colorLevel: 1 as const };
+      await main(args, io);
+      return io.out();
+    };
+    const colored = await help(['--help'], true);
+    expect(colored).toContain('\x1b[1mOptions:');
+    expect(colored).toContain('\x1b[36m-o, --out <path>\x1b[39m');
+    expect(colored.replace(/\x1b\[\d+m/g, '')).toBe(USAGE);
+    expect(await help(['--help', '--no-color'], true)).toBe(USAGE);
+    expect(await help(['--help'], false)).toBe(USAGE);
   });
 
   it('prints a usage error to stderr and exits 1', async () => {
