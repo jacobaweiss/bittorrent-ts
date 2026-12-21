@@ -37,7 +37,7 @@ export async function showDashboard(ctx: CommandContext): Promise<number> {
   if (signal === 'SIGHUP') return 128 + 1; // the terminal is gone: nobody to tell
   const running = torrents.filter(isRunning);
   const what = running.length > 0 ? `Your torrents carry on in the background (${statusCounts(running)}).` : 'The daemon carries on in the background.';
-  ctx.out(`${what} ${theme.dim('To stop it: bittorrent-ts daemon stop')}`);
+  ctx.out(`${what} ${theme.dim('To stop the daemon: bittorrent-ts daemon stop')}`);
   return signal ? 128 + (SIGNAL_NUMBERS[signal] ?? 0) : EXIT.ok;
 }
 

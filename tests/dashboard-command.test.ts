@@ -120,7 +120,7 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
 
   expect(await exit).toBe(0);
   const out = term.written();
-  expect(out.slice(out.lastIndexOf('\x1b[?1049l'))).toBe('\x1b[?1049lThe daemon carries on in the background. To stop it: bittorrent-ts daemon stop\n');
+  expect(out.slice(out.lastIndexOf('\x1b[?1049l'))).toBe('\x1b[?1049lThe daemon carries on in the background. To stop the daemon: bittorrent-ts daemon stop\n');
   expect(out.lastIndexOf('\x1b[?25h')).toBeGreaterThan(out.lastIndexOf('\x1b[?25l'));
   expect(term.stdin.setRawMode).toHaveBeenLastCalledWith(false);
   expect(term.stdin.listenerCount('data')).toBe(0);
