@@ -230,12 +230,14 @@ export interface CliIO {
   stdin?: KeyInput;
   /** Default: whatever the terminal supports. */
   colorLevel?: ColorLevel;
+  /** For `TERM` and `NO_COLOR`. Default: `process.env`. */
+  env?: NodeJS.ProcessEnv;
 }
 
 const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
 
 function themeFor(io: CliIO, stream: { isTTY?: boolean }, color: boolean): Theme {
-  const level = chooseColorLevel({ isTTY: stream.isTTY === true, disabled: !color });
+  const level = chooseColorLevel({ isTTY: stream.isTTY === true, disabled: !color, env: io.env ?? process.env });
   return createTheme(stream.isTTY && color ? (io.colorLevel ?? level) : 0);
 }
 
@@ -331,7 +333,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     keep: args.keep,
   };
   output =
-    io.stdout.isTTY && !args.plain && process.env['TERM'] !== 'dumb'
+    io.stdout.isTTY && !args.plain && (io.env ?? process.env)['TERM'] !== 'dumb'
       ? new Dashboard(sessions, {
           ...outputOptions,
           settings: describeSettings(args),

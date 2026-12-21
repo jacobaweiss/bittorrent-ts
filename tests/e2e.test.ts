@@ -476,7 +476,8 @@ describe('end-to-end', () => {
 
   it('shows the live dashboard in a terminal, and line-by-line output with --plain', async () => {
     const { torrentPath, payload } = await setupSwarm([{ latencyMs: 5 }]);
-    const tty = captureIO(true);
+    // A real terminal, whatever TERM the tests run under (editors often set "dumb").
+    const tty = { ...captureIO(true), env: { ...process.env, TERM: 'xterm-256color' } };
     expect(await runInProcess(['--no-dht', '-p', '0', torrentPath, '-o', path.join(dir, 'a.bin')], tty)).toBe(0);
     expect((await fs.readFile(path.join(dir, 'a.bin'))).equals(payload)).toBe(true);
     const screen = tty.out();
@@ -487,10 +488,15 @@ describe('end-to-end', () => {
     expect(final).toContain('Port mapping off');
     expect(screen).toMatch(/Done:.* saved .*a\.bin \(97\.7 KiB\)/);
 
-    const plain = captureIO(true);
+    const plain = { ...captureIO(true), env: { ...process.env, TERM: 'xterm-256color' } };
     expect(await runInProcess(['--no-dht', '--plain', '-p', '0', torrentPath, '-o', path.join(dir, 'b.bin')], plain)).toBe(0);
     expect(plain.out()).not.toContain('\x1b[?25l');
     expect(plain.out()).toContain(`Torrent:   ${TORRENT_NAME}`);
+
+    // A dumb terminal gets line-by-line output too.
+    const dumb = { ...captureIO(true), env: { ...process.env, TERM: 'dumb' } };
+    expect(await runInProcess(['--no-dht', '-p', '0', torrentPath, '-o', path.join(dir, 'c.bin')], dumb)).toBe(0);
+    expect(dumb.out()).not.toContain('\x1b[?25l');
   }, 20_000);
 
   describe('with several torrents', () => {
