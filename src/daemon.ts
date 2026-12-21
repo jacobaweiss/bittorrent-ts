@@ -2,7 +2,7 @@ import { spawn } from 'child_process';
 import { openSync, closeSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { ControlClient, ControlError, ControlServer, Handler, isDaemonRunning, NotRunningError, socketPath } from './control';
+import { Connection, ControlClient, ControlError, ControlServer, Handler, isDaemonRunning, NotRunningError, socketPath } from './control';
 import { DaemonLog, DaemonVerbosity } from './daemon-log';
 import { parseHostPort } from './dht';
 import { acquireLock, LibraryStore, Lock } from './library';
@@ -111,6 +111,7 @@ export interface DaemonOptions {
 export interface RunningDaemon {
   info(): DaemonInfo;
   manager: TorrentManager;
+  log: DaemonLog;
   /** Resolves when the daemon has stopped, for whatever reason. */
   stopped: Promise<void>;
   /** Stops every torrent cleanly and closes the socket. */
@@ -179,7 +180,15 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
       },
       pause: (params) => manager.pause(id(params)),
       resume: (params) => manager.resume(id(params)),
+      get: (params) => manager.detail(id(params)),
       files: (params) => manager.filesOf(id(params)),
+      setLogLevel: (params) => {
+        const level = params['level'];
+        if (level !== 0 && level !== 1 && level !== 2) throw new ControlError('bad-request', '"level" must be 0, 1 or 2');
+        log.verbosity = level;
+        return { level };
+      },
+      subscribe: (params, connection) => subscribe(params, connection, manager, log),
       remove: (params) => manager.remove(id(params), params['deleteFiles'] === true),
       shutdown: () => {
         setImmediate(() => void shutdown());
@@ -190,12 +199,86 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     process.on('exit', lock.releaseSync);
     log.write('info', `Daemon started (PID ${process.pid}), ${library.torrents.length} torrent${library.torrents.length === 1 ? '' : 's'} in the library`);
     manager.start();
-    return { info, manager, stopped, shutdown };
+    return { info, manager, log, stopped, shutdown };
   } catch (err) {
     await server?.close();
     await lock.release();
     throw err;
   }
+}
+
+/** How often subscribers hear about torrents while something changes. */
+export const SUBSCRIPTION_INTERVAL_MS = 1000;
+
+/**
+ * `subscribe { topics }`: `torrents` sends every torrent's summary at once and
+ * then once a second while anything changes, plus `added` and `removed` as
+ * they happen; `torrent` (with `id`) the same for one torrent's detail; `log`
+ * every log line at or above `level` (`info` or `warning`).
+ */
+function subscribe(params: Record<string, unknown>, connection: Connection, manager: TorrentManager, log: DaemonLog): unknown {
+  const topics = params['topics'];
+  if (!Array.isArray(topics) || topics.length === 0 || !topics.every((t) => t === 'torrents' || t === 'torrent' || t === 'log')) {
+    throw new ControlError('bad-request', '"topics" must list some of: torrents, torrent, log');
+  }
+  const stops: Array<() => void> = [];
+  connection.onClose(() => stops.splice(0).forEach((stop) => stop()));
+  /** Sends `get()` as `event`, at once, then whenever it differs, at most once a second. */
+  const watch = (event: string, get: () => unknown | Promise<unknown>): (() => void) => {
+    let last = '';
+    let busy = false;
+    const send = async (): Promise<void> => {
+      if (busy) return;
+      busy = true;
+      try {
+        const data = await get();
+        const json = JSON.stringify(data);
+        if (json !== last) {
+          last = json;
+          connection.send(event, data);
+        }
+      } catch {
+        // gone in the meantime; `removed` says so
+      } finally {
+        busy = false;
+      }
+    };
+    void send();
+    const timer = setInterval(() => void send(), SUBSCRIPTION_INTERVAL_MS);
+    stops.push(() => clearInterval(timer));
+    return () => void send();
+  };
+  if (topics.includes('torrents')) {
+    const refresh = watch('torrents', () => manager.list());
+    stops.push(
+      manager.on((event) => {
+        if (event.type !== 'changed' && event.infoHash !== undefined) connection.send(event.type, { infoHash: event.infoHash });
+        refresh();
+      }),
+    );
+  }
+  if (topics.includes('torrent')) {
+    if (typeof params['id'] !== 'string') throw new ControlError('bad-request', 'The "torrent" topic needs an "id"');
+    const infoHash = manager.resolve(params['id']);
+    const refresh = watch('torrent', () => manager.detail(infoHash));
+    stops.push(
+      manager.on((event) => {
+        if (event.infoHash === infoHash && event.type === 'removed') connection.send('removed', { infoHash });
+        else refresh();
+      }),
+    );
+  }
+  if (topics.includes('log')) {
+    const level = params['level'] ?? 'info';
+    if (level !== 'info' && level !== 'warning') throw new ControlError('bad-request', '"level" must be info or warning');
+    stops.push(
+      log.subscribe((line) => {
+        // Failed peers reach here only at verbosity 2, which asked for them.
+        if (level === 'info' || line.level === 'warning') connection.send('log', line);
+      }),
+    );
+  }
+  return { topics };
 }
 
 /** Takes the lock, waiting a moment for a command that holds it; refuses if a daemon does. */

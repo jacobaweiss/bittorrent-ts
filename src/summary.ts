@@ -53,6 +53,19 @@ export interface TorrentSummary {
   retryAt?: string;
 }
 
+/** One torrent in full, for `get` and `show`. */
+export interface TorrentDetail extends TorrentSummary {
+  /** For a torrent added from a magnet link. */
+  magnet?: string;
+  private: boolean;
+  /** The rest is known once the metadata is. */
+  pieceLength?: number;
+  pieceCount?: number;
+  /** Paths below the torrent's root, `/`-separated. Untrusted. */
+  files?: Array<{ path: string; size: number }>;
+  trackers?: string[];
+}
+
 /** What a running torrent adds to its library entry. */
 export interface RunState {
   session: TorrentSession;

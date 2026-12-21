@@ -22,7 +22,7 @@ import { PeerFailureSummary } from './line-output';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { deleteTorrentFiles, findTorrentFiles } from './remove-files';
 import { TorrentSession } from './session';
-import { RunState, summarize, TorrentSummary } from './summary';
+import { RunState, summarize, TorrentDetail, TorrentSummary } from './summary';
 import { printable } from './theme';
 import { parseTorrent, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT } from './tracker';
@@ -54,6 +54,12 @@ export const SAVE_INTERVAL_MS = 30_000;
 /** Errors that trying again won't fix: the user has to do something first. */
 const PERMANENT_ERROR =
   /ENOSPC|EACCES|EPERM|EROFS|no space|permission denied|read-only|already exists|not created by this client|partial download of another torrent|Could not load torrent file|Could not use the torrent's metadata|is saved to .* too/i;
+
+/** Something a subscriber may want to hear about at once. */
+export interface ManagerEvent {
+  type: 'added' | 'removed' | 'changed';
+  infoHash?: string;
+}
 
 export interface ManagerOptions {
   store: LibraryStore;
@@ -127,8 +133,9 @@ export class TorrentManager {
   private dirty = false;
   private saveTimer: NodeJS.Timeout | undefined;
   private stopping = false;
-  /** Called after anything changes, for subscribers. */
-  onChange: (() => void) | undefined;
+  private readonly listeners = new Set<(event: ManagerEvent) => void>();
+  /** Parsed `.torrent`s, by info hash. */
+  private readonly metadataCache = new Map<string, TorrentMetadata>();
 
   constructor(private readonly options: ManagerOptions) {
     this.library = options.library;
@@ -258,7 +265,7 @@ export class TorrentManager {
     if (entry.desired === 'running') {
       this.startRun(entry);
     }
-    this.changed();
+    this.changed('added', infoHash);
     return { summary: this.summary(infoHash), existed: false };
   }
 
@@ -302,9 +309,13 @@ export class TorrentManager {
   }
 
   private async metadataOf(entry: LibraryEntry): Promise<TorrentMetadata | undefined> {
+    const cached = this.metadataCache.get(entry.infoHash);
+    if (cached) return cached;
     const file = await this.options.store.readTorrentFile(entry.infoHash);
     try {
-      return file && parseTorrent(file);
+      const metadata = file && parseTorrent(file);
+      if (metadata) this.metadataCache.set(entry.infoHash, metadata);
+      return metadata;
     } catch {
       return undefined;
     }
@@ -319,6 +330,7 @@ export class TorrentManager {
     await this.save();
     this.failures.delete(infoHash);
     await this.options.store.removeTorrentFile(infoHash);
+    this.metadataCache.delete(infoHash);
     let result: RemoveResult = {};
     if (deleteFiles) {
       const found = metadata && entry.outputPath !== undefined ? await findTorrentFiles(entry.outputPath, metadata) : undefined;
@@ -326,7 +338,7 @@ export class TorrentManager {
       result = { deleted: { files: found?.files.length ?? 0, bytes: found?.bytes ?? 0 } };
     }
     this.options.log.write('info', `Removed ${printable(entry.name) || infoHash}${deleteFiles ? ', and deleted its files' : ''}`, infoHash.slice(0, 8));
-    this.changed();
+    this.changed('removed', infoHash);
     return result;
   }
 
@@ -343,8 +355,33 @@ export class TorrentManager {
     return this.save();
   }
 
-  private changed(): void {
-    this.onChange?.();
+  /** Listens to what happens, for subscribers. Returns a function that stops listening. */
+  on(listener: (event: ManagerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private changed(type: ManagerEvent['type'] = 'changed', infoHash?: string): void {
+    const event: ManagerEvent = { type, ...(infoHash !== undefined && { infoHash }) };
+    this.listeners.forEach((listener) => listener(event));
+  }
+
+  /** Everything known about one torrent. */
+  async detail(infoHash: string): Promise<TorrentDetail> {
+    const summary = this.summary(infoHash);
+    const entry = this.entry(infoHash);
+    const metadata = await this.metadataOf(entry);
+    return {
+      ...summary,
+      ...(entry.source.kind === 'magnet' && { magnet: entry.source.uri }),
+      private: metadata?.isPrivate === true,
+      ...(metadata && {
+        pieceLength: metadata.pieceLength,
+        pieceCount: metadata.pieceHashes.length,
+        files: metadata.files.filter((f) => !f.padding).map((f) => ({ path: f.path.join('/'), size: f.length })),
+        trackers: [...new Set([...(metadata.announce !== undefined ? [metadata.announce] : []), ...(metadata.announceList ?? []).flat()])],
+      }),
+    };
   }
 
   private save(): Promise<void> {

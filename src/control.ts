@@ -33,6 +33,21 @@ function fallbackSocketDir(): string {
   return path.join(os.tmpdir(), `bittorrent-ts-${uid}`);
 }
 
+/**
+ * Makes sure `dir` is a real directory that only this user can open. It may
+ * be in a shared temporary directory, where someone else could have made it
+ * first to listen in.
+ */
+async function privateDirectory(dir: string): Promise<void> {
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const stat = await fs.lstat(dir);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) {
+    throw new Error(`${dir} is not a directory of this user; remove it`);
+  }
+  await fs.chmod(dir, 0o700);
+}
+
 export type ErrorCode = 'bad-request' | 'unknown-method' | 'not-found' | 'ambiguous' | 'exists' | 'invalid' | 'protocol' | 'failed';
 
 /** An error a handler throws to send `code` and `message` back. */
@@ -103,7 +118,7 @@ export class ControlServer {
   static async listen(socketPathname: string, options: ServerOptions): Promise<ControlServer> {
     const isPipe = socketPathname.startsWith('\\\\');
     if (!isPipe) {
-      await fs.mkdir(path.dirname(socketPathname), { recursive: true, mode: 0o700 });
+      await privateDirectory(path.dirname(socketPathname));
       await fs.rm(socketPathname, { force: true });
     }
     let instance: ControlServer | undefined;
@@ -331,6 +346,12 @@ export class ControlClient {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.socket.write(`${JSON.stringify({ id, method, params })}\n`);
     });
+  }
+
+  /** Subscribes to `topics` and calls `listener` with each event. Ends with the connection. */
+  async subscribe(topics: Array<'torrents' | 'torrent' | 'log'>, listener: (event: string, data: unknown) => void, params: Record<string, unknown> = {}): Promise<void> {
+    this.onEvent(listener);
+    await this.call('subscribe', { ...params, topics });
   }
 
   /** Listens to events from subscriptions. Returns a function that stops listening. */
