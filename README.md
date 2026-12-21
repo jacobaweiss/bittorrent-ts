@@ -56,6 +56,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 | `--upload-limit <KiB/s>` | no limit | Upload at most this much to all peers together. `0` turns uploading off. |
 | `--seed` | off | Keep uploading after the download ends, until Ctrl+C. See [Uploading](#uploading). |
 | `-v, --verbose` | off | Print details to stderr: what each tracker and the DHT returned, which client each peer runs, how many connections failed, corrupt pieces. `-vv` also lists every connection that failed, and why. |
+| `--plain` | off | Print progress line by line in a terminal too, instead of the live dashboard. |
 | `--no-color` | color on | Don't use color. Setting `NO_COLOR` does the same. Output that doesn't go to a terminal is never colored. |
 | `-h, --help` | | Print usage and exit. |
 
@@ -84,7 +85,7 @@ bittorrent-ts debian.torrent 'magnet:?xt=urn:btih:...' -o ~/Downloads/
 - `--out` is then always a directory, and each torrent is saved inside it as described below.
 - Each torrent listens on its own port: `--port`, the next one, and so on.
 - `--upload-limit` is shared by all of them.
-- When the output isn't a terminal, every line starts with the torrent's name in brackets, for example `[debian-13.8.0-amd64-netinst.iso] Done: saved ...`.
+- In a terminal, the dashboard shows them all. Otherwise every line starts with the torrent's name in brackets, for example `[debian-13.8.0-amd64-netinst.iso] Done: saved ...`.
 - If one torrent fails, the others go on. The exit code is then 1.
 - Two torrents that would be saved to the same place are refused before anything is written. Give them different `--out` directories in separate runs.
 
@@ -152,7 +153,35 @@ bittorrent-ts debian-13.8.0-amd64-netinst.iso.torrent > download.log 2>&1
 
 ### What you'll see
 
-The CLI first prints the torrent details and how many peers the trackers returned, then a progress line, then a summary:
+#### In a terminal: the dashboard
+
+In a terminal, the client shows a live dashboard of every torrent, redrawn twice a second at the bottom of the screen. Messages such as `Done: saved ...` and, with `-v`, log lines are printed above it and stay:
+
+```
+ bittorrent-ts  1 downloading · 1 seeding                     ↓ 1.9 MiB/s  ↑ 3.8 MiB/s
+
+ ● debian-13.8.0-amd64-netinst.iso                            Downloading · 12 peers
+   ↓ ━━━━━━━━━━━━━━──────────────── 46.9%  337.6 MiB / 720.0 MiB   1.9 MiB/s  ETA 3:21
+   ↑ ━━──────────────────────────────  5.3%  38.1 MiB                 256.0 KiB/s
+
+ ● ubuntu-25.10-desktop-amd64.iso                                  Seeding · 4 peers
+   ↓ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0%  5.6 GiB / 5.6 GiB
+   ↑ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 125.0%  7.0 GiB                  3.6 MiB/s
+
+ Port 6881 · DHT on · UDP on · Port mapping on · Upload limit none · Seed on · Keep partial on
+```
+
+- **Top:** how many torrents are in each state, and the total download and upload speed.
+- **For each torrent:** its status and connected peers, then a download line (share downloaded, amount, speed, time left) and an upload line. The upload percentage is what this run has uploaded as a share of the torrent's size: 125% means one and a quarter copies have gone to other peers.
+- **Bottom:** the options in effect.
+
+When the torrents don't fit, each gets a single line with the same numbers, and the ones that still don't fit are counted at the bottom. The dashboard follows the terminal's size when you resize it. When the client exits, the final state stays on screen.
+
+Use `--plain` to get the line-by-line output described next in a terminal too.
+
+#### Line by line
+
+When the output is redirected, with `--plain`, or in a terminal that can't redraw (`TERM=dumb`), the CLI first prints the torrent details and how many peers the trackers returned, then a progress line, then a summary:
 
 ```
 Torrent:   demo.iso

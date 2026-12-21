@@ -5,6 +5,7 @@ import { ClientEvent, downloadFromMagnetLink, downloadFromTorrentFile } from './
 import { parseHostPort } from './dht';
 import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
+import { Dashboard } from './dashboard';
 import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
 import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
@@ -49,6 +50,7 @@ Options:
   --seed               Keep uploading after the download ends, until Ctrl+C
   -v, --verbose        Print details about peers, trackers, and the DHT. Twice
                        (-vv) also lists every peer connection that fails.
+  --plain              Print progress line by line instead of the live dashboard
   --no-color           Don't use color (also: set NO_COLOR)
   -h, --help           Show this help
 
@@ -62,6 +64,8 @@ export interface CliArgs {
   /** 0: only results and errors, 1: details, 2: also every peer that fails. */
   verbose: number;
   color: boolean;
+  /** Line-by-line output even in a terminal. */
+  plain: boolean;
   /** A `.torrent` file or a magnet link. */
   /** `.torrent` paths and magnet links. Empty with `--help`. */
   sources: string[];
@@ -105,6 +109,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         'dht-bootstrap': { type: 'string', multiple: true },
         verbose: { type: 'boolean', short: 'v', multiple: true },
         'no-color': { type: 'boolean' },
+        plain: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     });
@@ -131,6 +136,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   }
   const help = values.help === true;
   const color = values['no-color'] !== true;
+  const plain = values.plain === true;
   const verbose = Math.min(values.verbose?.length ?? 0, 2);
 
   let port = DEFAULT_PORT;
@@ -171,7 +177,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, color, port, dht, udp, mapPort, keep, seed, sources: [] };
+    return { help, verbose, color, plain, port, dht, udp, mapPort, keep, seed, sources: [] };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
@@ -192,6 +198,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     help,
     verbose,
     color,
+    plain,
     port,
     dht,
     udp,
@@ -228,6 +235,21 @@ function colorUsage(theme: Theme): string {
   );
 }
 
+/** The options in effect, for the dashboard. */
+export function describeSettings(args: CliArgs): string[] {
+  const onOff = (on: boolean): string => (on ? 'on' : 'off');
+  const limit = args.uploadLimit === undefined ? 'none' : args.uploadLimit === 0 ? 'no uploads' : `${args.uploadLimit} KiB/s`;
+  return [
+    `Port ${args.port === 0 ? 'any' : args.port}`,
+    `DHT ${onOff(args.dht)}`,
+    `UDP ${onOff(args.udp)}`,
+    `Port mapping ${onOff(args.mapPort)}`,
+    `Upload limit ${limit}`,
+    `Seed ${onOff(args.seed)}`,
+    `Keep partial ${onOff(args.keep)}`,
+  ];
+}
+
 /** Paths are compared like this, so that two torrents are never saved to one place. */
 function pathKey(p: string): string {
   const resolved = path.resolve(p);
@@ -257,7 +279,7 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   const theme = themeFor(io, io.stdout, args.color);
   const errTheme = themeFor(io, io.stderr, args.color);
   const sessions = args.sources.map((source) => new TorrentSession(source));
-  const output: CliOutput = new LineOutput(sessions, {
+  const outputOptions = {
     stdout: io.stdout,
     stderr: io.stderr,
     theme,
@@ -265,16 +287,23 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     verbose: args.verbose,
     seed: args.seed,
     keep: args.keep,
-  });
+  };
+  const output: CliOutput =
+    io.stdout.isTTY && !args.plain && process.env['TERM'] !== 'dumb'
+      ? new Dashboard(sessions, { ...outputOptions, settings: describeSettings(args) })
+      : new LineOutput(sessions, outputOptions);
+  // Shows the cursor again however the process ends.
+  const restoreCursor = (): void => void (output instanceof Dashboard && io.stdout.write('\x1b[?25h'));
+  process.once('exit', restoreCursor);
 
   let interrupted: NodeJS.Signals | undefined;
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interrupted) {
-      io.stderr.write('\nForcing exit.\n');
+      output.notice('Forcing exit.');
       process.exit(SIGNAL_EXIT_CODES[signal] ?? 1);
     }
     interrupted = signal;
-    io.stderr.write(`\nReceived ${signal}, stopping (press Ctrl+C again to force)...\n`);
+    output.notice(`Received ${signal}, stopping (press Ctrl+C again to force)...`);
     sessions.forEach((session) => session.controller.abort());
   };
   process.on('SIGINT', onSignal);
@@ -324,12 +353,13 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
 
   try {
     await Promise.all(sessions.map(run));
-    output.close();
     if (sessions.every((session) => session.status === 'done')) {
       return 0;
     }
     return interrupted ? (SIGNAL_EXIT_CODES[interrupted] ?? 1) : 1;
   } finally {
+    output.close();
+    process.off('exit', restoreCursor);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
   }

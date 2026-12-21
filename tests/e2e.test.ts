@@ -474,6 +474,25 @@ describe('end-to-end', () => {
     expect(full).not.toContain('failed in the last');
   }, 20_000);
 
+  it('shows the live dashboard in a terminal, and line-by-line output with --plain', async () => {
+    const { torrentPath, payload } = await setupSwarm([{ latencyMs: 5 }]);
+    const tty = captureIO(true);
+    expect(await runInProcess(['--no-dht', '-p', '0', torrentPath, '-o', path.join(dir, 'a.bin')], tty)).toBe(0);
+    expect((await fs.readFile(path.join(dir, 'a.bin'))).equals(payload)).toBe(true);
+    const screen = tty.out();
+    expect(screen).toContain('\x1b[?25l'); // drawn in place, with the cursor hidden
+    expect(screen.endsWith('\n\x1b[?25h')).toBe(true);
+    const final = screen.slice(screen.lastIndexOf('\x1b[J') + 3);
+    expect(final).toMatch(/● e2e-payload\.bin +Done/);
+    expect(final).toContain('Port mapping off');
+    expect(screen).toMatch(/Done:.* saved .*a\.bin \(97\.7 KiB\)/);
+
+    const plain = captureIO(true);
+    expect(await runInProcess(['--no-dht', '--plain', '-p', '0', torrentPath, '-o', path.join(dir, 'b.bin')], plain)).toBe(0);
+    expect(plain.out()).not.toContain('\x1b[?25l');
+    expect(plain.out()).toContain(`Torrent:   ${TORRENT_NAME}`);
+  }, 20_000);
+
   describe('with several torrents', () => {
     /** A second torrent with its own tracker and seed, saved as `name`. */
     async function another(name: string, trackerOptions: MockTrackerOptions = {}) {

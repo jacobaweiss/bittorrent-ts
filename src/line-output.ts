@@ -143,6 +143,8 @@ export interface CliOutput {
   event(session: TorrentSession, event: ClientEvent): void;
   /** A torrent's client has returned or failed. */
   finished(session: TorrentSession, interrupted: boolean): void;
+  /** A message from the CLI itself, such as that Ctrl+C was pressed. */
+  notice(text: string): void;
   /** Every torrent has finished. */
   close(): void;
 }
@@ -240,6 +242,11 @@ export class LineOutput implements CliOutput {
     } else if (interrupted && !this.options.keep) {
       stderr.write(`${p}The partial download was removed.\n`);
     }
+  }
+
+  notice(text: string): void {
+    this.displays.forEach((display) => display.finish());
+    this.options.stderr.write(`\n${text}\n`);
   }
 
   close(): void {
