@@ -49,7 +49,8 @@ export const dashboardCommand: Command = {
 
 A live, full-screen view of every torrent in your library. Leaving it with
 q, Esc or Ctrl+C doesn't stop anything: the daemon keeps downloading and
-seeding in the background. Press ? in the dashboard to see every key.
+seeding in the background. Enter on a torrent shows everything about it:
+files, peers, trackers and pieces. Press ? in the dashboard to see every key.
 Running bittorrent-ts with nothing else opens it too.
 
 Options:

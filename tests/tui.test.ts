@@ -230,8 +230,8 @@ describe('dashboard frames', () => {
     expect(lines[7]).toMatch(/^ ● torrent-2\.iso +Paused$/);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
     expect(lines[23]).toBe(' ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit');
-    dash.handleKey('enter');
-    expect(dash.render(100, 24, NOW)[22]).toBe(' Everything about #1 debian.iso: bittorrent-ts show 1');
+    dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
+    expect(dash.render(100, 24, NOW)[0]).toMatch(/^ debian\.iso +Downloading $/);
   });
 
   it('explains an empty library', () => {

@@ -65,7 +65,7 @@ export const LIST_HELP: ReadonlyArray<[string, string]> = [
   ['↑ ↓  j k', 'Select a torrent'],
   ['PgUp PgDn', 'Select a page up or down'],
   ['g G  Home End', 'Select the first or the last'],
-  ['Enter  l', 'How to see everything about it'],
+  ['Enter  l', 'Everything about it: files, peers, trackers, pieces'],
   ['Tab  1-6', 'Show all, downloading, seeding, paused, done or failed ones'],
   ['s  S', 'Sort: added, name, progress, speeds, ratio, time left; S reverses'],
   ['/', 'Find torrents by name (Esc clears)'],
@@ -129,6 +129,12 @@ export class ListView {
 
   selected(): TorrentSummary | undefined {
     return this.visible().find((t) => t.infoHash === this.selectedHash);
+  }
+
+  /** Selects `infoHash`, as the show view's `[` and `]` do, so that going back finds it selected. */
+  select(infoHash: string): void {
+    this.selectedHash = infoHash;
+    this.followSelection();
   }
 
   /** Whether keys go to the name search. */

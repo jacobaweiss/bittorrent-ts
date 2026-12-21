@@ -1,19 +1,23 @@
 import type { KeyInput } from '../dashboard';
-import { ControlClient, NotRunningError } from '../control';
+import { ControlClient, NotRunningError, RemoteError } from '../control';
 import type { DaemonInfo } from '../daemon';
 import type { LogLine } from '../daemon-log';
 import { errorMessage } from '../errors';
 import { formatDuration, formatSpeed } from '../format';
 import { displayName, torrentLabel } from '../list-view';
-import { TorrentSummary } from '../summary';
+import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
 import { statusCounts, totalSpeeds } from '../torrent-rows';
+import { DetailFeed } from './detail-feed';
 import { Key } from './keys';
 import { LIST_HELP, ListView } from './list-view';
 import { ProcessLike, restoreOnExit, Screen, TerminalOutput } from './screen';
-import { loadUiState, saveUiState } from './ui-state';
+import { PEER_FLAGS } from './show-tabs';
+import { MIN_SHOW_SIZE, SHOW_HELP, SHOW_TABS, ShowView, tooSmall } from './show-view';
+import { SpeedHistory } from './sparkline';
+import { loadUiState, saveUiState, UiState } from './ui-state';
 
 /** How often to try the daemon again after it went away. */
 export const RECONNECT_MS = 1000;
@@ -119,9 +123,10 @@ export interface DashboardResult {
  * Leaving never stops the daemon.
  */
 export async function runDashboard(options: DashboardOptions): Promise<DashboardResult> {
-  const app = new DashboardApp(options, new ListView(await loadUiState(options.home)));
+  const state = await loadUiState(options.home);
+  const app = new DashboardApp(options, new ListView(state), state.showTab);
   const result = await app.run();
-  await saveUiState(options.home, app.list.state);
+  await saveUiState(options.home, app.uiState);
   return result;
 }
 
@@ -141,11 +146,30 @@ export class DashboardApp implements FeedEvents {
   private showHelp = false;
   private screen: Screen | undefined;
   private quit: ((result: DashboardResult) => void) | undefined;
+  /** The show view of one torrent, while it's open. */
+  private show: ShowView | undefined;
+  /** The show view's tab, for the next torrent opened. */
+  private showTab: number;
+  private detailFeed: DetailFeed | undefined;
+  readonly history = new SpeedHistory();
 
   constructor(
     private readonly options: DashboardOptions,
     readonly list: ListView,
-  ) {}
+    showTab?: string,
+  ) {
+    this.showTab = Math.max(0, SHOW_TABS.findIndex((name) => name === showTab));
+  }
+
+  /** What to remember for next time. */
+  get uiState(): UiState {
+    return { ...this.list.state, showTab: SHOW_TABS[this.show?.tab ?? this.showTab] as string };
+  }
+
+  /** The torrent whose show view is open. */
+  get shown(): ShowView | undefined {
+    return this.show;
+  }
 
   /** Takes over the terminal until the user leaves. */
   run(): Promise<DashboardResult> {
@@ -164,12 +188,20 @@ export class DashboardApp implements FeedEvents {
       ...(options.proc && { proc: options.proc }),
     });
     const feed = new DaemonFeed(options.home, this, options.retryMs);
-    // Once a second, for the uptime and the "Retry in" countdowns.
-    const ticker = setInterval(() => screen.update(), 1000);
+    this.detailFeed = new DetailFeed(options.home, {
+      detail: (detail) => this.detail(detail),
+      removed: (infoHash) => this.removed(infoHash),
+    });
+    // Once a second, for the uptime, the "Retry in" countdowns and the speed history.
+    const ticker = setInterval(() => {
+      this.history.record(this.torrentList);
+      screen.update();
+    }, 1000);
     return new Promise<DashboardResult>((resolve) => {
       this.quit = (result) => {
         clearInterval(ticker);
         feed.close();
+        this.detailFeed?.close();
         stopListening();
         screen.close();
         resolve(result);
@@ -184,12 +216,34 @@ export class DashboardApp implements FeedEvents {
     this.version = version;
     this.isConnected = true;
     this.disconnectReason = undefined;
+    // Back after the daemon went away: follow the open torrent again.
+    if (this.show) this.detailFeed?.open(this.show.infoHash);
     this.screen?.update();
   }
 
   torrents(list: TorrentSummary[]): void {
     this.torrentList = list;
     this.list.setTorrents(list);
+    if (this.show) {
+      const open = list.find((t) => t.infoHash === this.show?.infoHash);
+      if (open) this.show.setSummary(open);
+      else this.removed(this.show.infoHash);
+    }
+    this.screen?.update();
+  }
+
+  /** The open torrent's detail, from the daemon. */
+  detail(detail: TorrentDetail): void {
+    this.show?.setDetail(detail);
+    this.screen?.update();
+  }
+
+  /** The open torrent was removed: back to the list, saying so. */
+  removed(infoHash: string): void {
+    const show = this.show;
+    if (show?.infoHash !== infoHash) return;
+    this.closeShow();
+    this.say(`${torrentLabel(show.torrent, this.options.theme)} was removed from the library.`);
     this.screen?.update();
   }
 
@@ -218,13 +272,86 @@ export class DashboardApp implements FeedEvents {
       this.showHelp = true;
       return;
     }
+    if (this.show) {
+      this.handleShowKey(this.show, key);
+      return;
+    }
     const action = this.list.handleKey(key);
     if (action?.type === 'quit') {
       this.leave();
     } else if (action?.type === 'open') {
-      // The show view of one torrent goes here.
-      const t = action.torrent;
-      this.say(`Everything about ${torrentLabel(t, this.options.theme)}: bittorrent-ts show ${t.number}`);
+      this.openShow(action.torrent);
+    }
+  }
+
+  private handleShowKey(show: ShowView, key: Key): void {
+    const action = show.handleKey(key);
+    switch (action?.type) {
+      case 'back':
+        this.closeShow();
+        break;
+      case 'quit':
+        this.leave();
+        break;
+      case 'step': {
+        // Through the list as it's shown: the same filter, search and order.
+        const list = this.list.visible();
+        const next = list[list.findIndex((t) => t.infoHash === show.infoHash) + action.by];
+        if (next) {
+          this.list.select(next.infoHash);
+          this.openShow(next);
+        } else {
+          this.say(this.options.theme.dim(action.by > 0 ? 'That was the last torrent in the list.' : 'That was the first torrent in the list.'));
+        }
+        break;
+      }
+      case 'recheck':
+        void this.recheck(show.torrent);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private openShow(torrent: TorrentSummary): void {
+    this.showTab = this.show?.tab ?? this.showTab;
+    this.show = new ShowView(torrent, this.showTab, (infoHash) => this.history.of(infoHash));
+    this.message = undefined;
+    this.detailFeed?.open(torrent.infoHash);
+  }
+
+  /** Back to the list, with the selection and scroll it had. */
+  private closeShow(): void {
+    if (!this.show) return;
+    this.showTab = this.show.tab;
+    this.show = undefined;
+    this.detailFeed?.close();
+  }
+
+  /** `c`: has the daemon hash every piece on disk again (Story 44's `recheck`). */
+  private async recheck(t: TorrentSummary): Promise<void> {
+    const { theme } = this.options;
+    const label = torrentLabel(t, theme);
+    try {
+      await this.callDaemon('recheck', { id: t.infoHash });
+      this.say(`Checking every piece of ${label} again.`);
+    } catch (err) {
+      if (err instanceof RemoteError && err.code === 'unknown-method') {
+        this.say(theme.warning("Recheck isn't available in this version."));
+      } else {
+        this.say(theme.error(`Could not recheck ${displayName(t)}: ${printable(errorMessage(err))}`));
+      }
+    }
+    this.screen?.update();
+  }
+
+  /** One request to the daemon, on a connection of its own. */
+  private async callDaemon<T>(method: string, params: Record<string, unknown>): Promise<T> {
+    const client = await ControlClient.connect(this.options.home, { timeoutMs: 3000 });
+    try {
+      return await client.call<T>(method, params);
+    } finally {
+      client.close();
     }
   }
 
@@ -236,11 +363,20 @@ export class DashboardApp implements FeedEvents {
   /** One frame: at most `height` lines, none wider than `width`. */
   render(width: number, height: number, now = Date.now()): string[] {
     const { theme } = this.options;
-    const status = this.statusLine(now);
+    if (this.show && !this.showHelp && (width < MIN_SHOW_SIZE.width || height < MIN_SHOW_SIZE.height)) {
+      return tooSmall(width, height, theme);
+    }
+    const status = this.statusLine(width, now);
     const keys = this.keyBar(width);
-    const bodyHeight = Math.max(0, height - 3);
-    const body = this.showHelp ? this.helpLines(bodyHeight) : this.list.render({ width, height: bodyHeight, theme, now });
-    let lines = [this.header(width, now), ...body.slice(0, bodyHeight)];
+    let lines: string[];
+    if (this.showHelp) {
+      lines = [this.header(width, now), ...this.helpLines(Math.max(0, height - 3))];
+    } else if (this.show) {
+      lines = this.show.render({ width, height: Math.max(0, height - 2), theme, now });
+    } else {
+      lines = [this.header(width, now), ...this.list.render({ width, height: Math.max(0, height - 3), theme, now })];
+    }
+    lines = lines.slice(0, Math.max(0, height - 2));
     if (!this.isConnected && this.info) {
       // The last frame, dimmed, until the daemon is back.
       lines = lines.map((line) => theme.dim(stripColor(line)));
@@ -271,14 +407,16 @@ export class DashboardApp implements FeedEvents {
     return candidates.find((c) => visibleWidth(c) <= width) ?? (candidates.at(-1) as string);
   }
 
-  private statusLine(now: number): string {
+  private statusLine(width: number, now: number): string {
     const { theme } = this.options;
     if (!this.isConnected) {
       const why = this.disconnectReason !== undefined ? ` ${printable(this.disconnectReason)}` : '';
       return ` ${theme.warning(this.info ? 'Disconnected — reconnecting…' : 'Connecting…')}${theme.dim(why)}`;
     }
     if (this.message && this.message.until > now) return ` ${this.message.text}`;
-    const selected = this.list.selected();
+    const about = this.show?.statusText(theme, width);
+    if (about !== undefined) return about;
+    const selected = this.show ? undefined : this.list.selected();
     if (selected?.state === 'failed' && selected.error !== undefined) {
       return ` ${theme.error(`${displayName(selected)}: ${printable(selected.error)}`)}`;
     }
@@ -296,21 +434,25 @@ export class DashboardApp implements FeedEvents {
   private keyBar(width: number): string {
     const { theme } = this.options;
     if (this.showHelp) return theme.dim(' Press any key to go back');
-    const sets = this.list.keys().map((set) => ` ${set.join('  ')}`);
+    const sets = (this.show ? this.show.keys() : this.list.keys()).map((set) => ` ${set.join('  ')}`);
     return theme.dim(sets.find((s) => visibleWidth(s) <= width) ?? (sets.at(-1) as string));
   }
 
   private helpLines(height: number): string[] {
     const { theme } = this.options;
-    const keyWidth = Math.max(...LIST_HELP.map(([key]) => visibleWidth(key)));
-    const lines = [
-      '',
-      ` ${theme.heading('Keys')}`,
-      '',
-      ...LIST_HELP.map(([key, what]) => `   ${theme.download(padEnd(key, keyWidth))}  ${what}`),
-      '',
-      theme.dim('   The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop'),
-    ];
+    const help = this.show ? [...SHOW_HELP, ...PEER_FLAGS] : LIST_HELP;
+    const keyWidth = Math.max(...help.map(([key]) => visibleWidth(key)));
+    const entry = ([key, what]: readonly [string, string]): string => `   ${theme.download(padEnd(key, keyWidth))}  ${what}`;
+    const lines = this.show
+      ? ['', ` ${theme.heading('Keys')}`, '', ...SHOW_HELP.map(entry), '', ` ${theme.heading('Peer flags')}`, '', ...PEER_FLAGS.map(entry)]
+      : [
+          '',
+          ` ${theme.heading('Keys')}`,
+          '',
+          ...LIST_HELP.map(entry),
+          '',
+          theme.dim('   The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop'),
+        ];
     // Without the blank lines when that's what it takes to show every key.
     return lines.length <= height ? lines : lines.filter((line) => line !== '');
   }

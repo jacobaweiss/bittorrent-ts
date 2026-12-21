@@ -37,7 +37,11 @@ export function fraction(t: Pick<TorrentSummary, 'size' | 'state' | 'doneBytes'>
 
 export function percent(t: TorrentSummary): string {
   const f = fraction(t);
-  if (f === undefined) return '-';
+  return f === undefined ? '-' : percentText(f);
+}
+
+/** `45.2%`, rounded down so that it says 100% only when it's all there. */
+export function percentText(f: number): string {
   return f >= 1 ? '100%' : `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
 }
 

@@ -365,13 +365,49 @@ At the top: total speeds, how many torrents are in each state, how long the daem
 | `Tab` (or `1` to `6`) | Show all torrents, or only those downloading, seeding, paused, done, or failed. |
 | `s` | Sort by when they were added, name, progress, download speed, upload speed, ratio, or time left. `S` reverses. |
 | `/` | Find torrents by name as you type. `Enter` keeps the search, `Esc` clears it. |
-| `Enter` (or `l`) | Say how to see everything about the selected torrent. |
+| `Enter` (or `l`) | Open the selected torrent: see [one torrent](#one-torrent) below. |
 | `?` | List every key. |
 | `q`, `Esc` or `Ctrl+C` | Leave the dashboard. |
 
 Leaving the dashboard never stops anything: the daemon goes on downloading and seeding, and the dashboard says so as it closes. Stop it with `bittorrent-ts daemon stop`. If the daemon stops while the dashboard is open, the dashboard keeps showing the last state, dimmed, with `Disconnected — reconnecting…`, and comes back by itself when the daemon does.
 
-If the daemon isn't running, the dashboard asks whether to start it. `--start` starts it without asking, and `--no-start` refuses (exit code 3). Plain `bittorrent-ts` asks too, and prints the list instead if you say no. The dashboard needs a terminal: in a pipe, or with `TERM=dumb`, use `bittorrent-ts list`. The tab, sort and selected torrent are remembered for next time in `ui.json` in the state directory.
+#### One torrent
+
+`Enter` on a torrent opens everything about it, full screen, and updates it every second:
+
+```
+ debian-13.8.0-amd64-netinst.iso                                                     Downloading
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────  46.9%  337.6 MiB of 720.0 MiB
+ ↓ 1.9 MiB/s  ↑ 256.0 KiB/s  ETA 3:21  12/80 peers  ratio 0.05
+  Overview   Files 1  [Peers 12]  Trackers 2   Pieces
+
+   Address              Client              Flags   Has            ↓            ↑  From
+ ❯ 203.0.113.7:51413    Transmission 4.0.6  D       100%   612.4 KiB/s            -  tracker
+   [2001:db8::4]:6881   qBittorrent 4.6.5   DUI      87%   401.0 KiB/s   88.2 KiB/s  incoming
+   198.51.100.23:6881   Deluge 2.1.1        dX       42%             -   30.5 KiB/s  PEX
+```
+
+The header stays on every tab:
+
+- **Overview:** where it's saved, size and pieces, info hash, private or not, source, when it was added and completed, what this run and all runs downloaded and uploaded, ratio, bytes wasted on corrupt pieces, port, the torrent's comment, and its last error. Underneath, the download and upload speed of the last two minutes.
+- **Files:** each file's size and how much of it is done. Long paths are shortened in the middle, and the selected file's full path shows below.
+- **Peers:** the connected peers, fastest first. The flags are those other clients use: `D` downloading from it (`d`: we'd like to, but it's choking us), `U` uploading to it (`u`: it would like us to), `O` it has our rotating upload slot, `S` snubbed (it left a request unanswered), `I` it connected to us, `X` found through PEX, `H` through the DHT.
+- **Trackers:** how each tracker last answered, and when it's asked again; then the DHT and PEX.
+- **Pieces:** a map of the pieces, one cell for each, or for a group of them in a big torrent (`█` have, `▓▒` some of the group, `░` missing; pieces being downloaded are highlighted).
+
+A paused or finished torrent has no peers, and its trackers aren't asked. How much of each file is done, and the piece map, show while the torrent runs (a finished one shows every piece). A magnet link shows only the overview until its metadata arrives. Below 40×12 the terminal is too small, and the dashboard says so until it's bigger.
+
+| Key | Action |
+|---|---|
+| `Tab`, `Shift+Tab` (or `1` to `5`) | Switch tabs. The tab is kept for the next torrent you open. |
+| `[` `]` | The previous or next torrent in the list, without going back. |
+| `↑` `↓` (or `k` `j`), `PgUp` `PgDn`, `g` `G` | Select a file or a peer, or scroll. |
+| `s` | Sort the files (by name, size or progress) or the peers (by download or upload speed, progress, address or client). |
+| `c` | Check every piece on disk again. |
+| `?` | List every key, and what the peer flags mean. |
+| `Esc`, `q`, `h` or `Backspace` | Back to the list, with the same torrent selected. |
+
+If the daemon isn't running, the dashboard asks whether to start it. `--start` starts it without asking, and `--no-start` refuses (exit code 3). Plain `bittorrent-ts` asks too, and prints the list instead if you say no. The dashboard needs a terminal: in a pipe, or with `TERM=dumb`, use `bittorrent-ts list`. The tab, sort, selected torrent and the tab of the torrent view are remembered for next time in `ui.json` in the state directory.
 
 ### The daemon
 

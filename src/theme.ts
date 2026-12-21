@@ -13,6 +13,8 @@ export interface Theme {
   warning(text: string): string;
   error(text: string): string;
   dim(text: string): string;
+  /** A selected row's key part, in reverse video. Without color the row's `❯` marker shows it alone. */
+  selected(text: string): string;
   /** A progress bar for a fraction from 0 to 1. */
   bar(fraction: number, width: number, kind: 'download' | 'upload' | 'good'): string;
 }
@@ -31,6 +33,7 @@ export function createTheme(level: ColorLevel): Theme {
     warning: c.yellow,
     error: c.red,
     dim: c.dim,
+    selected: c.inverse,
     bar(fraction, width, kind) {
       const filled = Math.round(Math.min(1, Math.max(0, fraction)) * width);
       return colors[kind]('━'.repeat(filled)) + c.dim('─'.repeat(width - filled));

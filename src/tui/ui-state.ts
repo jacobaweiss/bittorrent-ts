@@ -9,6 +9,8 @@ export interface UiState {
   reverse?: boolean;
   /** Info hash of the selected torrent. */
   selected?: string;
+  /** The show view's tab, by name. */
+  showTab?: string;
 }
 
 export function uiStatePath(home: string): string {
@@ -24,12 +26,13 @@ export async function loadUiState(home: string): Promise<UiState> {
     return {};
   }
   if (typeof raw !== 'object' || raw === null) return {};
-  const { filter, sort, reverse, selected } = raw as Record<string, unknown>;
+  const { filter, sort, reverse, selected, showTab } = raw as Record<string, unknown>;
   return {
     ...(typeof filter === 'string' && { filter }),
     ...(typeof sort === 'string' && { sort }),
     ...(typeof reverse === 'boolean' && { reverse }),
     ...(typeof selected === 'string' && /^[0-9a-f]{40}$/.test(selected) && { selected }),
+    ...(typeof showTab === 'string' && { showTab }),
   };
 }
 
