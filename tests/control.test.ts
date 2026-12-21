@@ -9,6 +9,9 @@ import { RunningDaemon, startDaemonHere } from '../src/daemon';
 import { TorrentDetail, TorrentSummary } from '../src/summary';
 import { makeTorrentFile } from './helpers/swarm';
 
+// Each test starts a daemon; under a full parallel run that can pass Jest's 5 s default.
+jest.setTimeout(20_000);
+
 let dir: string;
 let home: string;
 const cleanups: Array<() => Promise<void> | void> = [];

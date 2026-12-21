@@ -20,7 +20,10 @@ npm run build
 ```
 bittorrent-ts <torrent-file>... [options]
 bittorrent-ts '<magnet-link>'... [options]
+bittorrent-ts <command> [arguments]
 ```
+
+Give it torrents and it downloads them here, until they're done or you press Ctrl+C. To have them download in the background instead, and carry on after you close the terminal, use `add` (see [Background downloads](#background-downloads)).
 
 ### Running the CLI
 
@@ -313,6 +316,63 @@ Errors are printed to stderr, prefixed with `Error:`.
 | `No peers found (the DHT found none either). ...` | Neither the trackers nor the DHT gave a single peer within `--peer-timeout`. If `-v` shows `no DHT node answered`, your network may block UDP. |
 | `Tracker returned no peers` | The tracker answered but knows no peers for this torrent, and the client can neither use the DHT nor accept connections. |
 | `All peers disconnected with N of M pieces remaining (no peer connected for 5:00)` | No peer was connected for the whole `--peer-timeout`, even after re-announcing and retrying. The last few peer errors are listed; run with `-vv` to see them all, along with what each tracker returned. |
+
+## Background downloads
+
+`add` puts torrents in your library, and a background process (the daemon) downloads them. They carry on after you close the terminal, and after a restart of the daemon.
+
+```sh
+bittorrent-ts add ubuntu.torrent 'magnet:?xt=urn:btih:...'   # starts the daemon if needed
+bittorrent-ts list            # what's in the library, and how it's going
+bittorrent-ts show 1          # everything about torrent 1: files, trackers, totals
+bittorrent-ts pause 1         # stays paused until resumed, also after a restart
+bittorrent-ts resume 1        # also tries a failed torrent again now
+bittorrent-ts remove 1        # forget it; its files stay
+bittorrent-ts remove 1 --delete-files   # forget it and delete what it downloaded (asks first)
+```
+
+A torrent is named by its number in `list`, or by the start of its info hash (at least 4 characters). `pause`, `resume` and `remove` take several, and `pause --all` and `resume --all` act on every torrent. `list --json` and `show --json` print JSON, and `list` in a pipe prints one tab-separated line per torrent: number, info hash, state, bytes done, size, download and upload speed (bytes per second), name.
+
+Files are saved into the current directory of `add`, or the one given with `-o`. `list` and `show` work while the daemon is stopped: they show the last known state. So do `pause` and `remove`. `add --paused` doesn't start the daemon either.
+
+A failed torrent (no peers, tracker down) is tried again after 1, 5, 15, then every 30 minutes. One that can't succeed until you do something (disk full, permission denied, a file in the way) waits for `resume`.
+
+### The daemon
+
+```sh
+bittorrent-ts daemon start    # in the background; add and resume do this for you
+bittorrent-ts daemon status   # running? since when, with which settings
+bittorrent-ts daemon stop     # every torrent stops, and continues on the next start
+bittorrent-ts daemon run      # in this terminal, printing what it does, until Ctrl+C
+```
+
+Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` on macOS, `~/.local/state/bittorrent-ts` on Linux (or `$XDG_STATE_HOME`), `%LOCALAPPDATA%\bittorrent-ts` on Windows. Set `BITTORRENT_TS_HOME`, or pass `--home <dir>` to any command, to use another one; each directory has its own daemon and library. It holds:
+
+- `library.json`: your torrents (with `library.json.bak`, the previous version)
+- `torrents/`: a copy of each `.torrent`, so the original can be moved or deleted
+- `daemon.log`: what the daemon did, rotated at 5 MiB
+- `config.json`: settings, if you want to change any (optional)
+
+`config.json` takes the same settings as the download options, for every torrent the daemon runs:
+
+```json
+{
+  "port": 6881,
+  "dht": true,
+  "udp": true,
+  "portMapping": true,
+  "uploadLimit": 500,
+  "peerTimeout": 300,
+  "downloadDir": "/Users/me/Downloads",
+  "dhtBootstrap": ["router.bittorrent.com:6881"]
+}
+```
+
+`daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Each running torrent listens on its own port, counting up from `port`.
+
+To start the daemon when you log in, have your system run `bittorrent-ts daemon run`: a launchd agent on macOS (`~/Library/LaunchAgents`, with `KeepAlive` off so `daemon stop` sticks), or a systemd user service on Linux. Run it with the same `BITTORRENT_TS_HOME`, if you set one.
+
+Subcommands exit with 0 on success, 1 on failure, 2 for a mistake in the command (an unknown option, or a torrent that isn't in the library), and 3 when the daemon isn't running and `--no-start` said not to start it (also `daemon status` when it isn't running).
 
 ## Development
 

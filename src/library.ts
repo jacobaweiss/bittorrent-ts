@@ -118,16 +118,16 @@ export function recordTotals(library: Library, infoHash: string, run: Partial<Li
   }));
 }
 
-export type Lookup =
-  | { found: LibraryEntry; number: number }
-  | { error: 'not-found' | 'ambiguous' | 'invalid'; matches: LibraryEntry[] };
+export type Lookup<T extends { infoHash: string } = LibraryEntry> =
+  | { found: T; number: number }
+  | { error: 'not-found' | 'ambiguous' | 'invalid'; matches: T[] };
 
 /**
  * Finds a torrent by its number in the list (from 1), its info hash, or a
  * unique prefix of it of at least 4 hex characters. A number wins over a
  * prefix made only of digits.
  */
-export function findEntry(library: Library, id: string): Lookup {
+export function findEntry<T extends { infoHash: string }>(library: { torrents: readonly T[] }, id: string): Lookup<T> {
   const { torrents } = library;
   const trimmed = id.trim().toLowerCase();
   if (/^\d+$/.test(trimmed)) {
@@ -149,7 +149,7 @@ export function findEntry(library: Library, id: string): Lookup {
 }
 
 /** Says why `findEntry` found nothing, in a sentence. */
-export function describeLookupError(id: string, lookup: Exclude<Lookup, { found: LibraryEntry }>): string {
+export function describeLookupError(id: string, lookup: { error: 'not-found' | 'ambiguous' | 'invalid'; matches: readonly unknown[] }): string {
   switch (lookup.error) {
     case 'invalid':
       return `"${id}" is not a torrent number or info hash`;
