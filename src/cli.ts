@@ -5,7 +5,7 @@ import { ClientEvent, downloadFromMagnetLink, downloadFromTorrentFile } from './
 import { parseHostPort } from './dht';
 import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
-import { Dashboard } from './dashboard';
+import { Dashboard, KeyInput } from './dashboard';
 import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
 import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
@@ -216,6 +216,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
 export interface CliIO {
   stdout: NodeJS.WritableStream & { isTTY?: boolean };
   stderr: NodeJS.WritableStream & { isTTY?: boolean };
+  /** Keys for the dashboard, if this is a terminal. */
+  stdin?: KeyInput;
   /** Default: whatever the terminal supports. */
   colorLevel?: ColorLevel;
 }
@@ -279,24 +281,8 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   const theme = themeFor(io, io.stdout, args.color);
   const errTheme = themeFor(io, io.stderr, args.color);
   const sessions = args.sources.map((source) => new TorrentSession(source));
-  const outputOptions = {
-    stdout: io.stdout,
-    stderr: io.stderr,
-    theme,
-    errTheme,
-    verbose: args.verbose,
-    seed: args.seed,
-    keep: args.keep,
-  };
-  const output: CliOutput =
-    io.stdout.isTTY && !args.plain && process.env['TERM'] !== 'dumb'
-      ? new Dashboard(sessions, { ...outputOptions, settings: describeSettings(args) })
-      : new LineOutput(sessions, outputOptions);
-  // Shows the cursor again however the process ends.
-  const restoreCursor = (): void => void (output instanceof Dashboard && io.stdout.write('\x1b[?25h'));
-  process.once('exit', restoreCursor);
-
   let interrupted: NodeJS.Signals | undefined;
+  let output: CliOutput;
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interrupted) {
       output.notice('Forcing exit.');
@@ -308,6 +294,31 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
+  const outputOptions = {
+    stdout: io.stdout,
+    stderr: io.stderr,
+    theme,
+    errTheme,
+    verbose: args.verbose,
+    seed: args.seed,
+    keep: args.keep,
+  };
+  output =
+    io.stdout.isTTY && !args.plain && process.env['TERM'] !== 'dumb'
+      ? new Dashboard(sessions, {
+          ...outputOptions,
+          settings: describeSettings(args),
+          ...(io.stdin !== undefined && { keys: { input: io.stdin, onQuit: () => onSignal('SIGINT') } }),
+        })
+      : new LineOutput(sessions, outputOptions);
+  // Shows the cursor again however the process ends.
+  const restoreCursor = (): void => {
+    if (output instanceof Dashboard) {
+      output.stopReadingKeys();
+      io.stdout.write('\x1b[?25h');
+    }
+  };
+  process.once('exit', restoreCursor);
 
   // With several torrents, --out is a directory.
   const out = args.out !== undefined && sessions.length > 1 && !/[\\/]$/.test(args.out) ? args.out + path.sep : args.out;
@@ -353,10 +364,13 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
 
   try {
     await Promise.all(sessions.map(run));
-    if (sessions.every((session) => session.status === 'done')) {
-      return 0;
+    if (sessions.some((session) => session.status === 'failed')) {
+      return 1;
     }
-    return interrupted ? (SIGNAL_EXIT_CODES[interrupted] ?? 1) : 1;
+    if (interrupted && !sessions.every((session) => session.status === 'done')) {
+      return SIGNAL_EXIT_CODES[interrupted] ?? 1;
+    }
+    return 0; // done, or stopped one by one from the dashboard
   } finally {
     output.close();
     process.off('exit', restoreCursor);

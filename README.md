@@ -173,7 +173,17 @@ In a terminal, the client shows a live dashboard of every torrent, redrawn twice
 
 - **Top:** how many torrents are in each state, and the total download and upload speed.
 - **For each torrent:** its status and connected peers, then a download line (share downloaded, amount, speed, time left) and an upload line. The upload percentage is what this run has uploaded as a share of the torrent's size: 125% means one and a quarter copies have gone to other peers.
-- **Bottom:** the options in effect.
+- **Bottom:** the options in effect, and the keys you can press.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` (or `k` `j`) | Select a torrent. |
+| `Enter` (or `d`) | Show or hide details of the selected torrent: where it's saved, size and pieces, info hash, source, running time, and its last warning. |
+| `x` | Stop the selected torrent only. Its partial download is kept, and the others go on. |
+| `v` | Change how much is logged above the dashboard: nothing, details with failed peers summed up (like `-v`), or everything (like `-vv`). |
+| `q` or `Ctrl+C` | Stop everything, as Ctrl+C does without the dashboard. |
+
+Keys are read only when the input is a terminal.
 
 When the torrents don't fit, each gets a single line with the same numbers, and the ones that still don't fit are counted at the bottom. The dashboard follows the terminal's size when you resize it. When the client exits, the final state stays on screen.
 
@@ -274,8 +284,8 @@ See [Resuming a download](#resuming-a-download). Pressing Ctrl+C a second time e
 
 | Code | Meaning |
 |---|---|
-| `0` | Download finished and every piece verified (with `--seed`, also after Ctrl+C ended the seeding). |
-| `1` | Error: invalid arguments, unreadable or invalid torrent, tracker failure, or every peer failed. |
+| `0` | Every download finished and every piece verified (with `--seed`, also after Ctrl+C ended the seeding). Torrents stopped one by one with `x` in the dashboard don't count as errors. |
+| `1` | Error: invalid arguments, unreadable or invalid torrent, tracker failure, or every peer failed. With several torrents, any one failing. |
 | `130` | Interrupted by Ctrl+C (`SIGINT`). |
 | `143` | Terminated by `SIGTERM`. |
 

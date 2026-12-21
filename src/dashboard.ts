@@ -263,6 +263,37 @@ function renderCompact(session: TorrentSession, { theme, width }: DashboardView,
   return ` ${dot(session, theme, selected)} ${padEnd(theme.name(session.name), nameWidth)}  ${cells.join('  ')}`.trimEnd();
 }
 
+/** Lines about one torrent, for the details view. */
+function describeSession(session: TorrentSession, theme: Theme): string[] {
+  const row = (label: string, value: string): string => `     ${theme.label(label.padEnd(11))}${value}`;
+  const { torrent, progress } = session;
+  const lines: string[] = [];
+  if (session.outputPath !== undefined) {
+    lines.push(row('Saving to', printable(session.outputPath) + (torrent?.isMultiFile ? path.sep : '')));
+  }
+  if (torrent) {
+    const files = torrent.isMultiFile ? ` · ${torrent.files.filter((f) => !f.padding).length} files` : '';
+    lines.push(
+      row(
+        'Size',
+        `${formatBytes(torrent.length)} in ${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)}` +
+          ` · ${progress?.completedPieces ?? 0} done${files}`,
+      ),
+    );
+    lines.push(row('Info hash', torrent.infoHash.toString('hex')));
+    if (torrent.isPrivate) {
+      lines.push(row('Private', 'yes: peers come only from its trackers'));
+    }
+  }
+  lines.push(row('Source', printable(session.source)));
+  const peers = session.trackerPeers === undefined ? '' : ` · trackers gave ${session.trackerPeers} peers at the start`;
+  lines.push(row('Running', `${formatDuration(Date.now() - session.startedAt)}${peers}`));
+  if (session.lastWarning !== undefined) {
+    lines.push(row('Last warning', theme.warning(session.lastWarning)));
+  }
+  return lines;
+}
+
 /**
  * A block of lines at the bottom of the terminal that is drawn again in
  * place. Anything printed with `print` goes above it and stays.
@@ -313,10 +344,31 @@ export class LiveRegion {
   }
 }
 
+/** The part of a terminal's input that the dashboard needs. */
+export interface KeyInput {
+  isTTY?: boolean;
+  setRawMode?(raw: boolean): unknown;
+  setEncoding?(encoding: BufferEncoding): unknown;
+  resume(): unknown;
+  pause(): unknown;
+  on(event: 'data', listener: (data: string | Buffer) => void): unknown;
+  off(event: 'data', listener: (data: string | Buffer) => void): unknown;
+}
+
+export interface DashboardKeys {
+  input: KeyInput;
+  /** q or Ctrl+C: what Ctrl+C does without the dashboard. */
+  onQuit(): void;
+}
+
+const VERBOSITY_NAMES = ['off', 'summary', 'everything'];
+
 export interface DashboardOptions extends OutputOptions {
   stdout: OutputOptions['stdout'] & { columns?: number; rows?: number; on?(event: 'resize', listener: () => void): unknown; off?(event: 'resize', listener: () => void): unknown };
   settings: readonly string[];
   refreshMs?: number;
+  /** Read keys from a terminal. */
+  keys?: DashboardKeys;
 }
 
 /** A live view of every torrent, drawn in place, with messages above it. */
@@ -325,6 +377,12 @@ export class Dashboard implements CliOutput {
   private readonly timer: NodeJS.Timeout;
   private readonly peerFailures: PeerFailureSummary;
   private readonly onResize = (): void => this.redraw();
+  private readonly onKey = (data: string | Buffer): void => this.handleKeys(data.toString());
+  private selected = 0;
+  private showDetails = false;
+  private verbose: number;
+  /** Whether keys are being read. */
+  private interactive: boolean;
 
   constructor(
     private readonly sessions: readonly TorrentSession[],
@@ -332,8 +390,17 @@ export class Dashboard implements CliOutput {
   ) {
     this.region = new LiveRegion((text) => void options.stdout.write(text), () => options.stdout.columns || 80);
     this.peerFailures = new PeerFailureSummary((message) => this.log(undefined, 'info', message));
+    this.verbose = options.verbose;
     this.timer = setInterval(() => this.redraw(), options.refreshMs ?? DASHBOARD_REFRESH_MS);
     options.stdout.on?.('resize', this.onResize);
+    const input = options.keys?.input;
+    this.interactive = input?.isTTY === true && input.setRawMode !== undefined;
+    if (this.interactive && input) {
+      input.setRawMode?.(true);
+      input.setEncoding?.('utf8');
+      input.on('data', this.onKey);
+      input.resume();
+    }
     this.redraw();
   }
 
@@ -364,9 +431,9 @@ export class Dashboard implements CliOutput {
         break;
       }
       case 'log':
-        if (event.level === 'peer-failure' && this.options.verbose === 1) {
+        if (event.level === 'peer-failure' && this.verbose === 1) {
           this.peerFailures.add();
-        } else if (this.options.verbose > 0) {
+        } else if (this.verbose > 0) {
           this.log(session, event.level, event.message);
         }
         break;
@@ -402,7 +469,9 @@ export class Dashboard implements CliOutput {
   close(): void {
     clearInterval(this.timer);
     this.options.stdout.off?.('resize', this.onResize);
+    this.stopReadingKeys();
     this.peerFailures.flush();
+    this.showDetails = false;
     this.redraw();
     this.region.close();
   }
@@ -410,13 +479,84 @@ export class Dashboard implements CliOutput {
   /** The lines the dashboard shows now. */
   render(): string[] {
     const { stdout, theme, settings } = this.options;
+    const done = this.sessions.every((session) => !session.isActive);
+    const interactive = this.interactive && !done;
+    const selected = this.sessions[this.selected];
     return renderDashboard({
       sessions: this.sessions,
       settings,
+      ...(interactive && {
+        selected: this.selected,
+        keys: [
+          ...(this.sessions.length > 1 ? ['↑↓ select'] : []),
+          `enter ${this.showDetails ? 'hide' : 'show'} details`,
+          'x stop',
+          `v logging: ${VERBOSITY_NAMES[this.verbose]}`,
+          'q quit',
+        ],
+        ...(this.showDetails && selected && { details: describeSession(selected, theme) }),
+      }),
       width: (stdout.columns || 80) - 1, // the last column can make some terminals wrap
       height: Math.max(3, (stdout.rows || 24) - 1),
       theme,
     });
+  }
+
+  /** Stops reading keys, and gives the terminal back as it was. */
+  stopReadingKeys(): void {
+    const input = this.options.keys?.input;
+    if (this.interactive && input) {
+      this.interactive = false;
+      input.off('data', this.onKey);
+      input.setRawMode?.(false);
+      input.pause();
+    }
+  }
+
+  private handleKeys(data: string): void {
+    // Arrow keys come as escape sequences; anything else is one character.
+    for (const key of data.match(/\x1b\[[A-D]|\x1bO[A-D]|[\s\S]/g) ?? []) {
+      this.handleKey(key);
+    }
+    this.redraw();
+  }
+
+  private handleKey(key: string): void {
+    const last = this.sessions.length - 1;
+    const selected = this.sessions[this.selected];
+    switch (key) {
+      case '\x1b[A':
+      case '\x1bOA':
+      case 'k':
+        this.selected = Math.max(0, this.selected - 1);
+        break;
+      case '\x1b[B':
+      case '\x1bOB':
+      case 'j':
+        this.selected = Math.min(last, this.selected + 1);
+        break;
+      case '\r':
+      case '\n':
+      case 'd':
+        this.showDetails = !this.showDetails;
+        break;
+      case 'x':
+        if (selected?.isActive && !selected.controller.signal.aborted) {
+          this.print(`Stopping ${this.options.theme.name(selected.name)}...`);
+          selected.controller.abort();
+        }
+        break;
+      case 'v':
+        this.peerFailures.flush();
+        this.verbose = (this.verbose + 1) % VERBOSITY_NAMES.length;
+        break;
+      case 'q':
+      case '\x03': // Ctrl+C, which raw mode delivers as a key
+        this.options.keys?.onQuit();
+        break;
+      default:
+        break;
+    }
   }
 
   private redraw(): void {

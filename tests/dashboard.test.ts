@@ -7,7 +7,7 @@ import { TorrentMetadata } from '../src/torrent';
 
 const SETTINGS = ['Port 6881', 'DHT on', 'Seed off'];
 const metadata = (name: string, length = 1000): TorrentMetadata =>
-  ({ name, length, pieceLength: 100, pieceHashes: new Array(10).fill(Buffer.alloc(20)), files: [], isMultiFile: false }) as unknown as TorrentMetadata;
+  ({ name, length, infoHash: Buffer.alloc(20, 0xab), pieceLength: 100, pieceHashes: new Array(10).fill(Buffer.alloc(20)), files: [], isMultiFile: false }) as unknown as TorrentMetadata;
 
 /** A session that has downloaded `down` and uploaded `up` bytes of 1000, one second apart. */
 function session(name: string, down: number, up: number, extra: Partial<ClientProgress> = {}): TorrentSession {
@@ -103,6 +103,81 @@ describe('LiveRegion', () => {
       'five',
       '\n\x1b[?25h',
     ]);
+  });
+});
+
+describe('Dashboard keys', () => {
+  function setup(sessions: TorrentSession[]) {
+    let screen = '';
+    const input = new (require('events').EventEmitter)() as any;
+    Object.assign(input, { isTTY: true, setRawMode: jest.fn(), setEncoding: jest.fn(), resume: jest.fn(), pause: jest.fn() });
+    const onQuit = jest.fn();
+    const dashboard = new Dashboard(sessions, {
+      stdout: { isTTY: true, columns: 100, rows: 40, write: (t: string) => ((screen += t), true) },
+      stderr: { write: (t: string) => ((screen += t), true) },
+      theme: PLAIN_THEME,
+      errTheme: PLAIN_THEME,
+      verbose: 0,
+      seed: false,
+      keep: true,
+      settings: SETTINGS,
+      keys: { input, onQuit },
+    });
+    const press = (keys: string) => input.emit('data', keys);
+    const last = () => strip(screen.slice(screen.lastIndexOf('\x1b[J') + 3));
+    return { dashboard, input, onQuit, press, last, screen: () => screen };
+  }
+
+  it('selects, shows details, stops one torrent, changes logging, and quits', () => {
+    const [a, b] = [session('first.bin', 100, 0), session('second.bin', 200, 0)] as [TorrentSession, TorrentSession];
+    const { dashboard, input, onQuit, press, last, screen } = setup([a, b]);
+    expect(input.setRawMode).toHaveBeenCalledWith(true);
+    expect(last()).toMatch(/❯ first\.bin/);
+    expect(last()).toContain(' ↑↓ select  enter show details  x stop  v logging: off  q quit');
+
+    press('\x1b[B');
+    expect(last()).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
+    press('\r');
+    expect(last()).toMatch(/❯ second\.bin[\s\S]*Saving to  \/tmp\/second\.bin\n[\s\S]*Size       1000 B in 10 pieces of 100 B · 0 done/);
+
+    press('x');
+    expect(b.controller.signal.aborted).toBe(true);
+    expect(a.controller.signal.aborted).toBe(false);
+    expect(screen()).toContain('Stopping second.bin...');
+
+    press('v');
+    dashboard.event(a, { type: 'log', level: 'peer-failure', message: 'gone' });
+    expect(last()).toContain('v logging: summary');
+    press('vv');
+    dashboard.event(a, { type: 'log', level: 'info', message: 'hello' });
+    expect(screen()).not.toContain('hello');
+
+    press('q');
+    press('\x03');
+    expect(onQuit).toHaveBeenCalledTimes(2);
+    dashboard.close();
+    expect(input.setRawMode).toHaveBeenLastCalledWith(false);
+    expect(input.pause).toHaveBeenCalled();
+    expect(input.listenerCount('data')).toBe(0);
+    expect(last()).not.toContain('q quit');
+  });
+
+  it('reads no keys when the input is not a terminal', () => {
+    const input = { isTTY: false, setRawMode: jest.fn(), resume: jest.fn(), pause: jest.fn(), on: jest.fn(), off: jest.fn() };
+    const dashboard = new Dashboard([session('a', 1, 0)], {
+      stdout: { isTTY: true, write: () => true },
+      stderr: { write: () => true },
+      theme: PLAIN_THEME,
+      errTheme: PLAIN_THEME,
+      verbose: 0,
+      seed: false,
+      keep: true,
+      settings: SETTINGS,
+      keys: { input, onQuit: jest.fn() },
+    });
+    dashboard.close();
+    expect(input.setRawMode).not.toHaveBeenCalled();
+    expect(input.on).not.toHaveBeenCalled();
   });
 });
 
