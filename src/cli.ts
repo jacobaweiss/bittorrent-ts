@@ -1,27 +1,36 @@
 #!/usr/bin/env node
 import * as path from 'path';
 import { parseArgs } from 'util';
-import { ClientEvent, ClientProgress, downloadFromMagnetLink, downloadFromTorrentFile } from './client';
+import { ClientEvent, downloadFromMagnetLink, downloadFromTorrentFile } from './client';
 import { parseHostPort } from './dht';
-import { CheckProgress, DEFAULT_PEER_TIMEOUT_MS } from './downloader';
+import { DEFAULT_PEER_TIMEOUT_MS } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
-import { ColorLevel, chooseColorLevel, createTheme, PLAIN_THEME, printable, Theme } from './theme';
+import { CliOutput, LineOutput } from './line-output';
+import { TorrentSession } from './session';
+import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
 import { DEFAULT_PORT } from './tracker';
+import { RateLimiter } from './uploader';
 
-export const USAGE = `Usage: bittorrent-ts <torrent-file> [options]
-       bittorrent-ts '<magnet-link>' [options]
+export { formatBytes, formatDuration, formatProgressLine, formatSpeed } from './format';
+export { PEER_FAILURE_SUMMARY_MS, PeerFailureSummary, ProgressDisplay } from './line-output';
 
-Download a single-file or multi-file torrent, from a .torrent file or a
-magnet link (in quotes, since it contains &). Peers come from HTTP(S)
-and UDP trackers, the DHT, peer exchange, and peers that connect to you.
+export const USAGE = `Usage: bittorrent-ts <torrent-file>... [options]
+       bittorrent-ts '<magnet-link>'... [options]
+
+Download single-file or multi-file torrents, from .torrent files or
+magnet links (in quotes, since they contain &), several at once if you
+like. Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange,
+and peers that connect to you.
 
 Options:
   -o, --out <path>     Output file, or an existing directory to save into
                        (default: ./<torrent name>). A multi-file torrent is
                        always saved in a <torrent name> directory inside it.
+                       With several torrents, it is always a directory.
   -p, --port <number>  Port to accept peers on and report to trackers
                        (default: ${DEFAULT_PORT}). If it's taken, the next free one
                        of the 10 after it is used. 0 picks any free port.
+                       With several torrents, each uses the next port.
   --no-dht             Don't look for peers in the DHT. UDP trackers are still
                        used; see --no-udp.
   --no-udp             Send no UDP traffic: no DHT, no UDP trackers, and no
@@ -34,8 +43,9 @@ Options:
                        instead of keeping it to be resumed
   --peer-timeout <s>   Give up after this many seconds with no connected peer
                        (default: ${DEFAULT_PEER_TIMEOUT_MS / 1000})
-  --upload-limit <n>   Upload at most this many KiB per second to other peers
-                       (default: no limit). 0 turns uploading off.
+  --upload-limit <n>   Upload at most this many KiB per second to other peers,
+                       for all torrents together (default: no limit).
+                       0 turns uploading off.
   --seed               Keep uploading after the download ends, until Ctrl+C
   -v, --verbose        Print details about peers, trackers, and the DHT. Twice
                        (-vv) also lists every peer connection that fails.
@@ -53,7 +63,8 @@ export interface CliArgs {
   verbose: number;
   color: boolean;
   /** A `.torrent` file or a magnet link. */
-  torrentPath?: string;
+  /** `.torrent` paths and magnet links. Empty with `--help`. */
+  sources: string[];
   out?: string;
   port: number;
   dht: boolean;
@@ -160,20 +171,18 @@ export function parseCliArgs(argv: string[]): CliArgs {
     throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (help) {
-    return { help, verbose, color, port, dht, udp, mapPort, keep, seed };
+    return { help, verbose, color, port, dht, udp, mapPort, keep, seed, sources: [] };
   }
   if (positionals.length === 0) {
     throw new UsageError('Missing <torrent-file> argument (or a magnet link)');
   }
-  if (positionals.length > 1) {
-    throw new UsageError(`Expected one <torrent-file>, got ${positionals.length}: ${positionals.join(' ')}`);
-  }
-  const source = positionals[0] as string;
-  if (isMagnetLink(source)) {
-    try {
-      parseMagnetLink(source);
-    } catch (err) {
-      throw new UsageError(err instanceof Error ? err.message : String(err));
+  for (const source of positionals) {
+    if (isMagnetLink(source)) {
+      try {
+        parseMagnetLink(source);
+      } catch (err) {
+        throw new UsageError(err instanceof Error ? err.message : String(err));
+      }
     }
   }
   if (values.out === '') {
@@ -189,197 +198,12 @@ export function parseCliArgs(argv: string[]): CliArgs {
     mapPort,
     keep,
     seed,
-    torrentPath: source,
+    sources: positionals,
     ...(values.out !== undefined && { out: values.out }),
     ...(uploadLimit !== undefined && { uploadLimit }),
     ...(peerTimeout !== undefined && { peerTimeout }),
     ...(dhtBootstrap !== undefined && { dhtBootstrap }),
   };
-}
-
-const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-
-/** Formats a byte count with binary units, e.g. `12.3 MiB`. */
-export function formatBytes(bytes: number): string {
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${UNITS[unit]}`;
-}
-
-/** Formats milliseconds as `m:ss` or `h:mm:ss`. */
-export function formatDuration(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = String(total % 60).padStart(2, '0');
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
-}
-
-export function formatSpeed(bytesPerSecond: number): string {
-  return `${formatBytes(Math.round(bytesPerSecond))}/s`;
-}
-
-const BAR_WIDTH = 20;
-
-/**
- * One progress line. Without color (and so possibly without Unicode), e.g. `[#####...] 45.2%  12.3 MiB / 27.2 MiB  1.2 MiB/s  ETA 0:12  6 peers`.
- */
-export function formatProgressLine(progress: ClientProgress, bytesPerSecond: number, theme: Theme = PLAIN_THEME): string {
-  const peerCount = `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
-  const uploaded = theme.upload(`uploaded ${formatBytes(progress.uploadedBytes)}`);
-  if (progress.seeding) {
-    return `${theme.good('Seeding:')} ${uploaded}  ${formatSpeed(bytesPerSecond)}  ${peerCount}`;
-  }
-  const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
-  const filled = Math.round(fraction * BAR_WIDTH);
-  const bar =
-    theme.level === 0
-      ? `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`
-      : theme.bar(fraction, BAR_WIDTH, fraction === 1 ? 'good' : 'download');
-  const remaining = progress.totalBytes - progress.downloadedBytes;
-  const eta = bytesPerSecond > 0 ? formatDuration((remaining / bytesPerSecond) * 1000) : '--:--';
-  const peers =
-    progress.activePeers === 0 && progress.nextAnnounceInMs !== undefined
-      ? theme.warning(`waiting for peers (next announce in ${formatDuration(progress.nextAnnounceInMs)})`)
-      : peerCount;
-  return (
-    `${bar} ${theme.heading(`${(fraction * 100).toFixed(1).padStart(5)}%`)}  ` +
-    `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
-    `${theme.download(formatSpeed(bytesPerSecond))}  ${theme.label('ETA')} ${eta}  ${peers}` +
-    (progress.uploadedBytes > 0 ? `  ${uploaded}` : '')
-  );
-}
-
-export interface ProgressDisplayOptions {
-  write: (text: string) => void;
-  /** Rewrite one line in place (terminal) instead of printing a line per update (logs, pipes). */
-  isTTY: boolean;
-  theme?: Theme;
-  /** Minimum time between updates. Default 500 ms on a TTY, 5 s otherwise. */
-  intervalMs?: number;
-  now?: () => number;
-}
-
-const SPEED_WINDOW_MS = 5000;
-
-/** Throttled progress output with a moving-average download speed. */
-export class ProgressDisplay {
-  private readonly samples: Array<{ time: number; bytes: number }> = [];
-  private lastRender = -Infinity;
-  private lineOpen = false;
-  private latest: ClientProgress | undefined;
-  /** Whether `latest` has changed since it was last rendered. */
-  private dirty = false;
-  private readonly intervalMs: number;
-  private readonly now: () => number;
-
-  constructor(private readonly options: ProgressDisplayOptions) {
-    this.intervalMs = options.intervalMs ?? (options.isTTY ? 500 : 5000);
-    this.now = options.now ?? Date.now;
-  }
-
-  update(progress: ClientProgress): void {
-    const time = this.now();
-    if (progress.seeding && !this.latest?.seeding) {
-      this.samples.length = 0; // from now on, the speed is that of uploading
-    }
-    this.latest = progress;
-    this.dirty = true;
-    this.samples.push({ time, bytes: progress.seeding ? progress.uploadedBytes : progress.downloadedBytes });
-    while (this.samples.length > 2 && (this.samples[0] as { time: number }).time < time - SPEED_WINDOW_MS) {
-      this.samples.shift();
-    }
-    if (time - this.lastRender >= this.intervalMs) {
-      this.render(time);
-    }
-  }
-
-  /** Prints something else, then shows the progress line again below it. */
-  interrupt(print: () => void): void {
-    if (!this.lineOpen) {
-      print();
-      return;
-    }
-    this.options.write('\r\x1b[2K');
-    print();
-    this.render(this.now());
-  }
-
-  /** Bytes per second over the recent window. */
-  speed(): number {
-    const first = this.samples[0];
-    const last = this.samples[this.samples.length - 1];
-    if (!first || !last || last.time <= first.time) {
-      return 0;
-    }
-    return ((last.bytes - first.bytes) / (last.time - first.time)) * 1000;
-  }
-
-  /** Renders the latest state (if not already shown) and ends the progress line. */
-  finish(): void {
-    if (this.dirty) {
-      this.render(this.now());
-    }
-    if (this.lineOpen) {
-      this.options.write('\n');
-      this.lineOpen = false;
-    }
-  }
-
-  private render(time: number): void {
-    if (!this.latest) {
-      return;
-    }
-    this.lastRender = time;
-    this.dirty = false;
-    const line = formatProgressLine(this.latest, this.speed(), this.options.theme);
-    if (this.options.isTTY) {
-      this.options.write(`\r\x1b[2K${line}`);
-      this.lineOpen = true;
-    } else {
-      this.options.write(`${line}\n`);
-    }
-  }
-}
-
-/** Sum up failed peers this often. */
-export const PEER_FAILURE_SUMMARY_MS = 30_000;
-
-/** Counts failed peers, and reports the total now and then instead of each one. */
-export class PeerFailureSummary {
-  private count = 0;
-  private since = 0;
-  private timer: NodeJS.Timeout | undefined;
-
-  constructor(
-    private readonly print: (message: string) => void,
-    private readonly intervalMs = PEER_FAILURE_SUMMARY_MS,
-  ) {}
-
-  add(): void {
-    if (this.count === 0) {
-      this.since = Date.now();
-      this.timer = setTimeout(() => this.flush(), this.intervalMs);
-    }
-    this.count += 1;
-  }
-
-  /** Reports what hasn't been reported yet, and stops the timer. */
-  flush(): void {
-    clearTimeout(this.timer);
-    if (this.count > 0) {
-      const seconds = Math.max(1, Math.round((Date.now() - this.since) / 1000));
-      this.print(
-        `${this.count} peer connection${this.count === 1 ? '' : 's'} failed in the last ${seconds} s ` +
-          '(normal in a large swarm; -vv lists them)',
-      );
-      this.count = 0;
-    }
-  }
 }
 
 export interface CliIO {
@@ -404,9 +228,15 @@ function colorUsage(theme: Theme): string {
   );
 }
 
+/** Paths are compared like this, so that two torrents are never saved to one place. */
+function pathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'darwin' || process.platform === 'win32' ? resolved.normalize('NFC').toLowerCase() : resolved;
+}
+
 /**
- * Runs the CLI and resolves with the process exit code: 0 on success, 1 on
- * error, 130/143 when interrupted by SIGINT/SIGTERM.
+ * Runs the CLI and resolves with the process exit code: 0 when every torrent
+ * finished, 1 on an error, 130/143 when interrupted by SIGINT/SIGTERM.
  */
 export async function main(argv: string[], io: CliIO = process): Promise<number> {
   let args: CliArgs;
@@ -420,14 +250,23 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     }
     throw err;
   }
-  if (args.help || args.torrentPath === undefined) {
+  if (args.help || args.sources.length === 0) {
     io.stdout.write(colorUsage(themeFor(io, io.stdout, args.color)));
     return 0;
   }
   const theme = themeFor(io, io.stdout, args.color);
   const errTheme = themeFor(io, io.stderr, args.color);
+  const sessions = args.sources.map((source) => new TorrentSession(source));
+  const output: CliOutput = new LineOutput(sessions, {
+    stdout: io.stdout,
+    stderr: io.stderr,
+    theme,
+    errTheme,
+    verbose: args.verbose,
+    seed: args.seed,
+    keep: args.keep,
+  });
 
-  const controller = new AbortController();
   let interrupted: NodeJS.Signals | undefined;
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interrupted) {
@@ -436,117 +275,58 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     }
     interrupted = signal;
     io.stderr.write(`\nReceived ${signal}, stopping (press Ctrl+C again to force)...\n`);
-    controller.abort();
+    sessions.forEach((session) => session.controller.abort());
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
-  const display = new ProgressDisplay({
-    write: (text) => io.stdout.write(text),
-    isTTY: io.stdout.isTTY === true,
-    theme,
-  });
-  const printLog = (prefix: 'info' | 'warning', message: string): void =>
-    display.interrupt(() =>
-      io.stderr.write(`${prefix === 'warning' ? errTheme.warning('warning:') : errTheme.dim('info:')} ${printable(message)}\n`),
-    );
-  const peerFailures = new PeerFailureSummary((message) => printLog('info', message));
-  let keptPath: string | undefined;
-  let lastCheckShown = -Infinity;
-  const onCheck = ({ checkedPieces, totalPieces, validPieces }: CheckProgress): void => {
-    const isTTY = io.stdout.isTTY === true;
-    if (checkedPieces === totalPieces) {
-      io.stdout.write(`${isTTY ? '\r\x1b[2K' : ''}Resuming: ${validPieces} of ${totalPieces} pieces already downloaded\n`);
-    } else if (Date.now() - lastCheckShown >= (isTTY ? 500 : 5000)) {
-      lastCheckShown = Date.now();
-      const line = `Checking the partial download: ${Math.floor((checkedPieces / totalPieces) * 100)}%`;
-      io.stdout.write(isTTY ? `\r\x1b[2K${line}` : `${line}\n`);
-    }
-  };
-  const onEvent = (event: ClientEvent): void => {
-    switch (event.type) {
-      case 'checking':
-        onCheck(event.progress);
-        break;
-      case 'complete': {
-        display.finish();
-        const { result } = event;
-        const seconds = Math.max(result.elapsedMs, 1) / 1000;
-        io.stdout.write(
-          `${theme.good('Done:')} saved ${result.outputPath}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
-            `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed((result.totalBytes - result.resumedBytes) / seconds)}\n`,
-        );
-        if (args.seed) {
-          io.stdout.write('Seeding to other peers. Press Ctrl+C to stop.\n');
+  // With several torrents, --out is a directory.
+  const out = args.out !== undefined && sessions.length > 1 && !/[\\/]$/.test(args.out) ? args.out + path.sep : args.out;
+  const uploadLimit = args.uploadLimit === undefined || args.uploadLimit === 0 ? args.uploadLimit : new RateLimiter(args.uploadLimit * 1024);
+  /** Where each torrent is saved, so that no two torrents use the same place. */
+  const claimed = new Map<string, TorrentSession>();
+
+  const run = async (session: TorrentSession, index: number): Promise<void> => {
+    const onEvent = (event: ClientEvent): void => {
+      if (event.type === 'metadata') {
+        const key = pathKey(event.outputPath);
+        if ((claimed.get(key) ?? session) !== session) {
+          throw new Error(`Another torrent on the command line is saved to ${printable(event.outputPath)} too. Use --out to save them apart.`);
         }
-        break;
+        claimed.set(key, session);
       }
-      case 'kept':
-        keptPath = event.path;
-        break;
-      case 'magnet': {
-        const name = printable(event.magnet.displayName ?? '');
-        io.stdout.write(`Fetching metadata for ${theme.name(name || event.magnet.infoHashHex)} from peers...\n`);
-        break;
-      }
-      case 'metadata': {
-        const { torrent } = event;
-        const fileCount = torrent.files.filter((f) => !f.padding).length;
-        io.stdout.write(
-          `${theme.label('Torrent:')}   ${theme.name(printable(torrent.name))}\n` +
-            `${theme.label('Size:')}      ${formatBytes(torrent.length)} (${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)})\n` +
-            (torrent.isMultiFile ? `${theme.label('Files:')}     ${fileCount}\n` : '') +
-            `${theme.label('Saving to:')} ${printable(event.outputPath)}${torrent.isMultiFile ? path.sep : ''}\n`,
-        );
-        break;
-      }
-      case 'peers':
-        display.finish(); // the download may already be running with peers from the DHT
-        io.stdout.write(`Tracker returned ${event.count} peer${event.count === 1 ? '' : 's'}\n`);
-        break;
-      case 'progress':
-        display.update(event.progress);
-        break;
-      case 'log':
-        if (event.level === 'peer-failure' && args.verbose === 1) {
-          peerFailures.add();
-        } else if (args.verbose > 0) {
-          printLog(event.level === 'warning' ? 'warning' : 'info', event.message);
-        }
-        break;
+      session.handle(event);
+      output.event(session, event);
+    };
+    try {
+      const start = isMagnetLink(session.source) ? downloadFromMagnetLink : downloadFromTorrentFile;
+      const result = await start(session.source, {
+        // Each torrent listens on its own port.
+        port: args.port === 0 || args.port + index > 65535 ? 0 : args.port + index,
+        listen: true,
+        udp: args.udp,
+        mapPort: args.mapPort,
+        keepPartial: args.keep,
+        seed: args.seed,
+        ...(uploadLimit !== undefined && { uploadLimit }),
+        dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
+        signal: session.controller.signal,
+        ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
+        onEvent,
+        ...(out !== undefined && { out }),
+      });
+      session.succeeded(result);
+    } catch (err) {
+      session.failed(err);
     }
+    output.finished(session, interrupted !== undefined);
   };
 
   try {
-    const start = isMagnetLink(args.torrentPath) ? downloadFromMagnetLink : downloadFromTorrentFile;
-    const result = await start(args.torrentPath, {
-      port: args.port,
-      listen: true,
-      udp: args.udp,
-      mapPort: args.mapPort,
-      keepPartial: args.keep,
-      seed: args.seed,
-      ...(args.uploadLimit !== undefined && { uploadLimit: args.uploadLimit * 1024 }),
-      dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
-      signal: controller.signal,
-      ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
-      onEvent,
-      ...(args.out !== undefined && { out: args.out }),
-    });
-    peerFailures.flush();
-    display.finish();
-    if (args.seed) {
-      io.stdout.write(`Uploaded ${formatBytes(result.uploadedBytes)} in total.\n`);
-    }
-    return 0;
-  } catch (err) {
-    peerFailures.flush();
-    display.finish();
-    io.stderr.write(interrupted ? 'Download interrupted.\n' : `${errTheme.error('Error:')} ${err instanceof Error ? err.message : String(err)}\n`);
-    if (keptPath !== undefined) {
-      io.stderr.write(`The partial download is kept in ${keptPath}. Run the same command again to continue it.\n`);
-    } else if (interrupted && !args.keep) {
-      io.stderr.write('The partial download was removed.\n');
+    await Promise.all(sessions.map(run));
+    output.close();
+    if (sessions.every((session) => session.status === 'done')) {
+      return 0;
     }
     return interrupted ? (SIGNAL_EXIT_CODES[interrupted] ?? 1) : 1;
   } finally {

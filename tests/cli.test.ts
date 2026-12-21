@@ -34,7 +34,7 @@ describe('parseCliArgs', () => {
       mapPort: true,
       keep: true,
       seed: false,
-      torrentPath: 'file.torrent',
+      sources: ['file.torrent'],
     });
   });
 
@@ -49,7 +49,7 @@ describe('parseCliArgs', () => {
       mapPort: true,
       keep: true,
       seed: false,
-      torrentPath: 'a.torrent',
+      sources: ['a.torrent'],
       out: 'out.iso',
     });
     expect(parseCliArgs(['a.torrent', '--out=dir/', '--port', '1'])).toMatchObject({ out: 'dir/', port: 1 });
@@ -88,6 +88,10 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['a.torrent', '--seed', '--upload-limit', '0'])).toThrow(/--seed cannot be used/);
   });
 
+  it('takes several torrents', () => {
+    expect(parseCliArgs(['a.torrent', '-p', '7000', 'magnet:?xt=urn:btih:' + 'a'.repeat(40)]).sources).toEqual(['a.torrent', 'magnet:?xt=urn:btih:' + 'a'.repeat(40)]);
+  });
+
   it('counts -v', () => {
     expect(parseCliArgs(['a.torrent', '-vv']).verbose).toBe(2);
     expect(parseCliArgs(['a.torrent', '-v', '--verbose', '-v']).verbose).toBe(2);
@@ -100,7 +104,7 @@ describe('parseCliArgs', () => {
 
   it.each([
     [[], /Missing <torrent-file>/],
-    [['a.torrent', 'b.torrent'], /Expected one <torrent-file>/],
+    [['a.torrent', 'magnet:?xt=nope'], /magnet/i],
     [['a.torrent', '--bogus'], /bogus/],
     [['a.torrent', '-p', '-1'], /Invalid port|argument is ambiguous/],
     [['a.torrent', '--dht-bootstrap', 'nowhere'], /--dht-bootstrap: Invalid address "nowhere"/],

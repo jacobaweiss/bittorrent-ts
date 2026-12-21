@@ -18,8 +18,8 @@ npm run build
 ## Usage
 
 ```
-bittorrent-ts <torrent-file> [options]
-bittorrent-ts '<magnet-link>' [options]
+bittorrent-ts <torrent-file>... [options]
+bittorrent-ts '<magnet-link>'... [options]
 ```
 
 ### Running the CLI
@@ -44,7 +44,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 
 | Option | Default | Description |
 |---|---|---|
-| `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file), or a [magnet link](#magnet-links). |
+| `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file), or a [magnet link](#magnet-links). Give several to download them at once; see [Several torrents](#several-torrents). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
 | `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
 | `--no-dht` | DHT on | Don't look for peers in the DHT. UDP trackers are still used. |
@@ -72,6 +72,21 @@ bittorrent-ts 'magnet:?xt=urn:btih:<info hash>&dn=<name>&tr=<tracker>'
 Put the link in quotes, because it contains `&`. The client reads the info hash (hex or base32), the trackers (`tr`), peers (`x.pe`), and the name (`dn`), which is shown only until the real one arrives. A link without trackers relies on the DHT.
 
 What peers send is checked against the info hash. A peer that sends something else isn't asked again. If the metadata says the torrent is private, the client stops using the DHT and peer exchange from then on, and keeps only the peers the trackers gave it. It can't know this earlier, so use `--no-dht` if the link is for a private torrent.
+
+### Several torrents
+
+Pass several `.torrent` files or magnet links to download them all at once:
+
+```sh
+bittorrent-ts debian.torrent 'magnet:?xt=urn:btih:...' -o ~/Downloads/
+```
+
+- `--out` is then always a directory, and each torrent is saved inside it as described below.
+- Each torrent listens on its own port: `--port`, the next one, and so on.
+- `--upload-limit` is shared by all of them.
+- When the output isn't a terminal, every line starts with the torrent's name in brackets, for example `[debian-13.8.0-amd64-netinst.iso] Done: saved ...`.
+- If one torrent fails, the others go on. The exit code is then 1.
+- Two torrents that would be saved to the same place are refused before anything is written. Give them different `--out` directories in separate runs.
 
 ### Choosing where the file is saved
 

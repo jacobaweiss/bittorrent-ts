@@ -23,6 +23,7 @@ import { PART_SUFFIX } from './piece-writer';
 import { PortMapper, PortMapperOptions } from './port-mapper';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
+import { RateLimiter } from './uploader';
 
 /** Download progress, plus what the client knows. */
 export interface ClientProgress extends DownloadProgress {
@@ -90,8 +91,11 @@ export interface ClientOptions {
    * run continues it. Default `true`.
    */
   keepPartial?: boolean;
-  /** Most bytes per second to upload, for all peers together; 0 turns uploading off. Default: no limit. */
-  uploadLimit?: number;
+  /**
+   * Most bytes per second to upload, for all peers together, or a limiter
+   * shared with other torrents. 0 turns uploading off. Default: no limit.
+   */
+  uploadLimit?: number | RateLimiter;
   /**
    * Once everything is downloaded, go on uploading until `signal` aborts, and
    * then resolve. Default `false`.

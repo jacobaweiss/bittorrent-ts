@@ -19,6 +19,28 @@ export const MAX_QUEUED_REQUESTS = 512;
 /** The upload limit may be exceeded by this much time's worth after a pause. */
 const BURST_MS = 100;
 
+/** Keeps uploads within a number of bytes per second. One can be shared by several torrents. */
+export class RateLimiter {
+  /** When the limit allows the next block. */
+  private nextSendAt = 0;
+
+  constructor(readonly bytesPerSecond: number) {
+    if (!(bytesPerSecond > 0)) {
+      throw new RangeError(`Invalid upload limit: ${bytesPerSecond}`);
+    }
+  }
+
+  /** Waits until the limit allows `bytes` more. */
+  async wait(bytes: number, signal: AbortSignal): Promise<void> {
+    const now = Date.now();
+    const at = Math.max(this.nextSendAt, now - BURST_MS);
+    this.nextSendAt = at + (bytes / this.bytesPerSecond) * 1000;
+    if (at > now) {
+      await sleep(at - now, undefined, { signal });
+    }
+  }
+}
+
 /** The part of `PeerConnection` that uploading needs. */
 export interface UploadConnection {
   sendBitfield(bits: Buffer): Promise<void>;
@@ -37,8 +59,8 @@ export interface UploaderOptions {
   read: (index: number, begin: number, length: number) => Promise<Buffer | undefined>;
   /** Whether we have everything. The best peers are then those that take data fastest. */
   isSeeding: () => boolean;
-  /** Bytes per second for all peers together. Default: no limit. */
-  limit?: number;
+  /** Bytes per second for all peers together, or a limiter shared with other torrents. Default: no limit. */
+  limit?: number | RateLimiter;
   slots?: number;
   rechokeMs?: number;
   /** Called with the size of every block sent. */
@@ -83,8 +105,7 @@ export class Uploader {
   private optimistic: Peer | undefined;
   private timer: NodeJS.Timeout | undefined;
   private round = 0;
-  /** When the upload limit allows the next block. */
-  private nextSendAt = 0;
+  private readonly limiter: RateLimiter | undefined;
   private warnedRead = false;
 
   constructor(private readonly options: UploaderOptions) {
@@ -94,6 +115,8 @@ export class Uploader {
       this.have.setPiece(index);
     }
     this.slots = options.slots ?? DEFAULT_UPLOAD_SLOTS;
+    const { limit } = options;
+    this.limiter = typeof limit === 'number' ? new RateLimiter(limit) : limit;
   }
 
   /** Registers a new connection, and sends it our `Bitfield`. Nothing may be sent to it before this. */
@@ -186,16 +209,7 @@ export class Uploader {
 
   /** Waits until the upload limit allows `bytes` more. @internal */
   async waitForBandwidth(bytes: number, signal: AbortSignal): Promise<void> {
-    const { limit } = this.options;
-    if (limit === undefined) {
-      return;
-    }
-    const now = Date.now();
-    const at = Math.max(this.nextSendAt, now - BURST_MS);
-    this.nextSendAt = at + (bytes / limit) * 1000;
-    if (at > now) {
-      await sleep(at - now, undefined, { signal });
-    }
+    await this.limiter?.wait(bytes, signal);
   }
 
   /** @internal */

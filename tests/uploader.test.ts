@@ -1,6 +1,6 @@
 /** Choosing whom to upload to, and answering requests (Story 27). */
 import { MessageId } from '../src/message';
-import { MAX_REQUEST_LENGTH, Uploader, UploaderOptions, UploadPeer } from '../src/uploader';
+import { MAX_REQUEST_LENGTH, RateLimiter, Uploader, UploaderOptions, UploadPeer } from '../src/uploader';
 
 const PIECE = 256 * 1024;
 const BLOCK = 16384;
@@ -150,6 +150,18 @@ describe('answering requests', () => {
     while (peers.some(({ conn }) => conn.blocks.length < 5)) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(Date.now() - started).toBeGreaterThan(300); // 10 blocks take 450 ms, less the 100 ms burst
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('shares one limit between torrents', async () => {
+    const limit = new RateLimiter(320 * 1024);
+    const peers = [setup({ limit }).connect(), setup({ limit }).connect()];
+    const started = Date.now();
+    peers.forEach(({ peer }) => {
+      peer.handle(interested);
+      for (let n = 0; n < 5; n += 1) peer.handle(request(0, n * BLOCK, BLOCK));
+    });
+    while (peers.some(({ conn }) => conn.blocks.length < 5)) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(Date.now() - started).toBeGreaterThan(300);
   });
 
   it('logs a file it cannot read once, and goes on', async () => {

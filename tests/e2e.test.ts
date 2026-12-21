@@ -439,7 +439,7 @@ describe('end-to-end', () => {
   it('prints --help and exits 0 as a standalone process', async () => {
     const { code, stdout } = await runCli(['--help']).result;
     expect(code).toBe(0);
-    expect(stdout).toContain('Usage: bittorrent-ts <torrent-file> [options]');
+    expect(stdout).toContain('Usage: bittorrent-ts <torrent-file>... [options]');
   }, 20_000);
 
   it('reports a tracker failure on stderr and exits 1 without creating files', async () => {
@@ -473,6 +473,57 @@ describe('end-to-end', () => {
     expect(full).toMatch(/^info: Peer failed: 127\.0\.0\.1:\d+/m);
     expect(full).not.toContain('failed in the last');
   }, 20_000);
+
+  describe('with several torrents', () => {
+    /** A second torrent with its own tracker and seed, saved as `name`. */
+    async function another(name: string, trackerOptions: MockTrackerOptions = {}) {
+      const payload = deterministicPayload(50_000, name);
+      const addresses: PeerAddress[] = [];
+      const tracker = await startMockTracker(addresses, trackerOptions);
+      cleanups.push(() => tracker.close());
+      const { file, torrent } = makeTorrentFile(payload, 16_384, tracker.announceUrl, name);
+      const torrentPath = path.join(dir, `${name}.torrent`);
+      await fs.writeFile(torrentPath, file);
+      const seed = await MockPeer.start(torrent, { latencyMs: 5 });
+      cleanups.push(() => seed.close());
+      addresses.push(seed.address);
+      return { torrentPath, payload, tracker };
+    }
+
+    it('downloads them at once, into the --out directory, each on its own port', async () => {
+      const first = await setupSwarm([{ latencyMs: 5 }]);
+      const second = await another('second.bin');
+      const port = await freePort();
+      const io = captureIO();
+      const code = await runInProcess(['--no-dht', first.torrentPath, second.torrentPath, '-o', path.join(dir, 'all'), '-p', String(port)], io);
+      expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
+      expect((await fs.readFile(path.join(dir, 'all', TORRENT_NAME))).equals(first.payload)).toBe(true);
+      expect((await fs.readFile(path.join(dir, 'all', 'second.bin'))).equals(second.payload)).toBe(true);
+      expect(io.out()).toContain(`[${TORRENT_NAME}] Torrent:   ${TORRENT_NAME}`);
+      expect(io.out()).toMatch(/^\[second\.bin\] Done: saved /m);
+      expect(first.tracker.requests[0]).toContain(`&port=${port}&`);
+      expect(second.tracker.requests[0]).toContain(`&port=${port + 1}&`);
+    }, 20_000);
+
+    it('goes on with the others when one fails, and then exits 1', async () => {
+      const failing = await another('failing.bin', { failureReason: 'unregistered torrent' });
+      const good = await another('good.bin');
+      const io = captureIO();
+      const code = await runInProcess(['--no-dht', '-p', '0', failing.torrentPath, good.torrentPath, '-o', dir], io);
+      expect(code).toBe(1);
+      expect(io.err()).toMatch(/^\[failing\.bin\] Error: All trackers failed:[\s\S]*unregistered torrent/m);
+      expect((await fs.readFile(path.join(dir, 'good.bin'))).equals(good.payload)).toBe(true);
+    }, 20_000);
+
+    it('refuses two torrents that would be saved to the same place', async () => {
+      const { torrentPath, payload } = await setupSwarm([{ latencyMs: 5 }]);
+      const io = captureIO();
+      const code = await runInProcess(['--no-dht', '-p', '0', torrentPath, torrentPath, '-o', dir], io);
+      expect(code).toBe(1);
+      expect(io.err()).toMatch(/Another torrent on the command line is saved to .* too/);
+      expect((await fs.readFile(path.join(dir, TORRENT_NAME))).equals(payload)).toBe(true);
+    }, 20_000);
+  });
 
   it('reports when every peer fails and exits 1', async () => {
     const { torrentPath } = await setupSwarm([{ closeAfterBlocks: 1 }]);

@@ -1,0 +1,59 @@
+import { ClientProgress } from './client';
+import { PLAIN_THEME, Theme } from './theme';
+
+const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+
+/** Formats a byte count with binary units, e.g. `12.3 MiB`. */
+export function formatBytes(bytes: number): string {
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${UNITS[unit]}`;
+}
+
+/** Formats milliseconds as `m:ss` or `h:mm:ss`. */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  return `${formatBytes(Math.round(bytesPerSecond))}/s`;
+}
+
+const BAR_WIDTH = 20;
+
+/**
+ * One progress line. Without color (and so possibly without Unicode), e.g. `[#####...] 45.2%  12.3 MiB / 27.2 MiB  1.2 MiB/s  ETA 0:12  6 peers`.
+ */
+export function formatProgressLine(progress: ClientProgress, bytesPerSecond: number, theme: Theme = PLAIN_THEME): string {
+  const peerCount = `${progress.activePeers} peer${progress.activePeers === 1 ? '' : 's'}`;
+  const uploaded = theme.upload(`uploaded ${formatBytes(progress.uploadedBytes)}`);
+  if (progress.seeding) {
+    return `${theme.good('Seeding:')} ${uploaded}  ${formatSpeed(bytesPerSecond)}  ${peerCount}`;
+  }
+  const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
+  const filled = Math.round(fraction * BAR_WIDTH);
+  const bar =
+    theme.level === 0
+      ? `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`
+      : theme.bar(fraction, BAR_WIDTH, fraction === 1 ? 'good' : 'download');
+  const remaining = progress.totalBytes - progress.downloadedBytes;
+  const eta = bytesPerSecond > 0 ? formatDuration((remaining / bytesPerSecond) * 1000) : '--:--';
+  const peers =
+    progress.activePeers === 0 && progress.nextAnnounceInMs !== undefined
+      ? theme.warning(`waiting for peers (next announce in ${formatDuration(progress.nextAnnounceInMs)})`)
+      : peerCount;
+  return (
+    `${bar} ${theme.heading(`${(fraction * 100).toFixed(1).padStart(5)}%`)}  ` +
+    `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
+    `${theme.download(formatSpeed(bytesPerSecond))}  ${theme.label('ETA')} ${eta}  ${peers}` +
+    (progress.uploadedBytes > 0 ? `  ${uploaded}` : '')
+  );
+}
