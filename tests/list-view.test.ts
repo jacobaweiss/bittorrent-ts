@@ -44,6 +44,15 @@ describe('renderList', () => {
     ]);
   });
 
+  it('says when a finished torrent’s files are missing, and what to do', () => {
+    const missing = summary({ state: 'failed', missingFiles: true, error: 'Files missing — resume to download them again', doneBytes: 0, downloadSpeed: 0, etaSeconds: undefined as never });
+    expect(renderList([missing], { theme: PLAIN_THEME, width: 80, now: NOW })).toEqual([
+      '#    Done  Status              Size  Ratio  Name',
+      '1    0.0%  Files missing     1000 B   0.10  ubuntu.iso',
+      '   Files missing — resume to download them again',
+    ]);
+  });
+
   it('never draws wider than the terminal, whatever the names', () => {
     const hostile = summary({ name: '\x1b[31mred\x1b[0m 名前がとても長いトレント '.repeat(5) });
     for (const width of [40, 60, 80, 200]) {

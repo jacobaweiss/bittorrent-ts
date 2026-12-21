@@ -26,6 +26,13 @@ export interface PieceWriterOptions {
   files?: LayoutFile[];
   /** Most file handles kept open at once (multi-file). Default 64. */
   maxOpenFiles?: number;
+  /**
+   * `outputPath` holds this torrent's finished download from an earlier run
+   * (Story 44): read the files where they are, opening them read-only until a
+   * piece has to be written again, and never delete anything. `resumed` is
+   * set, so the caller checks what's there.
+   */
+  inPlace?: boolean;
 }
 
 export const PART_SUFFIX = '.part';
@@ -100,6 +107,8 @@ export class PieceWriter {
   /** Files created (truncated) so far; reopened later with 'r+', never 'w'. */
   private readonly created = new Set<number>();
   private chain: Promise<unknown> = Promise.resolve();
+  /** In place: a piece has been written, so files are opened for writing from now on. */
+  private writing = false;
 
   private constructor(
     readonly outputPath: string,
@@ -114,6 +123,8 @@ export class PieceWriter {
     private readonly markerPath: string | undefined,
     /** An earlier run's partial output was opened. It may hold anything, so check it. */
     readonly resumed: boolean,
+    /** The finished output, opened where it is: see `PieceWriterOptions.inPlace`. */
+    private readonly inPlace = false,
   ) {
     this.hasData = resumed;
   }
@@ -134,6 +145,9 @@ export class PieceWriter {
     }
     if (!Number.isInteger(maxOpenFiles) || maxOpenFiles < 1) {
       throw new RangeError(`Invalid maxOpenFiles: ${maxOpenFiles}`);
+    }
+    if (options.inPlace) {
+      return PieceWriter.openInPlace(outputPath, totalLength, pieceLength, files, maxOpenFiles);
     }
     const writePath = usePartFile ? outputPath + PART_SUFFIX : outputPath;
 
@@ -198,6 +212,37 @@ export class PieceWriter {
     return writer;
   }
 
+  private static async openInPlace(
+    outputPath: string,
+    totalLength: number,
+    pieceLength: number,
+    files: LayoutFile[] | undefined,
+    maxOpenFiles: number,
+  ): Promise<PieceWriter> {
+    if (files === undefined) {
+      const layout = new FileLayout([{ path: [], length: totalLength, offset: 0 }]);
+      const writer = new PieceWriter(outputPath, outputPath, layout, pieceLength, false, 1, true, undefined, true, true);
+      const stat = await lstatOrUndefined(outputPath);
+      if (stat !== undefined && !stat.isFile()) {
+        throw new Error(`"${outputPath}" is not a file`);
+      }
+      if (stat !== undefined) writer.created.add(0);
+      return writer;
+    }
+    const layout = new FileLayout(files);
+    if (layout.totalLength !== totalLength) {
+      throw new RangeError(`File lengths add up to ${layout.totalLength}, but totalLength is ${totalLength}`);
+    }
+    validateFilePaths(files);
+    const stat = await lstatOrUndefined(outputPath);
+    if (!stat?.isDirectory()) {
+      throw new Error(`"${outputPath}" is not a directory`);
+    }
+    const writer = new PieceWriter(outputPath, outputPath, layout, pieceLength, true, maxOpenFiles, true, undefined, true, true);
+    await writer.findExistingFiles();
+    return writer;
+  }
+
   /** Marks the files an earlier run created, so they're opened without truncating them. */
   private async findExistingFiles(): Promise<void> {
     const realRoot = await fs.realpath(this.writePath);
@@ -237,6 +282,11 @@ export class PieceWriter {
       this.assertOpen();
       if (!Number.isInteger(index) || index < 0) {
         throw new RangeError(`Invalid piece index: ${index}`);
+      }
+      if (this.inPlace && !this.writing) {
+        // Reopen what was opened read-only. Only now, so that untouched files stay read-only.
+        this.writing = true;
+        await this.closeAll();
       }
       const offset = index * this.pieceLength;
       if (offset + data.length > this.layout.totalLength) {
@@ -298,6 +348,10 @@ export class PieceWriter {
   finish(): Promise<void> {
     return this.serialize(async () => {
       this.assertOpen();
+      if (this.inPlace) {
+        await this.finishInPlace();
+        return;
+      }
       try {
         for (const [i, file] of this.layout.files.entries()) {
           if (file.padding) {
@@ -338,6 +392,35 @@ export class PieceWriter {
     });
   }
 
+  /**
+   * In place, files are only touched if they must be: one that's missing
+   * (empty, since every piece is verified) is created, and one of the wrong
+   * size is cut to size. The rest stay as they are, read-only.
+   */
+  private async finishInPlace(): Promise<void> {
+    try {
+      for (const [i, file] of this.layout.files.entries()) {
+        if (file.padding) continue;
+        const stat = this.created.has(i) ? await lstatOrUndefined(this.filePath(i)) : undefined;
+        if (stat?.size === file.length) continue;
+        if (!this.writing) {
+          this.writing = true;
+          await this.closeAll();
+        }
+        const handle = await this.handleFor(i);
+        await handle.truncate(file.length);
+        await handle.sync();
+      }
+      for (const handle of this.writing ? this.handles.values() : []) {
+        await handle.sync();
+      }
+    } finally {
+      this.closed = true;
+      await this.closeAll();
+    }
+    this.finished = true;
+  }
+
   /** Closes every file, and deletes the incomplete output unless it's to be kept. Safe to call more than once. */
   async abort(): Promise<void> {
     if (this.finished) {
@@ -351,6 +434,10 @@ export class PieceWriter {
     }
     this.closed = true;
     await this.chain.catch(() => undefined); // let an in-progress write release its handle
+    if (this.inPlace) {
+      await this.closeAll(); // finished files: never deleted
+      return;
+    }
     await this.keepOrDiscard();
   }
 
@@ -405,7 +492,7 @@ export class PieceWriter {
     const filePath = this.filePath(index);
     let handle: fs.FileHandle;
     if (this.created.has(index)) {
-      handle = await fs.open(filePath, this.finished ? 'r' : 'r+');
+      handle = await fs.open(filePath, this.finished || (this.inPlace && !this.writing) ? 'r' : 'r+');
     } else {
       await fs.mkdir(path.dirname(filePath), { recursive: true });
       handle = await fs.open(filePath, 'w');

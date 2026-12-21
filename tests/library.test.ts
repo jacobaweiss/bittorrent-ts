@@ -79,6 +79,15 @@ describe('parseLibrary', () => {
     ]);
   });
 
+  it('keeps the finished files and whether they are missing, dropping only a damaged record of them', () => {
+    const completedFiles = [{ path: 'a/b.bin', size: 10, mtimeMs: 1766311200000.25 }];
+    const finished = { ...entry(HASH_A), completedAt: '2026-12-21T11:00:00.000Z', completedFiles, missingFiles: true as const };
+    const damaged = { ...entry(HASH_B), completedFiles: [{ path: 'x', size: -1, mtimeMs: 0 }], missingFiles: 'yes' };
+    const { library, warnings } = parseLibrary(JSON.stringify({ version: 1, torrents: [finished, damaged] }));
+    expect(library.torrents).toEqual([finished, entry(HASH_B)]);
+    expect(warnings).toEqual([]);
+  });
+
   it('refuses a library from a newer version', () => {
     expect(() => parseLibrary(JSON.stringify({ version: LIBRARY_VERSION + 1, torrents: [] }))).toThrow(LibraryTooNewError);
   });

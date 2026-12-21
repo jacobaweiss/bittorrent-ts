@@ -59,6 +59,8 @@ export function statePaths(home: string) {
     libraryTemp: path.join(home, 'library.json.tmp'),
     lock: path.join(home, 'lock'),
     torrents: path.join(home, 'torrents'),
+    /** `<info hash>.bitfield`: the pieces each torrent had when it last stopped. */
+    resume: path.join(home, 'resume'),
     config: path.join(home, 'config.json'),
     log: path.join(home, 'daemon.log'),
   };

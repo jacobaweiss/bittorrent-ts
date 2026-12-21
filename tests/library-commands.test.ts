@@ -100,6 +100,38 @@ it('adds a torrent, starting the daemon, and downloads it in the background', as
   expect(shown).toContain('Files (1)\n  48.0 KiB  movie.mkv');
 }, 40_000);
 
+it('checks a finished torrent again with show --recheck, and says when its files are gone', async () => {
+  const payload = crypto.randomBytes(PIECE * 3);
+  const fixture = makeTorrentFile(payload, PIECE, tracker.announceUrl, 'film.mkv');
+  await seed(fixture);
+  await run(['add', await writeTorrent(fixture, 'film.torrent')]);
+  await waitFor(async () => (await list())[0]?.state === 'done');
+
+  const rechecked = await run(['show', '--recheck', '1'], { tty: true });
+  expect(rechecked.code).toBe(0);
+  expect(strip(rechecked.out)).toBe(
+    'Checking the files of #1 film.mkv in the background; anything missing is downloaded again\nFollow it with: bittorrent-ts show 1\n',
+  );
+  await waitFor(async () => (await list())[0]?.state === 'done');
+
+  await run(['daemon', 'stop']);
+  await fs.rm(path.join(downloads, 'film.mkv'));
+  await run(['daemon', 'start']);
+  await waitFor(async () => (await list())[0]?.missingFiles === true);
+  const table = strip((await run(['list'], { tty: true })).out).split('\n');
+  expect(table[1]).toMatch(/^1 +0\.0% +Files missing +48\.0 KiB .* film\.mkv$/);
+  expect(table[2]).toMatch(/^ +Files missing — resume to download them again$/);
+  expect(await fs.readdir(downloads)).toEqual([]);
+
+  const refused = await run(['show', '--recheck', '1']);
+  expect(refused).toMatchObject({ code: 1, out: '' });
+  expect(refused.err).toMatch(/missing; resume it to download them again/);
+
+  expect(strip((await run(['resume', '1'])).out)).toBe('Resumed #1 film.mkv\n');
+  await waitFor(async () => (await list())[0]?.state === 'done');
+  expect(await fs.readFile(path.join(downloads, 'film.mkv'))).toEqual(payload);
+}, 60_000);
+
 it('works on the library while the daemon is stopped', async () => {
   const fixture = makeTorrentFile(crypto.randomBytes(PIECE * 2), PIECE, tracker.announceUrl, 'later.iso');
   const file = await writeTorrent(fixture, 'later.torrent');

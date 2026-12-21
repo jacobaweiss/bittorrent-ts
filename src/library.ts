@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { ensureStateHome, statePaths } from './paths';
 import { errorMessage } from './errors';
+import type { RecordedFile } from './output-files';
 
 /** The library format this build writes. A newer one is refused, never overwritten. */
 export const LIBRARY_VERSION = 1;
@@ -42,6 +43,10 @@ export interface LibraryEntry {
   totals: LibraryTotals;
   lastError?: { message: string; at: string };
   options: { seed: boolean };
+  /** Each file's size and modification time when it was completed: unchanged files aren't checked again. */
+  completedFiles?: RecordedFile[];
+  /** The finished files are gone. Nothing runs, and nothing is recreated, until the user resumes it. */
+  missingFiles?: true;
 }
 
 export interface Library {
@@ -173,6 +178,7 @@ const isCleanPath = (v: unknown): v is string => typeof v === 'string' && path.i
 export function parseEntry(raw: unknown): LibraryEntry | string {
   if (!isRecord(raw)) return 'not an object';
   const { infoHash, name, addedAt, completedAt, source, outputDir, outputPath, desired, size, doneBytes, totals, lastError, options } = raw;
+  const { completedFiles, missingFiles } = raw;
   if (typeof infoHash !== 'string' || !/^[0-9a-f]{40}$/.test(infoHash)) return 'bad info hash';
   if (typeof name !== 'string') return 'bad name';
   if (!isTime(addedAt)) return 'bad addedAt';
@@ -211,7 +217,17 @@ export function parseEntry(raw: unknown): LibraryEntry | string {
     totals: { downloadedBytes: totals['downloadedBytes'], uploadedBytes: totals['uploadedBytes'], activeSeconds: totals['activeSeconds'] },
     ...(lastError !== undefined && { lastError: { message: lastError['message'] as string, at: lastError['at'] as string } }),
     options: { seed: options['seed'] },
+    // Only a shortcut: if it's damaged, the files are checked again.
+    ...(isRecordedFiles(completedFiles) && { completedFiles }),
+    ...(missingFiles === true && { missingFiles }),
   };
+}
+
+function isRecordedFiles(v: unknown): v is RecordedFile[] {
+  return (
+    Array.isArray(v) &&
+    v.every((f) => isRecord(f) && typeof f['path'] === 'string' && isCount(f['size']) && typeof f['mtimeMs'] === 'number' && Number.isFinite(f['mtimeMs']))
+  );
 }
 
 export class LibraryTooNewError extends Error {}
@@ -338,6 +354,31 @@ export class LibraryStore {
 
   async removeTorrentFile(infoHash: string): Promise<void> {
     await fs.rm(this.torrentFile(infoHash), { force: true });
+  }
+
+  private bitfieldFile(infoHash: string): string {
+    return path.join(this.paths.resume, `${infoHash}.bitfield`);
+  }
+
+  /** Saves which pieces a torrent has (a BEP 3 bitfield), for showing it while it doesn't run. */
+  async saveBitfield(infoHash: string, bits: Buffer): Promise<void> {
+    await ensureStateHome(this.home);
+    await fs.mkdir(this.paths.resume, { recursive: true, mode: 0o700 });
+    const target = this.bitfieldFile(infoHash);
+    await fs.writeFile(`${target}.tmp`, bits, { mode: 0o600 });
+    await fs.rename(`${target}.tmp`, target);
+  }
+
+  /** The saved bitfield, or undefined if there's none. Unchecked: compare its length with the piece count. */
+  async readBitfield(infoHash: string): Promise<Buffer | undefined> {
+    return fs.readFile(this.bitfieldFile(infoHash)).catch((err: unknown) => {
+      if (isMissing(err)) return undefined;
+      throw err;
+    });
+  }
+
+  async removeBitfield(infoHash: string): Promise<void> {
+    await fs.rm(this.bitfieldFile(infoHash), { force: true });
   }
 }
 

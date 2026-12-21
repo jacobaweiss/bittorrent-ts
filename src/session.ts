@@ -5,7 +5,7 @@ import { isMagnetLink, parseMagnetLink } from './magnet';
 import { printable } from './theme';
 import { TorrentMetadata } from './torrent';
 import { errorMessage } from './errors';
-import type { LiveDetail } from './summary';
+import type { LiveDetail, PiecesDetail } from './summary';
 
 /** Speeds are averaged over this long. */
 export const SPEED_WINDOW_MS = 5000;
@@ -72,7 +72,7 @@ export class TorrentSession {
   /** Aborting it stops this torrent only. */
   readonly controller = new AbortController();
   readonly startedAt: number;
-  private snapshot: (() => LiveDetail) | undefined;
+  private snapshot: ((fresh?: boolean) => LiveDetail) | undefined;
 
   constructor(
     /** Where it comes from: a `.torrent` path or a magnet link. */
@@ -106,6 +106,11 @@ export class TorrentSession {
    */
   detail(): LiveDetail | undefined {
     return this.isActive ? this.snapshot?.() : undefined;
+  }
+
+  /** The pieces it has now, also once it has stopped: to save for when it isn't running. */
+  pieces(): PiecesDetail | undefined {
+    return this.snapshot?.(true).pieces;
   }
 
   handle(event: ClientEvent): void {

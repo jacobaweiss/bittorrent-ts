@@ -4,11 +4,12 @@ import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessio
 import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
 import { PeerOutcome, PeerPool, PeerPoolOptions, PeerSource } from './peer-pool';
 import { FileLayout, FileProgress } from './file-layout';
+import { layoutFiles, MissingOutputError, outputFiles, RecordedFile, statFiles, unchangedSince } from './output-files';
 import type { LiveDetail } from './summary';
 import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
-import { Uploader, UploaderOptions } from './uploader';
+import { RateLimiter, Uploader, UploaderOptions } from './uploader';
 import { errorMessage } from './errors';
 
 export const DEFAULT_MAX_CONNECTIONS = 30;
@@ -41,6 +42,20 @@ export interface OpenOutputOptions {
   signal?: AbortSignal;
   /** Called while the pieces of an earlier run are being checked, and once when that's done. */
   onCheck?: (progress: CheckProgress) => void;
+  /** Read at most this many bytes per second while checking, or share a limiter with other torrents. Default: no limit. */
+  checkRate?: number | RateLimiter;
+  /**
+   * `outputPath` holds this torrent's finished download from an earlier run
+   * (Story 44): open the files where they are instead of a `.part`.
+   */
+  inPlace?: InPlaceOptions;
+}
+
+export interface InPlaceOptions {
+  /** The files as they were at completion. If they all still match, the pieces aren't hashed again. */
+  recorded?: readonly RecordedFile[];
+  /** Hash every piece, even if nothing seems to have changed. */
+  recheck?: boolean;
 }
 
 export interface CheckProgress {
@@ -56,6 +71,10 @@ export interface DownloadOutput {
   /** Indices of the pieces that are already there, verified. */
   completed: ReadonlySet<number>;
   completedBytes: number;
+  /** In place: the files with a missing or damaged piece, `/`-separated below the root. */
+  damagedFiles?: string[];
+  /** In place: the files were unchanged since completion, so nothing was hashed. */
+  trusted?: boolean;
 }
 
 /**
@@ -69,6 +88,9 @@ export async function openOutput(torrent: DownloadTorrent, options: OpenOutputOp
   if (signal?.aborted) {
     throw new Error('Download aborted');
   }
+  if (options.inPlace) {
+    return openInPlace(torrent, tasks, options, options.inPlace);
+  }
   const writer = await PieceWriter.open(options.outputPath, {
     infoHash: torrent.infoHash,
     totalLength: torrent.length,
@@ -77,28 +99,75 @@ export async function openOutput(torrent: DownloadTorrent, options: OpenOutputOp
     ...(options.usePartFile !== undefined && { usePartFile: options.usePartFile }),
     ...(options.keepPartial !== undefined && { keepPartial: options.keepPartial }),
   });
+  if (!writer.resumed) {
+    return { writer, completed: new Set(), completedBytes: 0 };
+  }
+  return { writer, ...(await checkPieces(writer, tasks, options)) };
+}
+
+/** Hashes every piece on disk, reporting progress. Closes the writer if it fails or is aborted. */
+async function checkPieces(
+  writer: PieceWriter,
+  tasks: readonly PieceTask[],
+  { signal, onCheck, checkRate }: OpenOutputOptions,
+): Promise<{ completed: Set<number>; completedBytes: number }> {
   const completed = new Set<number>();
   let completedBytes = 0;
-  if (writer.resumed) {
-    try {
-      for (const task of tasks) {
-        if (signal?.aborted) {
-          throw new Error('Download aborted');
-        }
-        options.onCheck?.({ checkedPieces: task.index, totalPieces: tasks.length, validPieces: completed.size });
-        const data = await writer.readPiece(task.index, 0, task.length);
-        if (data && verifyPiece(data, task)) {
-          completed.add(task.index);
-          completedBytes += task.length;
-        }
+  const limiter = typeof checkRate === 'number' ? new RateLimiter(checkRate) : checkRate;
+  const waitSignal = signal ?? new AbortController().signal;
+  try {
+    for (const task of tasks) {
+      if (signal?.aborted) {
+        throw new Error('Download aborted');
       }
-      options.onCheck?.({ checkedPieces: tasks.length, totalPieces: tasks.length, validPieces: completed.size });
-    } catch (err) {
-      await writer.abort();
-      throw err;
+      onCheck?.({ checkedPieces: task.index, totalPieces: tasks.length, validPieces: completed.size });
+      await limiter?.wait(task.length, waitSignal);
+      const data = await writer.readPiece(task.index, 0, task.length);
+      if (data && verifyPiece(data, task)) {
+        completed.add(task.index);
+        completedBytes += task.length;
+      }
     }
+    onCheck?.({ checkedPieces: tasks.length, totalPieces: tasks.length, validPieces: completed.size });
+  } catch (err) {
+    await writer.abort();
+    throw signal?.aborted ? new Error('Download aborted') : err;
   }
-  return { writer, completed, completedBytes };
+  return { completed, completedBytes };
+}
+
+/**
+ * Opens a finished download where it is. Its pieces are trusted without
+ * hashing if every file has the size and modification time recorded at
+ * completion; otherwise they're hashed. Throws `MissingOutputError`, having
+ * created nothing, if none of the files is there any more.
+ */
+async function openInPlace(torrent: DownloadTorrent, tasks: readonly PieceTask[], options: OpenOutputOptions, inPlace: InPlaceOptions): Promise<DownloadOutput> {
+  const multiFile = torrent.isMultiFile === true && torrent.files !== undefined;
+  const files = outputFiles(options.outputPath, torrent);
+  const now = await statFiles(files);
+  if (files.every((file, i) => now[i] === undefined || file.length === 0) && torrent.length > 0) {
+    throw new MissingOutputError(options.outputPath);
+  }
+  const writer = await PieceWriter.open(options.outputPath, {
+    infoHash: torrent.infoHash,
+    totalLength: torrent.length,
+    pieceLength: torrent.pieceLength,
+    inPlace: true,
+    ...(multiFile && { files: torrent.files }),
+  });
+  if (!inPlace.recheck && unchangedSince(inPlace.recorded, now, files)) {
+    return { writer, completed: new Set(tasks.map((t) => t.index)), completedBytes: torrent.length, damagedFiles: [], trusted: true };
+  }
+  const { completed, completedBytes } = await checkPieces(writer, tasks, options);
+  const layout = new FileLayout(layoutFiles(torrent));
+  const damaged = new Set<number>();
+  for (const task of tasks) {
+    if (completed.has(task.index)) continue;
+    for (const segment of layout.segments(task.index * torrent.pieceLength, task.length)) damaged.add(segment.fileIndex);
+  }
+  const damagedFiles = files.filter((file) => damaged.has(file.index)).map((file) => file.path);
+  return { writer, completed, completedBytes, damagedFiles };
 }
 
 export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {

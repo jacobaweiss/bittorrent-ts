@@ -230,7 +230,7 @@ Seeding to other peers. Press Ctrl+C to stop.
 Seeding: uploaded 3.2 MiB  512.0 KiB/s  2 peers
 ```
 
-Other peers find you more easily if they can [connect to you](#letting-peers-connect-to-you). `--seed` only works as part of a download: the client can't seed files that were finished by an earlier run.
+Other peers find you more easily if they can [connect to you](#letting-peers-connect-to-you). Here, `--seed` only works as part of a download: `bittorrent-ts <torrent>` can't seed files that were finished by an earlier run. Torrents added with `bittorrent-ts add --seed` can: the daemon goes on seeding them after a restart (see [Finished torrents](#finished-torrents)).
 
 ### How the client finds peers
 
@@ -325,6 +325,7 @@ Errors are printed to stderr, prefixed with `Error:`.
 bittorrent-ts add ubuntu.torrent 'magnet:?xt=urn:btih:...'   # starts the daemon if needed
 bittorrent-ts list            # what's in the library, and how it's going
 bittorrent-ts show 1          # everything about torrent 1: files, trackers, totals
+bittorrent-ts show --recheck 1   # check its files again, and download anything missing
 bittorrent-ts pause 1         # stays paused until resumed, also after a restart
 bittorrent-ts resume 1        # also tries a failed torrent again now
 bittorrent-ts remove 1        # forget it; its files stay
@@ -336,6 +337,16 @@ A torrent is named by its number in `list`, or by the start of its info hash (at
 Files are saved into the current directory of `add`, or the one given with `-o`. `list` and `show` work while the daemon is stopped: they show the last known state. So do `pause` and `remove`. `add --paused` doesn't start the daemon either.
 
 A failed torrent (no peers, tracker down) is tried again after 1, 5, 15, then every 30 minutes. One that can't succeed until you do something (disk full, permission denied, a file in the way) waits for `resume`.
+
+### Finished torrents
+
+A torrent added with `--seed` goes on seeding when it's done, and again each time the daemon starts. Its files are read where they are, and written to only if a piece has to be downloaded again. When the daemon starts, it doesn't read the files at all if each one still has the size and modification time it had when the download finished. Otherwise it checks every piece first (shown as `Checking` with a percentage), reading at most 50 MiB/s for all torrents together, so that the disk stays usable.
+
+`bittorrent-ts show --recheck <torrent>` checks a torrent's files again, even if they look unchanged. It returns at once, and the check goes on in the background. Pieces that turn out to be missing or damaged are downloaded again into the files where they are, and the log names the files. A paused torrent is only checked: it stays paused, and `resume` downloads what's missing.
+
+If a finished torrent's files are gone altogether, it shows as `Files missing`, and nothing is downloaded or recreated, not even its folder. `bittorrent-ts resume <torrent>` downloads it all again.
+
+`show --json` gives the piece map and how far along each file is for every torrent, also one that's paused or done: for one that isn't running, from what it had when it last stopped, without reading its files.
 
 ### The dashboard
 
@@ -422,6 +433,7 @@ Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` 
 
 - `library.json`: your torrents (with `library.json.bak`, the previous version)
 - `torrents/`: a copy of each `.torrent`, so the original can be moved or deleted
+- `resume/`: which pieces each torrent had when it last stopped
 - `daemon.log`: what the daemon did, rotated at 5 MiB
 - `config.json`: settings, if you want to change any (optional)
 - `ui.json`: what the dashboard remembers between opens
@@ -444,6 +456,8 @@ Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` 
 `daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Each running torrent listens on its own port, counting up from `port`.
 
 To start the daemon when you log in, have your system run `bittorrent-ts daemon run`: a launchd agent on macOS (`~/Library/LaunchAgents`, with `KeepAlive` off so `daemon stop` sticks), or a systemd user service on Linux. Run it with the same `BITTORRENT_TS_HOME`, if you set one.
+
+Commands and the dashboard talk to the daemon over a Unix socket in the state directory (`control.sock`), readable only by you: one JSON object per line, starting with `hello`. Its methods are `status`, `list`, `get`, `add`, `pause`, `resume`, `recheck`, `remove`, `files`, `setLogLevel`, `subscribe` (topics `torrents`, `torrent` and `log`) and `shutdown`; the ones about one torrent take `{ "id": ... }`, a list number or the start of an info hash. `recheck` answers at once, and the check shows up as state `checking`. The protocol is described in `src/control.ts` and `src/daemon.ts`.
 
 Subcommands exit with 0 on success, 1 on failure, 2 for a mistake in the command (an unknown option, or a torrent that isn't in the library), and 3 when the daemon isn't running and `--no-start` said not to start it (also `daemon status` when it isn't running).
 
@@ -499,6 +513,6 @@ For extra assurance you can also check the signature on `SHA256SUMS`, as describ
 - Every file in a torrent is downloaded; you can't choose a subset.
 - BitTorrent v2 and hybrid torrents are rejected.
 - For a magnet link, the client gets the metadata from peers but doesn't pass it on to others.
-- Files finished by an earlier run can't be seeded.
+- `bittorrent-ts <torrent>` can't seed files finished by an earlier run; `add --seed` can.
 - The client doesn't answer DHT queries from other nodes.
 - The router is asked to forward the port for IPv4 only.

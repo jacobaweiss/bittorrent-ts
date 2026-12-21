@@ -50,7 +50,11 @@ export function ratio(t: Pick<TorrentSummary, 'size' | 'uploadedBytes'>): string
 }
 
 /** What the torrent is doing, in a word or three, colored. */
-export function stateText(t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'>, theme: Theme, now = Date.now()): string {
+export function stateText(
+  t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'> & Partial<Pick<TorrentSummary, 'missingFiles'>>,
+  theme: Theme,
+  now = Date.now(),
+): string {
   switch (t.state) {
     case 'starting':
       return theme.dim('Starting');
@@ -67,6 +71,7 @@ export function stateText(t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'pe
     case 'paused':
       return theme.dim('Paused');
     case 'failed':
+      if (t.missingFiles) return theme.error('Files missing');
       return t.retryAt !== undefined
         ? theme.error(`Retry in ${formatDuration(Math.max(0, Date.parse(t.retryAt) - now))}`)
         : theme.error('Failed');

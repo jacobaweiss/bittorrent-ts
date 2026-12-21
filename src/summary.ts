@@ -6,8 +6,9 @@ import { TorrentSession } from './session';
  * What a torrent is doing, in one word:
  * - `starting`, `metadata`, `checking`, `downloading`, `seeding`: running.
  * - `done`: complete, and not seeding.
- * - `paused`: the user paused it.
+ * - `paused`: the user paused it (a complete torrent only if it seeds).
  * - `failed`: stopped by an error. `retryAt` says when it's tried again.
+ *   `missingFiles` says that a finished torrent's files are gone.
  * - `stopped`: not running because the daemon isn't.
  */
 export type TorrentState = 'starting' | 'metadata' | 'checking' | 'downloading' | 'seeding' | 'done' | 'paused' | 'failed' | 'stopped';
@@ -52,6 +53,8 @@ export interface TorrentSummary {
   warning?: string;
   /** When a failed torrent is tried again. */
   retryAt?: string;
+  /** Its finished files are gone (state `failed`): resuming downloads them again. */
+  missingFiles?: true;
 }
 
 /** One torrent in full, for `get`, `show` and the show view. */
@@ -216,6 +219,7 @@ export function summarize(entry: LibraryEntry, number: number, run?: RunState, d
     addedAt: entry.addedAt,
     ...(entry.completedAt !== undefined && { completedAt: entry.completedAt }),
     ...(entry.lastError !== undefined && { error: entry.lastError.message }),
+    ...(entry.missingFiles && { missingFiles: true as const }),
   };
   if (!run) {
     return base;
@@ -248,8 +252,14 @@ export function summarize(entry: LibraryEntry, number: number, run?: RunState, d
   };
 }
 
+/** Whether a torrent finished once and still has every piece, as far as is known. */
+export function isComplete(entry: Pick<LibraryEntry, 'completedAt' | 'size' | 'doneBytes'>): boolean {
+  return entry.completedAt !== undefined && (entry.size === undefined || entry.doneBytes >= entry.size);
+}
+
 function offlineState(entry: LibraryEntry, daemonRunning: boolean): TorrentState {
-  if (entry.completedAt !== undefined) return 'done';
+  if (entry.missingFiles) return 'failed';
+  if (isComplete(entry)) return entry.desired === 'paused' && entry.options.seed ? 'paused' : 'done';
   if (entry.desired === 'paused') return 'paused';
   if (entry.lastError !== undefined) return 'failed';
   return daemonRunning ? 'starting' : 'stopped';

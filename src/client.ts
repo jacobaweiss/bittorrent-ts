@@ -11,6 +11,7 @@ import {
   DEFAULT_PEER_TIMEOUT_MS,
   DownloadSnapshot,
   downloadTorrent,
+  InPlaceOptions,
   openOutput,
   PeersExhaustedError,
 } from './downloader';
@@ -18,6 +19,7 @@ import { validateFilePaths } from './file-layout';
 import { Log, LogLevel } from './log';
 import { MagnetLink, parseMagnetLink } from './magnet';
 import { fetchMetadata } from './metadata';
+import { nameSome } from './output-files';
 import { PeerListener } from './peer-listener';
 import { PeerPool, PeerPoolOptions, PeerSource } from './peer-pool';
 import { PART_SUFFIX } from './piece-writer';
@@ -55,9 +57,9 @@ export type ClientEvent =
    * Sent once, as soon as the torrent runs: `snapshot()` describes its peers,
    * trackers, files and pieces when called, for a show view. It's pulled, not
    * pushed, so nothing is worked out while nobody looks, and calls closer
-   * together than `SNAPSHOT_MAX_AGE_MS` get the same answer.
+   * together than `SNAPSHOT_MAX_AGE_MS` get the same answer, unless `fresh`.
    */
-  | { type: 'snapshot'; snapshot: () => LiveDetail };
+  | { type: 'snapshot'; snapshot: (fresh?: boolean) => LiveDetail };
 
 /**
  * Reported as `left` until a magnet link's metadata says how large the
@@ -130,6 +132,14 @@ export interface ClientOptions {
   maxConnections?: number;
   /** Working directory used to resolve relative paths. Default `process.cwd()`. */
   cwd?: string;
+  /**
+   * The output is this torrent's finished download from an earlier run: open
+   * it where it is, checking it unless it's unchanged, and download only
+   * what's missing (Story 44). Without it, an earlier run's `.part` is resumed.
+   */
+  inPlace?: InPlaceOptions;
+  /** Read at most this many bytes per second while checking files, or share a limiter. Default: no limit. */
+  checkRate?: number | RateLimiter;
 }
 
 export interface ClientResult extends DownloadResult {
@@ -241,14 +251,22 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           emit({ type: 'checking', progress });
         },
         ...(options.signal !== undefined && { signal: options.signal }),
+        ...(options.checkRate !== undefined && { checkRate: options.checkRate }),
+        ...(options.inPlace !== undefined && { inPlace: options.inPlace }),
       });
     } catch (err) {
-      if (checking && keepPartial) {
+      if (checking && keepPartial && !options.inPlace) {
         emit({ type: 'kept', path: chosen + PART_SUFFIX }); // interrupted during the check
       }
       throw err;
     }
     verifiedBytes = output.completedBytes;
+    if (output.trusted) {
+      emit({ type: 'log', level: 'info', message: 'The files are unchanged since they were completed, so they were not checked again' });
+    } else if (output.damagedFiles !== undefined && output.damagedFiles.length > 0) {
+      const names = nameSome(output.damagedFiles.map((p) => p || metadata.name));
+      emit({ type: 'log', level: 'warning', message: `Pieces missing or damaged in ${names}; downloading them again` });
+    }
     return chosen;
   };
   /** Bytes downloaded by this run, not an earlier one. */
@@ -358,9 +376,9 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   let last: { at: number; detail: LiveDetail } | undefined;
   emit({
     type: 'snapshot',
-    snapshot: () => {
+    snapshot: (fresh = false) => {
       const now = Date.now();
-      if (!last || now - last.at >= SNAPSHOT_MAX_AGE_MS) last = { at: now, detail: snapshot() };
+      if (fresh || !last || now - last.at >= SNAPSHOT_MAX_AGE_MS) last = { at: now, detail: snapshot() };
       return last.detail;
     },
   });

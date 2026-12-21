@@ -45,6 +45,7 @@ interface Backend {
   add(request: AddRequest): Promise<{ summary: TorrentSummary; existed: boolean }>;
   pause(infoHash: string): Promise<TorrentSummary>;
   resume(infoHash: string): Promise<TorrentSummary>;
+  recheck(infoHash: string): Promise<TorrentSummary>;
   files(infoHash: string): Promise<{ files: number; bytes: number; outputPath?: string }>;
   remove(infoHash: string, deleteFiles: boolean): Promise<RemoveResult>;
   close(): Promise<void>;
@@ -58,6 +59,7 @@ function remoteBackend(client: ControlClient): Backend {
     add: (request) => client.call('add', { ...request }, 30_000),
     pause: (infoHash) => client.call('pause', { id: infoHash }, 30_000),
     resume: (infoHash) => client.call('resume', { id: infoHash }),
+    recheck: (infoHash) => client.call('recheck', { id: infoHash }, 30_000),
     files: (infoHash) => client.call('files', { id: infoHash }),
     remove: (infoHash, deleteFiles) => client.call('remove', { id: infoHash, deleteFiles }, 60_000),
     close: async () => client.close(),
@@ -92,6 +94,7 @@ async function offlineBackend(ctx: CommandContext, lock: Lock | undefined): Prom
     add: (request) => (changing(), manager.add(request)),
     pause: (infoHash) => (changing(), manager.pause(infoHash)),
     resume: (infoHash) => (changing(), manager.resume(infoHash)),
+    recheck: (infoHash) => manager.recheck(infoHash), // refused: only the daemon reads the files
     files: (infoHash) => manager.filesOf(infoHash),
     remove: (infoHash, deleteFiles) => (changing(), manager.remove(infoHash, deleteFiles)),
     close: async () => {
@@ -348,13 +351,18 @@ its files and trackers. <torrent> is its number from "list", or the start
 of its info hash.
 
 Options:
-  --json               Print it as JSON; while it runs, also its peers,
-                       trackers, piece map and how far along each file is
+  --json               Print it as JSON, also with its piece map and how far
+                       along each file is; while it runs, its peers and trackers
+  --recheck            Check its files again, in the background. Anything
+                       missing or damaged is downloaded again, unless it's
+                       paused. The daemon is started if it isn't running
+  --no-start           With --recheck: don't start the daemon
 ${COMMON_USAGE}
 `,
-  options: { json: { type: 'boolean' } },
+  options: { json: { type: 'boolean' }, recheck: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
   async run(ctx) {
     if (ctx.positionals.length !== 1) throw new CommandUsageError('Say which torrent: its number from "list", or the start of its info hash');
+    if (ctx.values['recheck'] === true) return recheck(ctx);
     return withBackend(ctx, false, async (backend) => {
       const [target] = resolveIds(ctx, await backend.list(), ctx.positionals);
       const detail = await backend.detail((target as TorrentSummary).infoHash);
@@ -371,6 +379,27 @@ ${COMMON_USAGE}
     });
   },
 };
+
+/** `show --recheck`: has the daemon check the files, and says how to follow it. */
+async function recheck(ctx: CommandContext): Promise<number> {
+  let backend = await openBackend(ctx, true);
+  try {
+    const [target] = resolveIds(ctx, await backend.list(), ctx.positionals);
+    const t = target as TorrentSummary;
+    backend = await ensureDaemon(ctx, backend);
+    const summary = await backend.recheck(t.infoHash);
+    if (ctx.values['json'] === true) {
+      ctx.out(JSON.stringify(summary, null, 2));
+    } else {
+      const then = summary.desired === 'paused' ? 'it stays paused' : 'anything missing is downloaded again';
+      ctx.out(`${ctx.theme.warning('Checking')} the files of ${torrentLabel(summary, ctx.theme)} in the background; ${then}`);
+      ctx.out(ctx.theme.dim(`Follow it with: bittorrent-ts show ${summary.number}`));
+    }
+    return EXIT.ok;
+  } finally {
+    await backend.close();
+  }
+}
 
 const pauseCommand: Command = {
   name: 'pause',

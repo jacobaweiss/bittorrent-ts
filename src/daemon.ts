@@ -168,6 +168,15 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
       if (typeof params['id'] !== 'string') throw new ControlError('bad-request', 'Missing "id"');
       return manager.resolve(params['id']);
     };
+    /**
+     * The control protocol's methods. `id` is a list number, an info hash or a
+     * unique prefix of one. `get` gives a `TorrentDetail`; the actions give
+     * the torrent's `TorrentSummary` after the change. `recheck { id }` checks
+     * a torrent's files again: a running (or done) one starts over with the
+     * check and then downloads whatever turned out to be missing, a paused one
+     * is only checked. It answers at once, and the check shows as state
+     * `checking` with `checkPercent`.
+     */
     const handlers: Record<string, Handler> = {
       status: () => info(),
       list: () => manager.list(),
@@ -181,6 +190,7 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
       },
       pause: (params) => manager.pause(id(params)),
       resume: (params) => manager.resume(id(params)),
+      recheck: (params) => manager.recheck(id(params)),
       get: (params) => manager.detail(id(params)),
       files: (params) => manager.filesOf(id(params)),
       setLogLevel: (params) => {
