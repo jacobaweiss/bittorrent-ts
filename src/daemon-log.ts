@@ -25,6 +25,8 @@ export type DaemonVerbosity = 0 | 1 | 2;
  */
 export class DaemonLog {
   private readonly listeners = new Set<(line: LogLine) => void>();
+  /** Bytes in the current file: read once, then counted, rather than asked of the disk per line. */
+  private size: number | undefined;
 
   constructor(
     readonly file: string,
@@ -42,6 +44,7 @@ export class DaemonLog {
     try {
       this.rotateIfNeeded();
       appendFileSync(this.file, text, { mode: 0o600 });
+      this.size = (this.size ?? 0) + Buffer.byteLength(text);
     } catch {
       // A full disk must not stop the daemon.
     }
@@ -55,13 +58,14 @@ export class DaemonLog {
   }
 
   private rotateIfNeeded(): void {
-    let size: number;
-    try {
-      size = statSync(this.file).size;
-    } catch {
-      return;
+    if (this.size === undefined) {
+      try {
+        this.size = statSync(this.file).size;
+      } catch {
+        this.size = 0; // not there yet
+      }
     }
-    if (size < this.maxBytes) return;
+    if (this.size < this.maxBytes) return;
     rmSync(`${this.file}.${KEPT_LOGS}`, { force: true });
     for (let i = KEPT_LOGS - 1; i >= 1; i -= 1) {
       try {
@@ -71,5 +75,6 @@ export class DaemonLog {
       }
     }
     renameSync(this.file, `${this.file}.1`);
+    this.size = 0;
   }
 }

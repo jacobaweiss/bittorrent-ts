@@ -24,6 +24,7 @@ import { PortMapper, PortMapperOptions } from './port-mapper';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 import { RateLimiter } from './uploader';
+import { describeFileError, errorMessage } from './errors';
 
 /** Download progress, plus what the client knows. */
 export interface ClientProgress extends DownloadProgress {
@@ -171,14 +172,6 @@ export async function resolveOutputPath(
   return stat?.isDirectory() ? path.join(target, fileName) : target;
 }
 
-function describeLoadError(err: unknown): string {
-  const code = (err as { code?: unknown } | null)?.code;
-  if (code === 'ENOENT') return 'file not found';
-  if (code === 'EISDIR') return 'is a directory';
-  if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
-  return err instanceof Error ? err.message : String(err);
-}
-
 /** Downloads the torrent described by a `.torrent` file. */
 export async function downloadFromTorrentFile(
   torrentPath: string,
@@ -191,7 +184,7 @@ export async function downloadFromTorrentFile(
       validateFilePaths(torrent.files);
     }
   } catch (err) {
-    throw new Error(`Could not load torrent file "${torrentPath}": ${describeLoadError(err)}`);
+    throw new Error(`Could not load torrent file "${torrentPath}": ${describeFileError(err)}`);
   }
   return download({ ...torrent, peers: [], torrent }, options);
 }
@@ -516,7 +509,7 @@ function parseMetadata(rawInfo: Buffer): TorrentMetadata {
     }
     return torrent;
   } catch (err) {
-    throw new Error(`Could not use the torrent's metadata: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Could not use the torrent's metadata: ${errorMessage(err)}`);
   }
 }
 
@@ -541,7 +534,7 @@ async function openListener(
     log(`Listening for peers on port ${listener.port}${port !== 0 && listener.port !== port ? ` (port ${port} is not available)` : ''}`, 'info');
     return listener;
   } catch (err) {
-    log(`Not accepting incoming peers: ${err instanceof Error ? err.message : String(err)}`, 'warning');
+    log(`Not accepting incoming peers: ${errorMessage(err)}`, 'warning');
     return undefined;
   }
 }

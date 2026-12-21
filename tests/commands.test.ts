@@ -54,6 +54,18 @@ describe('dispatch and help', () => {
     expect((await run(['daemon', 'restart', '--home', home])).err).toMatch(/Unknown daemon command "restart"/);
     expect((await run(['daemon', '--home', home])).code).toBe(2);
   });
+
+  it('checks number options as the download command does', async () => {
+    for (const [flag, bad, message] of [
+      ['--port', '65536', /Invalid port "65536"/],
+      ['--upload-limit', '99999999999999999', /Invalid upload limit/], // too large to count in bytes
+      ['--peer-timeout', '0', /Invalid peer timeout "0"/],
+    ] as const) {
+      const { code, err } = await run(['daemon', 'start', flag, bad, '--home', home]);
+      expect(code).toBe(2);
+      expect(err).toMatch(message);
+    }
+  });
 });
 
 describe('daemon start, status, and stop', () => {

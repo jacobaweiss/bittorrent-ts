@@ -17,6 +17,7 @@ import { DEFAULT_PIPELINE_DEPTH } from './peer-session';
 import { computeInfoHash } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
 import { CLIENT_VERSION } from './version';
+import { errorMessage } from './errors';
 
 /**
  * Fetches a torrent's `info` dictionary from its peers (BEP 9), for a magnet
@@ -101,7 +102,7 @@ export async function fetchMetadata(options: FetchMetadataOptions): Promise<Buff
       if (signal.aborted) {
         return 'failed'; // we hung up
       }
-      const message = `${label}: ${err instanceof Error ? err.message : String(err)}`;
+      const message = `${label}: ${errorMessage(err)}`;
       peerErrors.push(message);
       const corrupt = err instanceof CorruptMetadataError;
       log?.(`No metadata from ${message}`, corrupt ? 'warning' : 'peer-failure');

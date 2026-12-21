@@ -17,6 +17,7 @@ import {
   TrackerTorrent,
 } from './tracker';
 import { Log } from './log';
+import { errorMessage } from './errors';
 
 /** Never announce to a tracker more often than this, whatever it asks for. */
 export const DEFAULT_MIN_ANNOUNCE_GAP_MS = 30_000;
@@ -240,7 +241,7 @@ export class Announcer {
       }
       return { url: t.url, response };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       if (!this.stopped && !this.controller.signal.aborted) {
         this.onFailure(t, message);
       }

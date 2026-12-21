@@ -22,6 +22,7 @@ import {
 import { formatPeer, isLoopbackIp, PeerAddress } from './tracker';
 import { ADVERTISED_REQUESTS, Uploader, UploadPeer } from './uploader';
 import { CLIENT_VERSION } from './version';
+import { errorMessage, toError } from './errors';
 
 /** Most `Request` messages in flight per peer (1 MiB of blocks). */
 export const DEFAULT_PIPELINE_DEPTH = 64;
@@ -131,9 +132,10 @@ class PeerSession {
   private upload: UploadPeer | undefined;
   private readonly availability: PieceAvailability;
   private readonly maxDepth: number;
+  private readonly blocksPerPiece: number;
   private readonly held = new Map<number, HeldPiece>();
-  /** Unanswered requests, oldest first, keyed by `blockKey`. */
-  private readonly outstanding = new Map<string, { piece: HeldPiece; block: number }>();
+  /** Unanswered requests, oldest first, keyed by `blockKey()`. */
+  private readonly outstanding = new Map<number, { piece: HeldPiece; block: number }>();
   /** When the current oldest outstanding request became the oldest. */
   private oldestSince = 0;
   /** Verified pieces being stored. They count towards the memory bound. */
@@ -170,6 +172,7 @@ class PeerSession {
     if (!Number.isInteger(this.maxDepth) || this.maxDepth < 1) {
       throw new RangeError(`Invalid pipelineDepth: ${this.maxDepth}`);
     }
+    this.blocksPerPiece = blockCount(ctx.pieceLength);
     this.counted = new Uint8Array(this.queue.total);
     this.availability = { hasPiece: (i) => conn.bitfield.hasPiece(i) };
   }
@@ -232,7 +235,7 @@ class PeerSession {
         },
         (err: unknown) => {
           this.reading = false;
-          this.readError = err instanceof Error ? err : new Error(String(err));
+          this.readError = toError(err);
           this.wake();
         },
       );
@@ -337,7 +340,7 @@ class PeerSession {
       if (this.outstanding.size === 0) {
         this.oldestSince = Date.now();
       }
-      this.outstanding.set(blockKey(piece.task.index, block), { piece, block });
+      this.outstanding.set(this.blockKey(piece.task.index, block), { piece, block });
       this.send(this.conn.sendRequest(piece.task.index, begin, blockLengthAt(piece.task.length, begin)));
     }
   }
@@ -380,7 +383,15 @@ class PeerSession {
     return piece;
   }
 
-  private removeOutstanding(key: string): void {
+  /**
+   * One number for a block of a piece, unique within the torrent: a numeric
+   * `Map` key is cheaper than a string, and this runs for every block.
+   */
+  private blockKey(index: number, block: number): number {
+    return index * this.blocksPerPiece + block;
+  }
+
+  private removeOutstanding(key: number): void {
     const wasOldest = this.outstanding.keys().next().value === key;
     this.outstanding.delete(key);
     if (wasOldest) {
@@ -401,7 +412,7 @@ class PeerSession {
       for (let block = 0; block < piece.nextBlock; block += 1) {
         if (piece.blocks[block] === BlockState.Requested) {
           const begin = block * BLOCK_SIZE;
-          this.removeOutstanding(blockKey(index, block));
+          this.removeOutstanding(this.blockKey(index, block));
           this.send(this.conn.sendCancel(index, begin, blockLengthAt(length, begin)));
         }
       }
@@ -433,10 +444,15 @@ class PeerSession {
         this.choked = false;
         this.workChanged = true;
         break;
-      case MessageId.Have:
-        this.countPiece(parseHave(msg));
-        this.workChanged = true;
+      case MessageId.Have: {
+        const index = parseHave(msg);
+        this.countPiece(index);
+        // A piece we have already changes neither our interest nor what to request.
+        if (!this.queue.isDone(index)) {
+          this.workChanged = true;
+        }
         break;
+      }
       case MessageId.Bitfield:
         this.counted.forEach((_, index) => this.countPiece(index));
         this.workChanged = true;
@@ -487,7 +503,7 @@ class PeerSession {
     piece.blocks[block] = BlockState.Received;
     piece.sources[block] = this.conn.address;
     piece.receivedCount += 1;
-    this.removeOutstanding(blockKey(index, block));
+    this.removeOutstanding(this.blockKey(index, block));
     this.upload?.addReceived(bytes.length);
     this.arrivals.push(Date.now());
     if (this.arrivals.length > this.maxDepth) {
@@ -588,7 +604,7 @@ class PeerSession {
       if (!this.warnedMalformed) {
         this.warnedMalformed = true;
         this.ctx.log?.(
-          `Ignoring a malformed extension message from ${this.label}: ${err instanceof Error ? err.message : String(err)}`,
+          `Ignoring a malformed extension message from ${this.label}: ${errorMessage(err)}`,
           'info',
         );
       }
@@ -603,6 +619,3 @@ function advance(piece: HeldPiece): void {
   }
 }
 
-function blockKey(index: number, block: number): string {
-  return `${index}:${block}`;
-}

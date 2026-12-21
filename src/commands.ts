@@ -1,17 +1,18 @@
 import * as path from 'path';
 import { parseArgs, ParseArgsOptionsConfig } from 'util';
-import { Command, CommandContext, CommandIO, CommandUsageError, EXIT } from './command-types';
+import { Command, CommandContext, CommandIO, COMMON_USAGE, CommandUsageError, EXIT, parsePeerTimeout, parsePort, parseUploadLimit } from './command-types';
 import { NotRunningError, RemoteError } from './control';
 import { AlreadyRunningError, DETACHED_ENV, runDaemon, startDaemon, stopDaemon } from './daemon';
 import { DaemonVerbosity } from './daemon-log';
 import { parseHostPort } from './dht';
 import { formatDuration } from './format';
 import { defaultStateHome } from './paths';
-import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
-import { DaemonSettings } from './torrent-manager';
-import { daemonInfo, describeDaemonSettings, LIBRARY_COMMANDS } from './library-commands';
+import { printable, Theme, themeFor } from './theme';
+import { DaemonSettings, describeSettings } from './torrent-manager';
+import { daemonInfo, LIBRARY_COMMANDS } from './library-commands';
+import { errorMessage } from './errors';
 
-export { CommandUsageError, EXIT } from './command-types';
+export { COMMON_USAGE, CommandUsageError, EXIT } from './command-types';
 export type { Command, CommandContext, CommandIO } from './command-types';
 
 /** Options every command takes. */
@@ -20,11 +21,6 @@ const COMMON_OPTIONS: ParseArgsOptionsConfig = {
   'no-color': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 };
-
-export const COMMON_USAGE = `  --home <dir>         Use this state directory instead of the usual one
-                       (also: set BITTORRENT_TS_HOME)
-  --no-color           Don't use color (also: set NO_COLOR)
-  -h, --help           Show this help`;
 
 const DAEMON_USAGE = `Usage: bittorrent-ts daemon start|stop|status|run [options]
 
@@ -53,21 +49,10 @@ ${COMMON_USAGE}
 
 function settingsFromFlags(values: CommandContext['values']): Partial<DaemonSettings> {
   const overrides: Partial<DaemonSettings> = {};
-  const port = values['port'];
-  if (typeof port === 'string') {
-    if (!/^\d+$/.test(port) || Number(port) > 65535) throw new CommandUsageError(`Invalid port "${port}": must be an integer from 0 to 65535`);
-    overrides.port = Number(port);
-  }
-  const limit = values['upload-limit'];
-  if (typeof limit === 'string') {
-    if (!/^\d+$/.test(limit)) throw new CommandUsageError(`Invalid upload limit "${limit}": must be a whole number of KiB per second`);
-    overrides.uploadLimit = Number(limit);
-  }
-  const timeout = values['peer-timeout'];
-  if (typeof timeout === 'string') {
-    if (!/^\d+$/.test(timeout) || Number(timeout) < 1) throw new CommandUsageError(`Invalid peer timeout "${timeout}": must be a whole number of seconds, at least 1`);
-    overrides.peerTimeout = Number(timeout);
-  }
+  const { port, 'upload-limit': limit, 'peer-timeout': timeout } = values;
+  if (typeof port === 'string') overrides.port = parsePort(port);
+  if (typeof limit === 'string') overrides.uploadLimit = parseUploadLimit(limit);
+  if (typeof timeout === 'string') overrides.peerTimeout = parsePeerTimeout(timeout);
   if (values['no-udp'] === true) Object.assign(overrides, { udp: false, dht: false, mapPort: false });
   if (values['no-dht'] === true) overrides.dht = false;
   if (values['no-port-mapping'] === true) overrides.mapPort = false;
@@ -77,7 +62,7 @@ function settingsFromFlags(values: CommandContext['values']): Partial<DaemonSett
     try {
       nodes.forEach(parseHostPort);
     } catch (err) {
-      throw new CommandUsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
+      throw new CommandUsageError(`--dht-bootstrap: ${errorMessage(err)}`);
     }
     overrides.dhtBootstrap = nodes;
   }
@@ -150,7 +135,7 @@ const daemonCommand: Command = {
         const counts = Object.entries(info.counts).map(([state, n]) => `${n} ${state}`);
         ctx.out(`${theme.good('Daemon running')} (PID ${info.pid}) for ${formatDuration(Date.now() - Date.parse(info.startedAt))}`);
         ctx.out(row('Torrents', counts.length > 0 ? counts.join(' · ') : 'none'));
-        ctx.out(row('Settings', describeDaemonSettings(info.settings).join(' · ')));
+        ctx.out(row('Settings', describeSettings(info.settings).join(' · ')));
         ctx.out(row('State directory', printable(info.home)));
         ctx.out(row('Log', printable(info.log)));
         return EXIT.ok;
@@ -214,12 +199,6 @@ export function suggestCommand(word: string): string | undefined {
   return best?.name;
 }
 
-function themeFor(io: CommandIO, stream: { isTTY?: boolean }, color: boolean): Theme {
-  const env = io.env ?? process.env;
-  const level = chooseColorLevel({ isTTY: stream.isTTY === true, disabled: !color, env });
-  return createTheme(stream.isTTY && color && level > 0 ? (io.colorLevel ?? level) : 0);
-}
-
 /** `help <command>`, with headings and options highlighted. */
 export function colorHelp(text: string, theme: Theme): string {
   return text
@@ -231,8 +210,9 @@ export function colorHelp(text: string, theme: Theme): string {
 /** Runs a subcommand and resolves with its exit code. */
 export async function runCommand(command: Command, argv: string[], io: CommandIO): Promise<number> {
   const color = !argv.includes('--no-color');
-  const theme = themeFor(io, io.stdout, color);
-  const errTheme = themeFor(io, io.stderr, color);
+  const choice = { color, ...(io.env !== undefined && { env: io.env }), ...(io.colorLevel !== undefined && { colorLevel: io.colorLevel }) };
+  const theme = themeFor(io.stdout, choice);
+  const errTheme = themeFor(io.stderr, choice);
   const out = (line = ''): void => void io.stdout.write(`${line}\n`);
   const err = (line = ''): void => void io.stderr.write(`${line}\n`);
   const usageHint = `Run "bittorrent-ts help ${command.name}" for usage.`;
@@ -240,7 +220,7 @@ export async function runCommand(command: Command, argv: string[], io: CommandIO
   try {
     parsed = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { ...COMMON_OPTIONS, ...command.options } });
   } catch (e) {
-    err(`${errTheme.error('Error:')} ${e instanceof Error ? e.message : String(e)}\n\n${usageHint}`);
+    err(`${errTheme.error('Error:')} ${errorMessage(e)}\n\n${usageHint}`);
     return EXIT.usage;
   }
   const { values, positionals } = parsed;
@@ -277,7 +257,7 @@ export async function runCommand(command: Command, argv: string[], io: CommandIO
       err(`${errTheme.error('Error:')} ${e.message}`);
       return EXIT.failed;
     }
-    const message = e instanceof Error ? e.message : String(e);
+    const message = errorMessage(e);
     err(`${errTheme.error('Error:')} ${message.split('\n').map(printable).join('\n')}`);
     return EXIT.failed;
   }

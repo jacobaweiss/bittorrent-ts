@@ -9,11 +9,15 @@ import { isMagnetLink, parseMagnetLink } from './magnet';
 import { Dashboard, KeyInput } from './dashboard';
 import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
-import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
+import { ColorLevel, printable, Theme, themeFor as themeForStream } from './theme';
 import { colorHelp, commandList, COMMANDS, EXIT, findCommand, runCommand, suggestCommand } from './commands';
+import { CommandUsageError, parsePeerTimeout, parsePort, parseUploadLimit } from './command-types';
 import { homeCommand } from './library-commands';
+import { pathKey } from './paths';
+import { describeSettings as describeDaemonSettings } from './torrent-manager';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
+import { errorMessage } from './errors';
 
 export { formatBytes, formatDuration, formatProgressLine, formatSpeed } from './format';
 export { PEER_FAILURE_SUMMARY_MS, PeerFailureSummary, ProgressDisplay } from './line-output';
@@ -68,7 +72,8 @@ Options:
 Press Ctrl+C to stop. Run the same command again to continue the download.
 `;
 
-export class UsageError extends Error {}
+/** A mistake on the command line: the message says what, and the exit code is 1. */
+export const UsageError = CommandUsageError;
 
 export interface CliArgs {
   help: boolean;
@@ -77,7 +82,6 @@ export interface CliArgs {
   color: boolean;
   /** Line-by-line output even in a terminal. */
   plain: boolean;
-  /** A `.torrent` file or a magnet link. */
   /** `.torrent` paths and magnet links. Empty with `--help`. */
   sources: string[];
   out?: string;
@@ -125,7 +129,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       },
     });
   } catch (err) {
-    throw new UsageError(err instanceof Error ? err.message : String(err));
+    throw new UsageError(errorMessage(err));
   }
   const { values, positionals, tokens } = parsed;
 
@@ -150,29 +154,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
   const plain = values.plain === true;
   const verbose = Math.min(values.verbose?.length ?? 0, 2);
 
-  let port = DEFAULT_PORT;
-  if (values.port !== undefined) {
-    port = Number(values.port);
-    if (!/^\d+$/.test(values.port) || port > 65535) {
-      throw new UsageError(`Invalid port "${values.port}": must be an integer from 0 to 65535`);
-    }
-  }
-  let peerTimeout: number | undefined;
+  const port = values.port === undefined ? DEFAULT_PORT : parsePort(values.port);
   const rawTimeout = values['peer-timeout'];
-  if (rawTimeout !== undefined) {
-    peerTimeout = Number(rawTimeout);
-    if (!/^\d+$/.test(rawTimeout) || peerTimeout < 1) {
-      throw new UsageError(`Invalid peer timeout "${rawTimeout}": must be a whole number of seconds, at least 1`);
-    }
-  }
-  let uploadLimit: number | undefined;
+  const peerTimeout = rawTimeout === undefined ? undefined : parsePeerTimeout(rawTimeout);
   const rawLimit = values['upload-limit'];
-  if (rawLimit !== undefined) {
-    uploadLimit = Number(rawLimit);
-    if (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(uploadLimit * 1024)) {
-      throw new UsageError(`Invalid upload limit "${rawLimit}": must be a whole number of KiB per second`);
-    }
-  }
+  const uploadLimit = rawLimit === undefined ? undefined : parseUploadLimit(rawLimit);
   const seed = values.seed === true;
   if (seed && uploadLimit === 0) {
     throw new UsageError('--seed cannot be used with --upload-limit 0, which turns uploading off');
@@ -185,7 +171,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   try {
     dhtBootstrap?.forEach(parseHostPort);
   } catch (err) {
-    throw new UsageError(`--dht-bootstrap: ${err instanceof Error ? err.message : String(err)}`);
+    throw new UsageError(`--dht-bootstrap: ${errorMessage(err)}`);
   }
   if (help) {
     return { help, verbose, color, plain, port, dht, udp, mapPort, keep, seed, sources: [] };
@@ -198,7 +184,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       try {
         parseMagnetLink(source);
       } catch (err) {
-        throw new UsageError(err instanceof Error ? err.message : String(err));
+        throw new UsageError(errorMessage(err));
       }
     }
   }
@@ -237,9 +223,9 @@ export interface CliIO {
 
 const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
 
+/** The theme for one of `io`'s streams. */
 function themeFor(io: CliIO, stream: { isTTY?: boolean }, color: boolean): Theme {
-  const level = chooseColorLevel({ isTTY: stream.isTTY === true, disabled: !color, env: io.env ?? process.env });
-  return createTheme(stream.isTTY && color ? (io.colorLevel ?? level) : 0);
+  return themeForStream(stream, { color, ...(io.env !== undefined && { env: io.env }), ...(io.colorLevel !== undefined && { colorLevel: io.colorLevel }) });
 }
 
 /** `--help` with its headings and options highlighted. */
@@ -253,27 +239,17 @@ function colorUsage(theme: Theme): string {
 /** The options in effect, for the dashboard. */
 export function describeSettings(args: CliArgs): string[] {
   const onOff = (on: boolean): string => (on ? 'on' : 'off');
-  const limit = args.uploadLimit === undefined ? 'none' : args.uploadLimit === 0 ? 'no uploads' : `${args.uploadLimit} KiB/s`;
   return [
-    `Port ${args.port === 0 ? 'any' : args.port}`,
-    `DHT ${onOff(args.dht)}`,
-    `UDP ${onOff(args.udp)}`,
-    `Port mapping ${onOff(args.mapPort)}`,
-    `Upload limit ${limit}`,
+    ...describeDaemonSettings({ ...args, ...(args.uploadLimit !== undefined && { uploadLimit: args.uploadLimit }) }),
     `Seed ${onOff(args.seed)}`,
     `Keep partial ${onOff(args.keep)}`,
   ];
 }
 
-/** Paths are compared like this, so that two torrents are never saved to one place. */
-function pathKey(p: string): string {
-  const resolved = path.resolve(p);
-  return process.platform === 'darwin' || process.platform === 'win32' ? resolved.normalize('NFC').toLowerCase() : resolved;
-}
-
 /**
  * Runs the CLI and resolves with the process exit code: 0 when every torrent
  * finished, 1 on an error, 130/143 when interrupted by SIGINT/SIGTERM.
+ * Subcommands have their own codes (see `EXIT`).
  */
 export async function main(argv: string[], io: CliIO = process): Promise<number> {
   const [first, ...rest] = argv;
@@ -315,6 +291,14 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     );
     return 1;
   }
+  return downloadHere(args, io, theme, errTheme);
+}
+
+/**
+ * Downloads the torrents on the command line in this process, showing the
+ * dashboard or line-by-line output, until they're done or Ctrl+C.
+ */
+async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Theme): Promise<number> {
   const sessions = args.sources.map((source) => new TorrentSession(source));
   let interrupted: NodeJS.Signals | undefined;
   let output: CliOutput;

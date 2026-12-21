@@ -48,11 +48,27 @@ export interface ColorChoice {
 }
 
 /** Color only on a terminal, and only if the user hasn't turned it off (https://no-color.org). */
-export function chooseColorLevel({ isTTY, disabled, env = process.env }: ColorChoice): ColorLevel {
-  if (!isTTY || disabled || env['NO_COLOR'] || env['TERM'] === 'dumb') {
-    return 0;
-  }
-  return chalk.level;
+export function chooseColorLevel(choice: ColorChoice): ColorLevel {
+  return colorAllowed(choice) ? chalk.level : 0;
+}
+
+/** A terminal, no `--no-color`, no `NO_COLOR`, and not `TERM=dumb`. */
+function colorAllowed({ isTTY, disabled, env = process.env }: ColorChoice): boolean {
+  return isTTY && !disabled && !env['NO_COLOR'] && env['TERM'] !== 'dumb';
+}
+
+export interface ThemeChoice {
+  /** `false` for `--no-color`. */
+  color: boolean;
+  env?: NodeJS.ProcessEnv;
+  /** Forces a level where color is allowed (tests). Default: what the terminal supports. */
+  colorLevel?: ColorLevel;
+}
+
+/** The theme for one output stream: color only where `chooseColorLevel` allows it. */
+export function themeFor(stream: { isTTY?: boolean }, { color, env = process.env, colorLevel }: ThemeChoice): Theme {
+  const allowed = colorAllowed({ isTTY: stream.isTTY === true, disabled: !color, env });
+  return createTheme(allowed ? (colorLevel ?? chalk.level) : 0);
 }
 
 /** Removes control characters. Names from torrents and peers must not be able to send terminal escapes. */

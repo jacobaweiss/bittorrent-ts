@@ -287,7 +287,7 @@ describe('main', () => {
 
   it('colors the output only on a terminal, and not with --no-color', async () => {
     const help = async (args: string[], isTTY: boolean) => {
-      const io = { ...captureIO(isTTY), colorLevel: 1 as const };
+      const io = { ...captureIO(isTTY), colorLevel: 1 as const, env: { TERM: 'xterm-256color' } };
       await main(args, io);
       return io.out();
     };
@@ -297,6 +297,9 @@ describe('main', () => {
     expect(colored.replace(/\x1b\[\d+m/g, '')).toBe(USAGE);
     expect(await help(['--help', '--no-color'], true)).toBe(USAGE);
     expect(await help(['--help'], false)).toBe(USAGE);
+    const dumb = { ...captureIO(true), colorLevel: 1 as const, env: { TERM: 'dumb' } };
+    await main(['--help'], dumb);
+    expect(dumb.out()).toBe(USAGE); // TERM=dumb wins even over a forced level
   });
 
   it('prints a usage error to stderr and exits 1', async () => {

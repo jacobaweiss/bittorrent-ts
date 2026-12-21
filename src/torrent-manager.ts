@@ -27,6 +27,8 @@ import { printable } from './theme';
 import { parseTorrent, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
+import { describeFileError, errorMessage } from './errors';
+import { pathKey } from './paths';
 
 /** How the daemon runs torrents: `config.json`, overridden by `daemon` flags. */
 export interface DaemonSettings {
@@ -42,6 +44,19 @@ export interface DaemonSettings {
   peerTimeout?: number;
   /** Where `add` saves torrents when not told; default: the current directory of `add`. */
   downloadDir?: string;
+}
+
+/** The settings in a few words each, for `daemon status` and the dashboard. */
+export function describeSettings(settings: Pick<DaemonSettings, 'port' | 'dht' | 'udp' | 'mapPort' | 'uploadLimit'>): string[] {
+  const onOff = (on: boolean): string => (on ? 'on' : 'off');
+  const limit = settings.uploadLimit === undefined ? 'none' : settings.uploadLimit === 0 ? 'no uploads' : `${settings.uploadLimit} KiB/s`;
+  return [
+    `Port ${settings.port === 0 ? 'any' : settings.port}`,
+    `DHT ${onOff(settings.dht)}`,
+    `UDP ${onOff(settings.udp)}`,
+    `Port mapping ${onOff(settings.mapPort)}`,
+    `Upload limit ${limit}`,
+  ];
 }
 
 export const DEFAULT_SETTINGS: DaemonSettings = { port: DEFAULT_PORT, dht: true, udp: true, mapPort: true };
@@ -94,20 +109,6 @@ interface Run extends RunState {
   retryTimer?: NodeJS.Timeout;
   /** When `pending.activeSeconds` was last brought up to date. */
   lastTick: number;
-}
-
-/** Paths are compared like this, so that two torrents are never saved to one place. */
-function pathKey(p: string): string {
-  const resolved = path.resolve(p);
-  return process.platform === 'darwin' || process.platform === 'win32' ? resolved.normalize('NFC').toLowerCase() : resolved;
-}
-
-function describeLoadError(err: unknown): string {
-  const code = (err as { code?: unknown } | null)?.code;
-  if (code === 'ENOENT') return 'file not found';
-  if (code === 'EISDIR') return 'is a directory';
-  if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
-  return err instanceof Error ? err.message : String(err);
 }
 
 /** A `.torrent` for metadata that came from peers, keeping the magnet link's trackers. */
@@ -209,7 +210,7 @@ export class TorrentManager {
       try {
         magnet = parseMagnetLink(source);
       } catch (err) {
-        throw new ControlError('invalid', err instanceof Error ? err.message : String(err));
+        throw new ControlError('invalid', errorMessage(err));
       }
       infoHash = magnet.infoHashHex;
       name = magnet.displayName ?? '';
@@ -219,7 +220,7 @@ export class TorrentManager {
         metadata = parseTorrent(torrentFile);
         if (metadata.isMultiFile) validateFilePaths(metadata.files);
       } catch (err) {
-        throw new ControlError('invalid', `Could not load torrent file "${source}": ${describeLoadError(err)}`);
+        throw new ControlError('invalid', `Could not load torrent file "${source}": ${describeFileError(err)}`);
       }
       infoHash = metadata.infoHashHex;
       name = metadata.name;
@@ -234,7 +235,7 @@ export class TorrentManager {
       try {
         outputPath = await resolveOutputPath(metadata.name, outputDir + path.sep, outputDir, { multiFile: metadata.isMultiFile });
       } catch (err) {
-        throw new ControlError('invalid', err instanceof Error ? err.message : String(err));
+        throw new ControlError('invalid', errorMessage(err));
       }
       const other = this.clash(outputPath, infoHash);
       if (other) {
@@ -393,7 +394,7 @@ export class TorrentManager {
         await this.options.store.save(this.library);
       })
       .catch((err: unknown) => {
-        this.options.log.write('warning', `Could not save the library: ${err instanceof Error ? err.message : String(err)}`);
+        this.options.log.write('warning', `Could not save the library: ${errorMessage(err)}`);
       });
     return this.saveChain;
   }

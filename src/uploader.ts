@@ -3,6 +3,7 @@ import { Bitfield } from './bitfield';
 import { Log } from './log';
 import { Message, MessageId, parseRequest } from './message';
 import { pieceCount, pieceLengthAt } from './piece-queue';
+import { errorMessage } from './errors';
 
 /** Interested peers we upload to at once, chosen by how much they give us. */
 export const DEFAULT_UPLOAD_SLOTS = 4;
@@ -223,7 +224,7 @@ export class Uploader {
     } catch (err) {
       if (!this.warnedRead) {
         this.warnedRead = true;
-        this.options.log?.(`Could not read piece ${index} to upload it: ${err instanceof Error ? err.message : String(err)}`, 'warning');
+        this.options.log?.(`Could not read piece ${index} to upload it: ${errorMessage(err)}`, 'warning');
       }
       return undefined;
     }

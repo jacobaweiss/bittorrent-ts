@@ -1,6 +1,7 @@
 import * as dgram from 'dgram';
 import { isPrivateIPv4, localAddressFor } from './gateway';
 import { PortMapping } from './nat-pmp';
+import { errorMessage } from './errors';
 
 /** Asks a router to forward a TCP port with UPnP (Internet Gateway Device, versions 1 and 2). */
 
@@ -81,7 +82,7 @@ export async function mapWithUpnp(options: UpnpOptions): Promise<PortMapping> {
 }
 
 function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return errorMessage(err);
 }
 
 /** SSDP search. Returns the description URLs of the routers that answered. */

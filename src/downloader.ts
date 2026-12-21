@@ -7,6 +7,7 @@ import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
 import { Uploader, UploaderOptions } from './uploader';
+import { errorMessage } from './errors';
 
 export const DEFAULT_MAX_CONNECTIONS = 30;
 /** Fail the download after this long with no connected peer. */
@@ -177,10 +178,6 @@ export class PeersExhaustedError extends Error {
     super(message);
     this.name = 'PeersExhaustedError';
   }
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 /**

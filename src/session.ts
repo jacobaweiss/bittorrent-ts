@@ -4,6 +4,7 @@ import { CheckProgress } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { printable } from './theme';
 import { TorrentMetadata } from './torrent';
+import { errorMessage } from './errors';
 
 /** Speeds are averaged over this long. */
 export const SPEED_WINDOW_MS = 5000;
@@ -151,7 +152,7 @@ export class TorrentSession {
       this.status = 'stopped';
     } else {
       this.status = 'failed';
-      this.error = err instanceof Error ? err.message : String(err);
+      this.error = errorMessage(err);
     }
   }
 }

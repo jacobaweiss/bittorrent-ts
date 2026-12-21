@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as dgram from 'dgram';
 import { connectUdp } from './gateway';
+import { errorMessage } from './errors';
 
 /**
  * Asks a router to forward a TCP port with PCP (RFC 6887) or its predecessor
@@ -146,7 +147,7 @@ export async function mapWithNatPmp(options: NatPmpOptions): Promise<PortMapping
       return await map(protocol, options);
     } catch (err) {
       options.signal.throwIfAborted();
-      errors.push(`${protocol.name}: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`${protocol.name}: ${errorMessage(err)}`);
     }
   }
   throw new Error(errors.join('; '));

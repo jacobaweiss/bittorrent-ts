@@ -4,6 +4,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { CLIENT_VERSION } from './version';
+import { errorMessage } from './errors';
 
 /**
  * The control socket: commands and the dashboard talk to the daemon over it.
@@ -208,7 +209,7 @@ export class ControlServer {
             write({ id, result: result ?? null });
           } catch (err) {
             const code: ErrorCode = err instanceof ControlError ? err.code : 'failed';
-            write({ id, error: { code, message: err instanceof Error ? err.message : String(err) } });
+            write({ id, error: { code, message: errorMessage(err) } });
           }
         })();
       },

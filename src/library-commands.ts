@@ -1,7 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { ControlClient, NotRunningError } from './control';
-import { Command, CommandContext, CommandUsageError, EXIT } from './command-types';
+import { Command, CommandContext, COMMON_USAGE, CommandUsageError, EXIT } from './command-types';
 import { DaemonInfo, loadSettings, startDaemon } from './daemon';
 import { DaemonLog } from './daemon-log';
 import { validateFilePaths } from './file-layout';
@@ -14,6 +14,7 @@ import { TorrentDetail, TorrentSummary } from './summary';
 import { printable } from './theme';
 import { parseTorrentFile } from './torrent';
 import { AddRequest, DaemonSettings, DEFAULT_SETTINGS, RemoveResult, TorrentManager } from './torrent-manager';
+import { describeFileError, errorMessage } from './errors';
 
 /** What the running daemon says about itself, or undefined if none is running. */
 export async function daemonInfo(home: string): Promise<DaemonInfo | undefined> {
@@ -29,19 +30,6 @@ export async function daemonInfo(home: string): Promise<DaemonInfo | undefined> 
   } finally {
     client.close();
   }
-}
-
-/** The daemon's settings in a few words each. */
-export function describeDaemonSettings(settings: DaemonSettings): string[] {
-  const onOff = (on: boolean): string => (on ? 'on' : 'off');
-  const limit = settings.uploadLimit === undefined ? 'none' : settings.uploadLimit === 0 ? 'no uploads' : `${settings.uploadLimit} KiB/s`;
-  return [
-    `Port ${settings.port === 0 ? 'any' : settings.port}`,
-    `DHT ${onOff(settings.dht)}`,
-    `UDP ${onOff(settings.udp)}`,
-    `Port mapping ${onOff(settings.mapPort)}`,
-    `Upload limit ${limit}`,
-  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -211,11 +199,6 @@ function confirm(ctx: CommandContext, question: string): Promise<boolean> {
   });
 }
 
-const COMMON = `  --home <dir>         Use this state directory instead of the usual one
-                       (also: set BITTORRENT_TS_HOME)
-  --no-color           Don't use color (also: set NO_COLOR)
-  -h, --help           Show this help`;
-
 const addCommand: Command = {
   name: 'add',
   summary: ['add <torrent>...', 'Add torrents and download them in the background'],
@@ -231,7 +214,7 @@ Options:
   --paused             Add without starting
   --seed               Keep uploading after the download ends
   --no-start           Don't start the daemon; fail if it isn't running
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { out: { type: 'string', short: 'o' }, paused: { type: 'boolean' }, seed: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
   async run(ctx) {
@@ -256,15 +239,14 @@ ${COMMON}
         } else {
           const file = path.resolve(cwd, source);
           const torrent = await parseTorrentFile(file).catch((err: unknown) => {
-            const code = (err as { code?: unknown }).code;
-            throw new Error(`Could not load torrent file "${source}": ${code === 'ENOENT' ? 'file not found' : err instanceof Error ? err.message : String(err)}`);
+            throw new Error(`Could not load torrent file "${source}": ${describeFileError(err)}`);
           });
           if (torrent.isMultiFile) validateFilePaths(torrent.files);
           sources.push(file);
         }
       } catch (err) {
         failed = true;
-        ctx.err(`${ctx.errTheme.error('Error:')} ${printable(err instanceof Error ? err.message : String(err))}`);
+        ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
       }
     }
     if (sources.length === 0) return EXIT.failed;
@@ -285,7 +267,7 @@ ${COMMON}
           ctx.out(`${theme.good('Added')} ${torrentLabel(summary, theme)}${paused ? theme.dim(' (paused)') : ''}, ${where}`);
         } catch (err) {
           failed = true;
-          ctx.err(`${ctx.errTheme.error('Error:')} ${printable(err instanceof Error ? err.message : String(err))}`);
+          ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
         }
       }
       if (added > 0 && ctx.io.stdout.isTTY) {
@@ -309,7 +291,7 @@ it's going. The number in the first column names it in other commands.
 
 Options:
   --json               Print the list as JSON
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { json: { type: 'boolean' } },
   async run(ctx) {
@@ -382,7 +364,7 @@ of its info hash.
 
 Options:
   --json               Print it as JSON
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { json: { type: 'boolean' } },
   async run(ctx) {
@@ -415,7 +397,7 @@ downloaded is kept.
 
 Options:
   --all                Pause every torrent
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { all: { type: 'boolean' } },
   async run(ctx) {
@@ -450,7 +432,7 @@ started if it isn't running.
 Options:
   --all                Resume every torrent
   --no-start           Don't start the daemon; fail if it isn't running
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { all: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
   async run(ctx) {
@@ -491,7 +473,7 @@ where they are, unless you add --delete-files.
 Options:
   --delete-files       Also delete what they downloaded (asks first)
   -y, --yes            Don't ask before deleting
-${COMMON}
+${COMMON_USAGE}
 `,
   options: { 'delete-files': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' } },
   async run(ctx) {

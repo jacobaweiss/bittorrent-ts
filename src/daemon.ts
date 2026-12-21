@@ -9,6 +9,7 @@ import { acquireLock, LibraryStore, Lock } from './library';
 import { ensureStateHome, statePaths } from './paths';
 import { TorrentState } from './summary';
 import { DaemonSettings, DEFAULT_SETTINGS, ManagerOptions, TorrentManager } from './torrent-manager';
+import { errorMessage } from './errors';
 
 /** Set in the environment of a daemon started in the background, whose output goes to the log. */
 export const DETACHED_ENV = 'BITTORRENT_TS_DETACHED';
@@ -27,7 +28,7 @@ export async function loadSettings(home: string): Promise<DaemonSettings> {
   try {
     raw = JSON.parse(text);
   } catch (err) {
-    throw new Error(`${file} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`${file} is not valid JSON: ${errorMessage(err)}`);
   }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error(`${file} must hold a JSON object`);
@@ -78,7 +79,7 @@ export function parseSettings(raw: Record<string, unknown>, where = 'config.json
     try {
       dhtBootstrap.forEach((v: string) => parseHostPort(v));
     } catch (err) {
-      throw new Error(`${where}: "dhtBootstrap": ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`${where}: "dhtBootstrap": ${errorMessage(err)}`);
     }
     settings.dhtBootstrap = dhtBootstrap as string[];
   }

@@ -5,6 +5,7 @@ import { isIPv4, isIPv6 } from 'net';
 import { asBuffer, asDict, BencodeDict, decode, encode } from './bencode';
 import { Log } from './log';
 import { isConnectablePeer, isLoopbackIp, normalizePeerIp, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
+import { errorMessage } from './errors';
 
 /**
  * DHT client (BEP 5): finds peers for a torrent by walking the DHT toward its
@@ -533,7 +534,7 @@ export class DhtPeerFinder {
         await this.announce();
       }
     } catch (err) {
-      log?.(`DHT lookup failed: ${err instanceof Error ? err.message : String(err)}`, 'warning');
+      log?.(`DHT lookup failed: ${errorMessage(err)}`, 'warning');
     }
     if (!this.stopped) {
       this.lastLookupAt = Date.now();

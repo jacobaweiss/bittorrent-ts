@@ -1,6 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { FileLayout, LayoutFile, resolveInside, validateFilePaths } from './file-layout';
+import { errorMessage } from './errors';
 
 export interface PieceWriterOptions {
   /** Stored with the partial output, so that only the same torrent ever resumes it. */
@@ -329,7 +330,7 @@ export class PieceWriter {
         // rename() replaces an empty directory, so an empty output directory needs no special case.
         await fs.rename(this.writePath, this.outputPath);
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
+        const reason = errorMessage(err);
         throw new Error(`Download complete, but it could not be moved to "${this.outputPath}" (${reason}); the files are in "${this.writePath}"`);
       }
       await fs.rm(this.multiFile ? path.join(this.outputPath, PART_MARKER) : (this.markerPath as string), { force: true });

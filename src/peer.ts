@@ -16,6 +16,7 @@ import {
   serializeMessage,
 } from './message';
 import { formatPeer, INFO_HASH_LENGTH, normalizePeerIp, PEER_ID_LENGTH, PeerAddress } from './tracker';
+import { toError } from './errors';
 
 export const PROTOCOL_STRING = 'BitTorrent protocol';
 export const HANDSHAKE_LENGTH = 49 + PROTOCOL_STRING.length; // 68
@@ -135,10 +136,6 @@ interface ReadWaiter {
   resolve: (msg: FramedMessage) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout | undefined;
-}
-
-function toError(err: unknown): Error {
-  return err instanceof Error ? err : new Error(String(err));
 }
 
 /**

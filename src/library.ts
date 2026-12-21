@@ -2,6 +2,7 @@ import { rmSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { ensureStateHome, statePaths } from './paths';
+import { errorMessage } from './errors';
 
 /** The library format this build writes. A newer one is refused, never overwritten. */
 export const LIBRARY_VERSION = 1;
@@ -274,7 +275,7 @@ export class LibraryStore {
       const backup = await this.loadBackup();
       if (!backup) {
         throw new Error(
-          `${this.paths.library} is damaged (${err instanceof Error ? err.message : String(err)}) and has no backup. ` +
+          `${this.paths.library} is damaged (${errorMessage(err)}) and has no backup. ` +
             'Fix it, or move it away to start with an empty library.',
         );
       }

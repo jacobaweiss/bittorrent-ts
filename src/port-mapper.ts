@@ -2,6 +2,7 @@ import { findGateway } from './gateway';
 import { Log } from './log';
 import { mapWithNatPmp, PortMapping } from './nat-pmp';
 import { mapWithUpnp } from './upnp';
+import { errorMessage } from './errors';
 
 /** Ask for an hour at a time: if we crash, the router closes the port by itself. */
 export const DEFAULT_MAPPING_LIFETIME_S = 3_600;
@@ -88,7 +89,7 @@ export class PortMapper {
       if (this.controller.signal.aborted) {
         return;
       }
-      log?.(`Could not open port ${this.options.port} on the router: ${err instanceof Error ? err.message : String(err)}`, 'info');
+      log?.(`Could not open port ${this.options.port} on the router: ${errorMessage(err)}`, 'info');
       if (previous) {
         this.schedule(RETRY_MS); // this router did it before
       }
@@ -125,7 +126,7 @@ export class PortMapper {
           });
         } catch (err) {
           signal.throwIfAborted();
-          errors.push(err instanceof Error ? err.message : String(err));
+          errors.push(errorMessage(err));
         }
       }
     }
@@ -139,7 +140,7 @@ export class PortMapper {
         });
       } catch (err) {
         signal.throwIfAborted();
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(errorMessage(err));
       }
     }
     throw new Error(errors.join('; ') || 'no router found');

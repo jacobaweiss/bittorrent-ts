@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import { TorrentMetadata } from './torrent';
-import { formatPeer, PeerAddress } from './tracker';
+import { PeerAddress } from './tracker';
 
 /** Standard block size requested from peers (16 KiB). */
 export const BLOCK_SIZE = 16384;
@@ -92,8 +92,9 @@ function countBlocks(blocks: PieceBlocks): number {
   return blocks.sources.filter((source) => source !== undefined).length;
 }
 
+/** Same address and port. Addresses are normalized when parsed, so comparing them as text is enough. */
 export function samePeer(a: PeerAddress, b: PeerAddress): boolean {
-  return a === b || formatPeer(a) === formatPeer(b);
+  return a === b || (a.ip === b.ip && a.port === b.port);
 }
 
 export interface PieceWorkQueueOptions {

@@ -33,6 +33,15 @@ export function defaultStateHome({ env = process.env, platform = process.platfor
   }
 }
 
+/**
+ * A key under which two paths compare equal when they name the same place:
+ * case and Unicode form don't matter on macOS and Windows.
+ */
+export function pathKey(p: string, platform: NodeJS.Platform = process.platform): string {
+  const resolved = path.resolve(p);
+  return platform === 'darwin' || platform === 'win32' ? resolved.normalize('NFC').toLowerCase() : resolved;
+}
+
 /** Creates the state directory if needed, readable only by this user. */
 export async function ensureStateHome(home: string): Promise<void> {
   await fs.mkdir(home, { recursive: true, mode: 0o700 });

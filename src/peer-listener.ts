@@ -1,6 +1,7 @@
 import * as net from 'net';
 import { Log } from './log';
 import { PeerConnection, PeerSessionOptions } from './peer';
+import { errorMessage } from './errors';
 
 /** If the port is taken, try this many ports after it. */
 export const DEFAULT_PORT_ATTEMPTS = 10;
@@ -109,7 +110,7 @@ export class PeerListener {
       }
     } catch (err) {
       if (!this.controller.signal.aborted) {
-        this.options.log?.(`Incoming peer rejected: ${err instanceof Error ? err.message : String(err)}`, 'peer-failure');
+        this.options.log?.(`Incoming peer rejected: ${errorMessage(err)}`, 'peer-failure');
       }
     } finally {
       this.pendingHandshakes -= 1;
