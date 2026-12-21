@@ -411,6 +411,27 @@ export class TorrentManager {
     run.done = this.execute(entry.infoHash, run);
   }
 
+  /** Tries a failed torrent again later, waiting longer after each failure in a row. */
+  private scheduleRetry(infoHash: string, run: Run): void {
+    const n = this.failures.get(infoHash) ?? 0;
+    this.failures.set(infoHash, n + 1);
+    const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS;
+    const delay = delays[Math.min(n, delays.length - 1)] ?? 60_000;
+    const tag = infoHash.slice(0, 8);
+    run.retryAt = Date.now() + delay;
+    run.retryTimer = setTimeout(() => {
+      if (this.runs.get(infoHash) !== run) return;
+      this.runs.delete(infoHash);
+      const current = this.library.torrents.find((t) => t.infoHash === infoHash);
+      if (current?.desired === 'running') {
+        this.options.log.write('info', 'Trying again', tag);
+        this.startRun(current);
+        this.changed();
+      }
+    }, delay);
+    this.options.log.write('info', `Trying again in ${Math.round(delay / 1000)} s`, tag);
+  }
+
   private async execute(infoHash: string, run: Run): Promise<void> {
     const { session } = run;
     const { settings, log, store } = this.options;
@@ -516,30 +537,14 @@ export class TorrentManager {
         const current = this.library.torrents.find((t) => t.infoHash === infoHash);
         retry = !this.stopping && current?.desired === 'running' && !PERMANENT_ERROR.test(message);
         log.write('warning', `Failed: ${message}${retry ? '' : ' (not retrying; fix it, then resume)'}`, tag);
+        if (retry) this.scheduleRetry(infoHash, run);
       }
     } finally {
       peerFailures.flush();
       this.flushTotals(infoHash, run);
       await this.save();
     }
-    if (retry && this.runs.get(infoHash) === run) {
-      const n = this.failures.get(infoHash) ?? 0;
-      this.failures.set(infoHash, n + 1);
-      const delays = this.options.retryDelaysMs ?? RETRY_DELAYS_MS;
-      const delay = delays[Math.min(n, delays.length - 1)] ?? 60_000;
-      run.retryAt = Date.now() + delay;
-      run.retryTimer = setTimeout(() => {
-        if (this.runs.get(infoHash) !== run) return;
-        this.runs.delete(infoHash);
-        const current = this.library.torrents.find((t) => t.infoHash === infoHash);
-        if (current?.desired === 'running') {
-          log.write('info', 'Trying again', tag);
-          this.startRun(current);
-          this.changed();
-        }
-      }, delay);
-      log.write('info', `Trying again in ${Math.round(delay / 1000)} s`, tag);
-    } else if (this.runs.get(infoHash) === run) {
+    if (!retry && this.runs.get(infoHash) === run) {
       this.runs.delete(infoHash);
     }
     this.changed();

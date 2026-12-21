@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { existsSync } from 'fs';
 import * as path from 'path';
 import { parseArgs } from 'util';
 import { ClientEvent, downloadFromMagnetLink, downloadFromTorrentFile } from './client';
@@ -9,6 +10,7 @@ import { Dashboard, KeyInput } from './dashboard';
 import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
 import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
+import { colorHelp, commandList, COMMANDS, EXIT, findCommand, runCommand, suggestCommand } from './commands';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
 
@@ -17,11 +19,19 @@ export { PEER_FAILURE_SUMMARY_MS, PeerFailureSummary, ProgressDisplay } from './
 
 export const USAGE = `Usage: bittorrent-ts <torrent-file>... [options]
        bittorrent-ts '<magnet-link>'... [options]
+       bittorrent-ts <command> [arguments]
 
 Download single-file or multi-file torrents, from .torrent files or
 magnet links (in quotes, since they contain &), several at once if you
 like. Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange,
 and peers that connect to you.
+
+Commands, for torrents that keep going in the background:
+${commandList()}
+
+  <torrent> is the number "list" shows, or the start of the info hash.
+  Run "bittorrent-ts help <command>" for a command's options. To download
+  a file that is called like a command, write ./add.
 
 Options:
   -o, --out <path>     Output file, or an existing directory to save into
@@ -231,10 +241,10 @@ function themeFor(io: CliIO, stream: { isTTY?: boolean }, color: boolean): Theme
 
 /** `--help` with its headings and options highlighted. */
 function colorUsage(theme: Theme): string {
-  return USAGE.replace(/^(Usage|Options):/gm, (heading) => theme.heading(heading)).replace(
-    /^(  )(-.*?)(?=  |$)/gm,
-    (_line, indent: string, option: string) => indent + theme.download(option),
-  );
+  return USAGE.replace(/^(Options|Commands\b.*?):$/gm, (heading) => theme.heading(heading))
+    .replace(/^Usage:/m, (heading) => theme.heading(heading))
+    .replace(/^(  )(-.*?)(?=  |$)/gm, (_line, indent: string, option: string) => indent + theme.download(option))
+    .replace(/^(  )([a-z][a-z|<>.\- ]*?)(?=  |$)/gm, (_line, indent: string, command: string) => indent + theme.download(command));
 }
 
 /** The options in effect, for the dashboard. */
@@ -263,6 +273,14 @@ function pathKey(p: string): string {
  * finished, 1 on an error, 130/143 when interrupted by SIGINT/SIGTERM.
  */
 export async function main(argv: string[], io: CliIO = process): Promise<number> {
+  const [first, ...rest] = argv;
+  if (first === 'help') {
+    return help(rest, io);
+  }
+  const command = findCommand(first);
+  if (command) {
+    return runCommand(command, rest, io);
+  }
   let args: CliArgs;
   try {
     args = parseCliArgs(argv);
@@ -280,6 +298,15 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   }
   const theme = themeFor(io, io.stdout, args.color);
   const errTheme = themeFor(io, io.stderr, args.color);
+  const mistyped = args.sources.find((source) => /^[a-z][a-z-]*$/i.test(source) && !existsSync(source));
+  if (mistyped !== undefined) {
+    const suggestion = suggestCommand(mistyped);
+    io.stderr.write(
+      `${errTheme.error('Error:')} No such file or command "${mistyped}".` +
+        `${suggestion ? ` Did you mean "bittorrent-ts ${suggestion}"?` : ''}\n\nRun "bittorrent-ts --help" for usage.\n`,
+    );
+    return 1;
+  }
   const sessions = args.sources.map((source) => new TorrentSession(source));
   let interrupted: NodeJS.Signals | undefined;
   let output: CliOutput;
@@ -377,6 +404,28 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
   }
+}
+
+/** `help` and `help <command>`. */
+function help(args: string[], io: CliIO): number {
+  const color = !args.includes('--no-color');
+  const words = args.filter((a) => a !== '--no-color');
+  if (words.length === 0) {
+    io.stdout.write(colorUsage(themeFor(io, io.stdout, color)));
+    return 0;
+  }
+  const command = findCommand(words[0]);
+  if (!command || words.length > 1) {
+    const { error } = themeFor(io, io.stderr, color);
+    const suggestion = words[0] === undefined ? undefined : suggestCommand(words[0]);
+    io.stderr.write(
+      `${error('Error:')} No command "${words.join(' ')}".${suggestion ? ` Did you mean "${suggestion}"?` : ''} ` +
+        `The commands are: ${COMMANDS.map((c) => c.name).join(', ')}\n`,
+    );
+    return EXIT.usage;
+  }
+  io.stdout.write(colorHelp(command.usage, themeFor(io, io.stdout, color)));
+  return 0;
 }
 
 if (require.main === module) {
