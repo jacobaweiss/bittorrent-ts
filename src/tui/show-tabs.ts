@@ -316,7 +316,7 @@ export function peersTab(t: TorrentDetail, sort: number, area: Area): TabBody {
   const columns = fitColumns<PeerDetail>(
     [
       { header: 'Address', width: addressWidth, priority: 9, text: (p) => peerAddress(p) },
-      { header: 'Client', width: 18, priority: 4, text: (p) => (p.client !== undefined ? printable(p.client) : theme.dim('?')) },
+      { header: 'Client', width: 18, priority: 4, text: (p) => (p.client !== undefined ? printable(p.client) : theme.dim('unknown')) },
       { header: 'Flags', width: 6, priority: 7, text: peerFlags },
       { header: 'Has', width: 5, priority: 6, right: true, text: (p) => `${Math.floor(p.progress * 100)}%` },
       { header: '↓', width: 11, priority: 8, right: true, text: (p) => speed(p.downloadSpeed, theme.download) },

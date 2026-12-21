@@ -240,7 +240,8 @@ export class ShowView {
       progress = ` ${progressBar(f, barWidth, theme)} ${f >= 1 ? theme.good(pct) : theme.heading(pct)}${amounts}`;
     }
     const running = isRunning(t);
-    const peers = t.peers !== undefined && running ? `${t.peers}${detail?.knownPeers !== undefined ? `/${detail.knownPeers}` : ''} peers` : '';
+    const known = detail?.knownPeers;
+    const peers = t.peers !== undefined && running ? `${t.peers}${known !== undefined ? `/${known}` : ''} ${(known ?? t.peers) === 1 ? 'peer' : 'peers'}` : '';
     const parts = [
       running && t.state !== 'seeding' ? theme.download(`↓ ${formatSpeed(t.downloadSpeed)}`) : '',
       running ? theme.upload(`↑ ${formatSpeed(t.uploadSpeed)}`) : '',
