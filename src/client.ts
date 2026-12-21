@@ -37,7 +37,8 @@ export interface ClientProgress extends DownloadProgress {
 export type ClientEvent =
   /** The torrent's metadata has to be fetched from peers first; `metadata` follows. */
   | { type: 'magnet'; magnet: MagnetLink }
-  | { type: 'metadata'; torrent: TorrentMetadata; outputPath: string }
+  /** `rawInfo` (the info dictionary's exact bytes) is given for a magnet link, whose metadata came from peers. */
+  | { type: 'metadata'; torrent: TorrentMetadata; outputPath: string; rawInfo?: Buffer }
   /** An earlier run's partial download is being checked; the last one has `checkedPieces === totalPieces`. */
   | { type: 'checking'; progress: CheckProgress }
   | { type: 'peers'; count: number }
@@ -223,9 +224,9 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const keepPartial = options.keepPartial ?? true;
   let output: DownloadOutput | undefined;
   let verifiedBytes = 0;
-  const chooseOutput = async (metadata: TorrentMetadata): Promise<string> => {
+  const chooseOutput = async (metadata: TorrentMetadata, rawInfo?: Buffer): Promise<string> => {
     const chosen = await resolveOutputPath(metadata.name, options.out, cwd, { multiFile: metadata.isMultiFile });
-    emit({ type: 'metadata', torrent: metadata, outputPath: chosen });
+    emit({ type: 'metadata', torrent: metadata, outputPath: chosen, ...(rawInfo !== undefined && { rawInfo }) });
     let checking = false;
     try {
       output = await openOutput(metadata, {
@@ -428,7 +429,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         dht?.announceNow();
       }
       listener?.setNumPieces(torrent.pieceHashes.length);
-      outputPath = await chooseOutput(torrent);
+      outputPath = await chooseOutput(torrent, rawInfo);
     }
     const metadata = torrent;
 

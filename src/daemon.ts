@@ -1,0 +1,323 @@
+import { spawn } from 'child_process';
+import { openSync, closeSync } from 'fs';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import { ControlClient, ControlError, ControlServer, Handler, isDaemonRunning, NotRunningError, socketPath } from './control';
+import { DaemonLog, DaemonVerbosity } from './daemon-log';
+import { parseHostPort } from './dht';
+import { acquireLock, LibraryStore, Lock } from './library';
+import { ensureStateHome, statePaths } from './paths';
+import { TorrentState } from './summary';
+import { DaemonSettings, DEFAULT_SETTINGS, ManagerOptions, TorrentManager } from './torrent-manager';
+
+/** Set in the environment of a daemon started in the background, whose output goes to the log. */
+export const DETACHED_ENV = 'BITTORRENT_TS_DETACHED';
+
+/** Reads `config.json`; missing means the defaults. Throws a readable message for bad values. */
+export async function loadSettings(home: string): Promise<DaemonSettings> {
+  const file = statePaths(home).config;
+  let text: string;
+  try {
+    text = await fs.readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 'ENOENT') return { ...DEFAULT_SETTINGS };
+    throw err;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${file} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`${file} must hold a JSON object`);
+  }
+  return parseSettings(raw as Record<string, unknown>, file);
+}
+
+const SETTING_KEYS = ['port', 'dht', 'udp', 'portMapping', 'uploadLimit', 'peerTimeout', 'downloadDir', 'dhtBootstrap'];
+
+export function parseSettings(raw: Record<string, unknown>, where = 'config.json'): DaemonSettings {
+  const bad = (key: string, what: string): Error => new Error(`${where}: "${key}" must be ${what}`);
+  const unknown = Object.keys(raw).filter((k) => !SETTING_KEYS.includes(k));
+  if (unknown.length > 0) {
+    throw new Error(`${where}: unknown setting${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${k}"`).join(', ')} (known: ${SETTING_KEYS.join(', ')})`);
+  }
+  const settings: DaemonSettings = { ...DEFAULT_SETTINGS };
+  const { port, dht, udp, portMapping, uploadLimit, peerTimeout, downloadDir, dhtBootstrap } = raw;
+  const isInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number =>
+    typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+  if (port !== undefined) {
+    if (!isInt(port, 0, 65535)) throw bad('port', 'a whole number from 0 to 65535');
+    settings.port = port;
+  }
+  for (const [key, value] of [['dht', dht], ['udp', udp], ['portMapping', portMapping]] as const) {
+    if (value !== undefined && typeof value !== 'boolean') throw bad(key, 'true or false');
+  }
+  if (udp === false) {
+    settings.udp = false;
+    settings.dht = false;
+    settings.mapPort = false;
+  }
+  if (dht === false) settings.dht = false;
+  if (portMapping === false) settings.mapPort = false;
+  if (uploadLimit !== undefined) {
+    if (!isInt(uploadLimit, 0)) throw bad('uploadLimit', 'a whole number of KiB per second (0: no uploading)');
+    settings.uploadLimit = uploadLimit;
+  }
+  if (peerTimeout !== undefined) {
+    if (!isInt(peerTimeout, 1)) throw bad('peerTimeout', 'a whole number of seconds, at least 1');
+    settings.peerTimeout = peerTimeout;
+  }
+  if (downloadDir !== undefined) {
+    if (typeof downloadDir !== 'string' || !path.isAbsolute(downloadDir)) throw bad('downloadDir', 'an absolute path');
+    settings.downloadDir = downloadDir;
+  }
+  if (dhtBootstrap !== undefined) {
+    if (!Array.isArray(dhtBootstrap) || !dhtBootstrap.every((v) => typeof v === 'string')) throw bad('dhtBootstrap', 'a list of "host:port"');
+    try {
+      dhtBootstrap.forEach((v: string) => parseHostPort(v));
+    } catch (err) {
+      throw new Error(`${where}: "dhtBootstrap": ${err instanceof Error ? err.message : String(err)}`);
+    }
+    settings.dhtBootstrap = dhtBootstrap as string[];
+  }
+  return settings;
+}
+
+/** What `daemon status` and `hello` report. */
+export interface DaemonInfo {
+  pid: number;
+  startedAt: string;
+  home: string;
+  log: string;
+  settings: DaemonSettings;
+  counts: Partial<Record<TorrentState, number>>;
+}
+
+export interface DaemonOptions {
+  home: string;
+  /** Flags given to `daemon run`, over `config.json`. */
+  overrides?: Partial<DaemonSettings>;
+  verbosity?: DaemonVerbosity;
+  /** Where to say what's happening when run in the foreground. */
+  print?: (line: string) => void;
+  /** For tests. */
+  manager?: Partial<ManagerOptions>;
+  /** Handle SIGINT/SIGTERM. Default true. */
+  handleSignals?: boolean;
+}
+
+export interface RunningDaemon {
+  info(): DaemonInfo;
+  manager: TorrentManager;
+  /** Resolves when the daemon has stopped, for whatever reason. */
+  stopped: Promise<void>;
+  /** Stops every torrent cleanly and closes the socket. */
+  shutdown(): Promise<void>;
+}
+
+/** Thrown when another daemon already runs for this state directory. */
+export class AlreadyRunningError extends Error {}
+
+/**
+ * Starts a daemon in this process: takes the lock, loads the library, opens
+ * the control socket, and starts the torrents.
+ */
+export async function startDaemonHere(options: DaemonOptions): Promise<RunningDaemon> {
+  const { home } = options;
+  await ensureStateHome(home);
+  const paths = statePaths(home);
+  const lock = await takeDaemonLock(home);
+  let server: ControlServer | undefined;
+  try {
+    const settings = { ...(await loadSettings(home)), ...options.overrides };
+    const log = new DaemonLog(paths.log, options.verbosity ?? 0);
+    const store = new LibraryStore(home);
+    const { library, warnings } = await store.load();
+    const manager = new TorrentManager({ store, library, settings, log, ...options.manager });
+    const startedAt = new Date();
+    if (options.print) {
+      const print = options.print;
+      log.subscribe((line) => print(`${line.time.slice(11, 19)} ${line.level === 'warning' ? 'warning: ' : ''}${line.torrent !== undefined ? `[${line.torrent}] ` : ''}${line.message}`));
+    }
+    warnings.forEach((w) => log.write('warning', w));
+
+    let resolveStopped: () => void = () => undefined;
+    const stopped = new Promise<void>((resolve) => (resolveStopped = resolve));
+    let shuttingDown: Promise<void> | undefined;
+    const info = (): DaemonInfo => {
+      const counts: Partial<Record<TorrentState, number>> = {};
+      for (const t of manager.list()) counts[t.state] = (counts[t.state] ?? 0) + 1;
+      return { pid: process.pid, startedAt: startedAt.toISOString(), home, log: paths.log, settings, counts };
+    };
+    const shutdown = (): Promise<void> =>
+      (shuttingDown ??= (async () => {
+        log.write('info', 'Stopping');
+        await manager.stop();
+        await server?.close();
+        log.write('info', 'Stopped');
+        await lock.release();
+        process.off('exit', lock.releaseSync);
+        resolveStopped();
+      })());
+
+    const id = (params: Record<string, unknown>): string => {
+      if (typeof params['id'] !== 'string') throw new ControlError('bad-request', 'Missing "id"');
+      return manager.resolve(params['id']);
+    };
+    const handlers: Record<string, Handler> = {
+      status: () => info(),
+      list: () => manager.list(),
+      add: (params) => {
+        const { source, outputDir, paused, seed } = params;
+        if (typeof source !== 'string' || source === '') throw new ControlError('bad-request', 'Missing "source"');
+        const dir = typeof outputDir === 'string' ? outputDir : settings.downloadDir;
+        if (dir === undefined || !path.isAbsolute(dir)) throw new ControlError('bad-request', '"outputDir" must be an absolute path');
+        if (!source.startsWith('magnet:') && !path.isAbsolute(source)) throw new ControlError('bad-request', '"source" must be an absolute path or a magnet link');
+        return manager.add({ source, outputDir: dir, paused: paused === true, seed: seed === true });
+      },
+      pause: (params) => manager.pause(id(params)),
+      resume: (params) => manager.resume(id(params)),
+      files: (params) => manager.filesOf(id(params)),
+      remove: (params) => manager.remove(id(params), params['deleteFiles'] === true),
+      shutdown: () => {
+        setImmediate(() => void shutdown());
+        return { stopping: true };
+      },
+    };
+    server = await ControlServer.listen(socketPath(home), { handlers, hello: () => ({ pid: process.pid, home }) });
+    process.on('exit', lock.releaseSync);
+    log.write('info', `Daemon started (PID ${process.pid}), ${library.torrents.length} torrent${library.torrents.length === 1 ? '' : 's'} in the library`);
+    manager.start();
+    return { info, manager, stopped, shutdown };
+  } catch (err) {
+    await server?.close();
+    await lock.release();
+    throw err;
+  }
+}
+
+/** Takes the lock, waiting a moment for a command that holds it; refuses if a daemon does. */
+async function takeDaemonLock(home: string): Promise<Lock> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const lock = await acquireLock(home);
+    if ('release' in lock) return lock;
+    if (await isDaemonRunning(home, 1000)) {
+      throw new AlreadyRunningError(`The daemon is already running (PID ${lock.heldBy})`);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Process ${lock.heldBy} holds ${statePaths(home).lock} and doesn't answer. If it's not bittorrent-ts, remove the file`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** `daemon run`: runs until SIGINT/SIGTERM or `daemon stop`, and returns the exit code. */
+export async function runDaemon(options: DaemonOptions): Promise<number> {
+  const daemon = await startDaemonHere(options);
+  let signalled = false;
+  const onSignal = (): void => {
+    if (signalled) {
+      process.exit(1); // second Ctrl+C: don't wait for trackers and routers
+    }
+    signalled = true;
+    void daemon.shutdown();
+  };
+  if (options.handleSignals !== false) {
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+  }
+  try {
+    await daemon.stopped;
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
+  return 0;
+}
+
+/** How to run this program again: Node, ts-node when running from source, and the CLI. */
+function cliCommand(): { args: string[]; env: NodeJS.ProcessEnv } {
+  const cli = path.join(__dirname, path.extname(__filename) === '.ts' ? 'cli.ts' : 'cli.js');
+  if (cli.endsWith('.ts')) {
+    return {
+      args: ['-r', require.resolve('ts-node/register/transpile-only'), cli],
+      env: { TS_NODE_PROJECT: path.join(__dirname, '..', 'tsconfig.json') },
+    };
+  }
+  return { args: [cli], env: {} };
+}
+
+/** The last lines of the log, to explain why the daemon didn't start. */
+async function logTail(home: string, lines = 8): Promise<string> {
+  const text = await fs.readFile(statePaths(home).log, 'utf8').catch(() => '');
+  return text.trimEnd().split('\n').slice(-lines).join('\n');
+}
+
+/**
+ * `daemon start`: starts the daemon in the background and waits until it
+ * answers. Resolves with false if one was already running.
+ */
+export async function startDaemon(home: string, { args = [], timeoutMs = 15_000 }: { args?: string[]; timeoutMs?: number } = {}): Promise<boolean> {
+  if (await isDaemonRunning(home)) return false;
+  await ensureStateHome(home);
+  const { args: command, env } = cliCommand();
+  const out = openSync(statePaths(home).log, 'a', 0o600);
+  let exited: number | null | undefined;
+  try {
+    const child = spawn(process.execPath, [...command, 'daemon', 'run', '--home', home, ...args], {
+      cwd: home,
+      detached: true,
+      stdio: ['ignore', out, out],
+      env: { ...process.env, ...env, [DETACHED_ENV]: '1' },
+      windowsHide: true,
+    });
+    child.on('exit', (code) => (exited = code));
+    child.unref();
+  } finally {
+    closeSync(out);
+  }
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await isDaemonRunning(home, 1000)) return true;
+    if (exited !== undefined) {
+      const tail = await logTail(home);
+      throw new Error(`The daemon stopped right after starting${tail ? `. The end of its log:\n${tail}` : ''}`);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`The daemon didn't answer within ${timeoutMs / 1000} s. See ${statePaths(home).log}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/** `daemon stop`: asks the daemon to stop and waits until it has. Resolves with false if none was running. */
+export async function stopDaemon(home: string, timeoutMs = 30_000): Promise<boolean> {
+  let client: ControlClient;
+  try {
+    client = await ControlClient.connect(home);
+  } catch (err) {
+    if (err instanceof NotRunningError) return false;
+    throw err;
+  }
+  const closed = new Promise<void>((resolve) => client.onClose(resolve));
+  await client.call('shutdown');
+  const timer = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), timeoutMs).unref());
+  if ((await Promise.race([closed, timer])) === 'timeout') {
+    client.close();
+    throw new Error(`The daemon didn't stop within ${timeoutMs / 1000} s`);
+  }
+  // The socket closes just before the lock is released.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const exists = await fs.access(statePaths(home).lock).then(
+      () => true,
+      () => false,
+    );
+    if (!exists) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return true;
+}
