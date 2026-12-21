@@ -1,7 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { ControlClient, NotRunningError } from './control';
-import { Command, CommandContext, COMMON_USAGE, CommandUsageError, EXIT } from './command-types';
+import { Command, CommandContext, COMMON_USAGE, CommandUsageError, confirm, EXIT } from './command-types';
 import { DaemonInfo, loadSettings, startDaemon } from './daemon';
 import { DaemonLog } from './daemon-log';
 import { validateFilePaths } from './file-layout';
@@ -15,6 +15,7 @@ import { printable } from './theme';
 import { parseTorrentFile } from './torrent';
 import { AddRequest, DaemonSettings, DEFAULT_SETTINGS, RemoveResult, TorrentManager } from './torrent-manager';
 import { describeFileError, errorMessage } from './errors';
+import { canShowDashboard, ensureDaemonFor, showDashboard } from './tui/dashboard-command';
 
 /** What the running daemon says about itself, or undefined if none is running. */
 export async function daemonInfo(home: string): Promise<DaemonInfo | undefined> {
@@ -180,25 +181,6 @@ function width(ctx: CommandContext): number {
   return Math.max(40, ctx.io.stdout.columns ?? 100);
 }
 
-/** Asks a yes/no question on the terminal; no unless the answer starts with y. */
-function confirm(ctx: CommandContext, question: string): Promise<boolean> {
-  const input = ctx.io.stdin;
-  if (!input) return Promise.resolve(false);
-  ctx.io.stdout.write(`${question} [y/N] `);
-  return new Promise((resolve) => {
-    let answer = '';
-    const onData = (data: string | Buffer): void => {
-      answer += data.toString();
-      if (!answer.includes('\n') && !answer.includes('\r')) return;
-      input.off('data', onData);
-      input.pause();
-      resolve(/^\s*y/i.test(answer));
-    };
-    input.on('data', onData);
-    input.resume();
-  });
-}
-
 const addCommand: Command = {
   name: 'add',
   summary: ['add <torrent>...', 'Add torrents and download them in the background'],
@@ -325,7 +307,9 @@ function printTable(ctx: CommandContext, list: TorrentSummary[], live: boolean):
 }
 
 /**
- * Plain `bittorrent-ts` in a terminal: your torrents, and what to do next.
+ * Plain `bittorrent-ts` in a terminal: the dashboard, once there are torrents
+ * to show. Before that, how to start; and the list with what to do next when
+ * the dashboard can't run (no keys to read) or the user won't start the daemon.
  * Not listed among the commands; `main()` runs it when given no torrent.
  */
 export const homeCommand: Command = {
@@ -335,21 +319,22 @@ export const homeCommand: Command = {
   options: {},
   async run(ctx) {
     const { theme } = ctx;
-    return withBackend(ctx, false, async (backend) => {
-      const list = await backend.list();
-      if (list.length === 0) {
-        ctx.out(`${theme.heading('bittorrent-ts')}: no torrents yet.`);
-        ctx.out();
-        ctx.out(`  Download in the background:  ${theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`);
-        ctx.out(`  Or right here, until done:   ${theme.download('bittorrent-ts <torrent-file|magnet-link>')}`);
-        ctx.out();
-        ctx.out(theme.dim('Torrents you add show up here when you run bittorrent-ts. More: bittorrent-ts --help'));
-        return EXIT.ok;
-      }
-      printTable(ctx, list, backend.live);
-      ctx.out(theme.dim('Details: bittorrent-ts show <#> · Add: bittorrent-ts add <torrent> · More: bittorrent-ts --help'));
+    const { list, live } = await withBackend(ctx, false, async (backend) => ({ list: await backend.list(), live: backend.live }));
+    if (list.length === 0) {
+      ctx.out(`${theme.heading('bittorrent-ts')}: no torrents yet.`);
+      ctx.out();
+      ctx.out(`  Download in the background:  ${theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`);
+      ctx.out(`  Or right here, until done:   ${theme.download('bittorrent-ts <torrent-file|magnet-link>')}`);
+      ctx.out();
+      ctx.out(theme.dim('Torrents you add show up here when you run bittorrent-ts. More: bittorrent-ts --help'));
       return EXIT.ok;
-    });
+    }
+    if (canShowDashboard(ctx) && (live || (await ensureDaemonFor(ctx)))) {
+      return showDashboard(ctx);
+    }
+    printTable(ctx, list, live);
+    ctx.out(theme.dim('Details: bittorrent-ts show <#> · Add: bittorrent-ts add <torrent> · More: bittorrent-ts --help'));
+    return EXIT.ok;
   },
 };
 

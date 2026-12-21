@@ -23,7 +23,7 @@ bittorrent-ts '<magnet-link>'... [options]
 bittorrent-ts <command> [arguments]
 ```
 
-Run `bittorrent-ts` with nothing else to see your torrents: what's downloading, and what's done. Give it torrents and it downloads them here, until they're done or you press Ctrl+C. To have them download in the background instead, and carry on after you close the terminal, use `add` (see [Background downloads](#background-downloads)).
+Run `bittorrent-ts` with nothing else to see your torrents: in a terminal it opens the [dashboard](#the-dashboard), a live view of what's downloading and what's done. Give it torrents and it downloads them here, until they're done or you press Ctrl+C. To have them download in the background instead, and carry on after you close the terminal, use `add` (see [Background downloads](#background-downloads)).
 
 ### Running the CLI
 
@@ -337,6 +337,42 @@ Files are saved into the current directory of `add`, or the one given with `-o`.
 
 A failed torrent (no peers, tracker down) is tried again after 1, 5, 15, then every 30 minutes. One that can't succeed until you do something (disk full, permission denied, a file in the way) waits for `resume`.
 
+### The dashboard
+
+`bittorrent-ts dashboard` (or `dash`, or plain `bittorrent-ts` once you have torrents) fills the terminal with a live view of every torrent in the library, updated as they change:
+
+```
+ bittorrent-ts 1.0.0   ↓ 1.9 MiB/s  ↑ 3.8 MiB/s   1 downloading · 1 seeding   up 2:14:05   Port 6881 · DHT on
+ [All 2]  Downloading 1   Seeding 1   Paused 0   Done 0   Errors 0
+
+ ❯ debian-13.8.0-amd64-netinst.iso                                       Downloading · 12 peers
+   ↓ ━━━━━━━━━━━━━━──────────────── 46.9%  337.6 MiB / 720.0 MiB    1.9 MiB/s  ETA 3:21
+   ↑ ━━────────────────────────────  5.3%  38.1 MiB                256.0 KiB/s  ratio 0.05
+
+ ● ubuntu-25.10-desktop-amd64.iso                                             Seeding · 4 peers
+   ↓ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0%  5.6 GiB / 5.6 GiB
+   ↑ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 125.0%  7.0 GiB                  3.6 MiB/s  ratio 1.25
+
+ 12:03 warning: debian-13.8.0-amd64-netinst.iso: Piece 812 failed its SHA-1 check
+ ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit
+```
+
+At the top: total speeds, how many torrents are in each state, how long the daemon has been running, and its port and DHT setting. Under it, tabs that show only some of the torrents. Each torrent gets three lines while they fit, otherwise one line each, scrolled to keep the selected one in view. The line above the keys shows the selected torrent's error if it failed, otherwise the daemon's last warning.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` (or `k` `j`) | Select a torrent. `PgUp` `PgDn` move a page, `g` `G` (or `Home` `End`) go to the first or last. |
+| `Tab` (or `1` to `6`) | Show all torrents, or only those downloading, seeding, paused, done, or failed. |
+| `s` | Sort by when they were added, name, progress, download speed, upload speed, ratio, or time left. `S` reverses. |
+| `/` | Find torrents by name as you type. `Enter` keeps the search, `Esc` clears it. |
+| `Enter` (or `l`) | Say how to see everything about the selected torrent. |
+| `?` | List every key. |
+| `q`, `Esc` or `Ctrl+C` | Leave the dashboard. |
+
+Leaving the dashboard never stops anything: the daemon goes on downloading and seeding, and the dashboard says so as it closes. Stop it with `bittorrent-ts daemon stop`. If the daemon stops while the dashboard is open, the dashboard keeps showing the last state, dimmed, with `Disconnected — reconnecting…`, and comes back by itself when the daemon does.
+
+If the daemon isn't running, the dashboard asks whether to start it. `--start` starts it without asking, and `--no-start` refuses (exit code 3). Plain `bittorrent-ts` asks too, and prints the list instead if you say no. The dashboard needs a terminal: in a pipe, or with `TERM=dumb`, use `bittorrent-ts list`. The tab, sort and selected torrent are remembered for next time in `ui.json` in the state directory.
+
 ### The daemon
 
 ```sh
@@ -352,6 +388,7 @@ Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` 
 - `torrents/`: a copy of each `.torrent`, so the original can be moved or deleted
 - `daemon.log`: what the daemon did, rotated at 5 MiB
 - `config.json`: settings, if you want to change any (optional)
+- `ui.json`: what the dashboard remembers between opens
 
 `config.json` takes the same settings as the download options, for every torrent the daemon runs:
 

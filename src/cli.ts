@@ -29,7 +29,7 @@ export const USAGE = `Usage: bittorrent-ts <torrent-file>... [options]
 Download single-file or multi-file torrents, from .torrent files or
 magnet links (in quotes, since they contain &), several at once if you
 like. Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange,
-and peers that connect to you. Run with nothing else to see your torrents.
+and peers that connect to you. Run with nothing else to watch your torrents.
 
 Commands, for torrents that keep going in the background:
 ${commandList()}

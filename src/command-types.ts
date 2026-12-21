@@ -74,3 +74,25 @@ export const COMMON_USAGE = `  --home <dir>         Use this state directory ins
                        (also: set BITTORRENT_TS_HOME)
   --no-color           Don't use color (also: set NO_COLOR)
   -h, --help           Show this help`;
+
+/**
+ * Asks a yes/no question on the terminal. With `byDefault` no, only an answer
+ * starting with y is yes; with yes, anything but an answer starting with n.
+ */
+export function confirm(ctx: CommandContext, question: string, byDefault: 'yes' | 'no' = 'no'): Promise<boolean> {
+  const input = ctx.io.stdin;
+  if (!input) return Promise.resolve(false);
+  ctx.io.stdout.write(`${question} ${byDefault === 'yes' ? '[Y/n]' : '[y/N]'} `);
+  return new Promise((resolve) => {
+    let answer = '';
+    const onData = (data: string | Buffer): void => {
+      answer += data.toString();
+      if (!answer.includes('\n') && !answer.includes('\r')) return;
+      input.off('data', onData);
+      input.pause();
+      resolve(byDefault === 'yes' ? !/^\s*n/i.test(answer) : /^\s*y/i.test(answer));
+    };
+    input.on('data', onData);
+    input.resume();
+  });
+}

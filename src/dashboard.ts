@@ -5,7 +5,8 @@ import { CliOutput, OutputOptions, PeerFailureSummary } from './line-output';
 import { LogLevel } from './log';
 import { TorrentSession } from './session';
 import { printable, Theme } from './theme';
-import { padEnd, padStart, truncate, visibleWidth } from './text-width';
+import { truncate, visibleWidth } from './text-width';
+import { renderCompact, renderFull, spread, statusCounts, totalSpeeds, TorrentRow } from './torrent-rows';
 
 /** How often the dashboard is drawn again. */
 export const DASHBOARD_REFRESH_MS = 500;
@@ -26,13 +27,40 @@ export interface DashboardView {
   now?: number;
 }
 
-const STATUS_DOT = '●';
+/** A session as a row for the renderer, which works on `TorrentSummary`-shaped rows. */
+export function sessionRow(session: TorrentSession): TorrentRow {
+  const p = session.progress;
+  const size = session.torrent?.length;
+  const active = session.isActive;
+  const downloadSpeed = active && session.status !== 'seeding' ? session.downloadSpeed.speed() : 0;
+  const finished = session.status === 'done' || session.status === 'seeding';
+  const check = session.check;
+  return {
+    infoHash: session.torrent?.infoHash.toString('hex') ?? '',
+    name: session.name,
+    state: session.status,
+    ...(size !== undefined && { size }),
+    doneBytes: finished && size !== undefined ? size : (p?.downloadedBytes ?? 0),
+    ...(check && { checkPercent: Math.floor((check.checkedPieces / Math.max(1, check.totalPieces)) * 100) }),
+    downloadSpeed,
+    uploadSpeed: active ? session.uploadSpeed.speed() : 0,
+    ...(p !== undefined && { peers: p.activePeers }),
+    ...(p?.nextAnnounceInMs !== undefined && { nextAnnounceInMs: p.nextAnnounceInMs }),
+    ...(session.status === 'downloading' && p && downloadSpeed > 0 && { etaSeconds: (p.totalBytes - p.downloadedBytes) / downloadSpeed }),
+    // This run's uploads only: an in-process download knows nothing of earlier runs.
+    uploadedBytes: p?.uploadedBytes ?? 0,
+    ...(session.error !== undefined && { error: session.error }),
+    ...(session.keptPath !== undefined && { keptPath: session.keptPath }),
+  };
+}
 
 /** The dashboard as lines, none wider than `width`, and at most `height` of them. */
 export function renderDashboard(view: DashboardView): string[] {
-  const { sessions, theme, width } = view;
+  const { theme, width } = view;
+  const rows = view.sessions.map(sessionRow);
+  const options = { theme, width, ...(view.now !== undefined && { now: view.now }) };
   const height = Math.max(1, view.height);
-  const header = renderHeader(view);
+  const header = renderHeader(rows, theme, width);
   const footer = [
     '',
     ...wrap(view.settings, ' · ', width).map((line) => theme.dim(line)),
@@ -40,27 +68,27 @@ export function renderDashboard(view: DashboardView): string[] {
   ];
   const details = view.details ?? [];
   const room = height - 2 - footer.length; // the header and the blank line below it
-  const full = sessions.length * 3 + Math.max(0, sessions.length - 1) + details.length <= room && width >= 50;
+  const full = rows.length * 3 + Math.max(0, rows.length - 1) + details.length <= room && width >= 50;
   let body: string[];
   if (full) {
-    body = sessions.flatMap((session, i) => [
+    body = rows.flatMap((row, i) => [
       ...(i > 0 ? [''] : []),
-      ...renderFull(session, view, i === view.selected),
+      ...renderFull(row, options, i === view.selected),
       ...(i === view.selected ? details : []),
     ]);
   } else {
     // One line each, and only as many as fit, around the selected one.
     const fits = Math.max(0, room - details.length);
-    const shown = Math.min(sessions.length, fits);
-    const more = sessions.length - shown;
-    const rows = more > 0 ? Math.max(0, shown - 1) : shown;
-    const first = Math.min(Math.max(0, (view.selected ?? 0) - Math.floor(rows / 2)), sessions.length - rows);
-    body = sessions.slice(first, first + rows).flatMap((session, j) => [
-      renderCompact(session, view, first + j === view.selected),
+    const shown = Math.min(rows.length, fits);
+    const more = rows.length - shown;
+    const count = more > 0 ? Math.max(0, shown - 1) : shown;
+    const first = Math.min(Math.max(0, (view.selected ?? 0) - Math.floor(count / 2)), rows.length - count);
+    body = rows.slice(first, first + count).flatMap((row, j) => [
+      renderCompact(row, options, first + j === view.selected),
       ...(first + j === view.selected ? details : []),
     ]);
     if (more > 0 && fits > 0) {
-      body.push(theme.dim(`   … and ${sessions.length - rows} more (make the window taller to see them)`));
+      body.push(theme.dim(`   … and ${rows.length - count} more (make the window taller to see them)`));
     }
   }
   const lines = [header, '', ...body, ...footer];
@@ -83,184 +111,11 @@ function wrap(items: readonly string[], separator: string, width: number): strin
   return line === '' ? lines : [...lines, line];
 }
 
-function renderHeader({ sessions, theme, width }: DashboardView): string {
-  const counts = new Map<string, number>();
-  for (const session of sessions) {
-    const label = statusWord(session);
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  const summary = [...counts].map(([label, n]) => `${n} ${label.toLowerCase()}`).join(' · ');
-  const active = sessions.filter((s) => s.isActive);
-  const down = active.reduce((sum, s) => sum + (s.status === 'seeding' ? 0 : s.downloadSpeed.speed()), 0);
-  const up = active.reduce((sum, s) => sum + s.uploadSpeed.speed(), 0);
-  const title = ` ${theme.heading('bittorrent-ts')}`;
+function renderHeader(rows: readonly TorrentRow[], theme: Theme, width: number): string {
+  const { down, up } = totalSpeeds(rows);
   const right = `${theme.download(`↓ ${formatSpeed(down)}`)}  ${theme.upload(`↑ ${formatSpeed(up)}`)} `;
   // The speeds matter more than the counts, which the list shows too.
-  for (const left of [`${title}  ${theme.dim(summary)}`, title]) {
-    const gap = width - visibleWidth(left) - visibleWidth(right);
-    if (gap >= 2) {
-      return left + ' '.repeat(gap) + right;
-    }
-  }
-  return `${title}  ${theme.dim(summary)}`;
-}
-
-/** One word for the status, for counting. */
-function statusWord(session: TorrentSession): string {
-  switch (session.status) {
-    case 'starting':
-    case 'metadata':
-    case 'checking':
-      return 'Starting';
-    case 'downloading':
-      return 'Downloading';
-    case 'seeding':
-      return 'Seeding';
-    case 'done':
-      return 'Done';
-    case 'failed':
-      return 'Failed';
-    case 'stopped':
-      return 'Stopped';
-  }
-}
-
-/** The status in a few words, colored. */
-function statusText(session: TorrentSession, theme: Theme): string {
-  const { progress } = session;
-  switch (session.status) {
-    case 'starting':
-      return theme.dim('Starting');
-    case 'metadata':
-      return theme.warning('Fetching metadata');
-    case 'checking': {
-      const check = session.check;
-      const percent = check ? Math.floor((check.checkedPieces / check.totalPieces) * 100) : 0;
-      return theme.warning(`Checking ${percent}%`);
-    }
-    case 'downloading':
-      if (progress && progress.activePeers === 0) {
-        const next = progress.nextAnnounceInMs;
-        return theme.warning(next === undefined ? 'Looking for peers' : `Waiting for peers · announce in ${formatDuration(next)}`);
-      }
-      return theme.download('Downloading');
-    case 'seeding':
-      return theme.good('Seeding');
-    case 'done':
-      return theme.good('Done');
-    case 'failed':
-      return theme.error('Failed');
-    case 'stopped':
-      return theme.warning('Stopped');
-  }
-}
-
-function dot(session: TorrentSession, theme: Theme, selected: boolean): string {
-  const color =
-    session.status === 'failed'
-      ? theme.error
-      : session.status === 'done' || session.status === 'seeding'
-        ? theme.good
-        : session.status === 'downloading'
-          ? theme.download
-          : theme.warning;
-  return selected ? theme.heading(theme.download('❯')) : color(STATUS_DOT);
-}
-
-function peers(session: TorrentSession): string {
-  const n = session.progress?.activePeers;
-  return n === undefined || !session.isActive ? '' : `${n} peer${n === 1 ? '' : 's'}`;
-}
-
-function eta(session: TorrentSession): string {
-  const p = session.progress;
-  const speed = session.downloadSpeed.speed();
-  if (session.status !== 'downloading' || !p || speed <= 0) {
-    return '';
-  }
-  return `ETA ${formatDuration(((p.totalBytes - p.downloadedBytes) / speed) * 1000)}`;
-}
-
-function percent(fraction: number): string {
-  return `${(fraction * 100).toFixed(1)}%`;
-}
-
-/** Three lines: name and status, then download, then upload. */
-function renderFull(session: TorrentSession, { theme, width }: DashboardView, selected: boolean): string[] {
-  const status = [statusText(session, theme), theme.dim(peers(session))].filter((s) => visibleWidth(s) > 0).join(theme.dim(' · '));
-  const nameWidth = Math.max(10, width - visibleWidth(status) - 5);
-  const nameText = session.status === 'stopped' || session.status === 'failed' ? theme.dim(session.name) : theme.name(session.name);
-  const first = ` ${dot(session, theme, selected)} ${padEnd(nameText, nameWidth)} ${status}`;
-  if (session.status === 'failed') {
-    return [first, `   ${theme.error(printable(session.error ?? ''))}`, keptLine(session, theme)];
-  }
-  if (session.status === 'starting' || session.status === 'metadata') {
-    const what = session.status === 'metadata' ? "Asking peers for the torrent's metadata" : 'Reading the torrent';
-    return [first, theme.dim(`   ${what}`), ''];
-  }
-  const barWidth = Math.max(10, Math.min(30, width - 58));
-  const p = session.progress;
-  const total = session.torrent?.length;
-  const downAmount = total === undefined ? '' : `${formatBytes(p?.downloadedBytes ?? 0)} / ${formatBytes(total)}`;
-  const downFraction = session.downloadFraction;
-  const upFraction = session.uploadFraction;
-  const active = session.isActive;
-  const downSpeed = active && session.status !== 'seeding' ? formatSpeed(session.downloadSpeed.speed()) : '';
-  const upSpeed = active ? formatSpeed(session.uploadSpeed.speed()) : '';
-  const down =
-    `   ${theme.download('↓')} ${theme.bar(downFraction, barWidth, downFraction >= 1 ? 'good' : 'download')} ` +
-    `${padStart(theme.heading(percent(downFraction)), 6)}  ${padEnd(downAmount, 21)} ${padStart(theme.download(downSpeed), 12)}  ${eta(session)}`;
-  const up =
-    `   ${theme.upload('↑')} ${theme.bar(upFraction, barWidth, 'upload')} ` +
-    `${padStart(theme.heading(percent(upFraction)), 6)}  ${padEnd(formatBytes(p?.uploadedBytes ?? 0), 21)} ${padStart(theme.upload(upSpeed), 12)}`;
-  return [first, down.trimEnd(), session.status === 'stopped' ? keptLine(session, theme) : up.trimEnd()];
-}
-
-function keptLine(session: TorrentSession, theme: Theme): string {
-  return session.keptPath === undefined ? '' : theme.dim(`   Partial download kept in ${printable(session.keptPath)}`);
-}
-
-/** The status in one short word or two, colored, for the one-line layout. */
-function shortStatus(session: TorrentSession, theme: Theme): string {
-  if (session.status === 'metadata') return theme.warning('Metadata');
-  if (session.status === 'downloading' && session.progress?.activePeers === 0) return theme.warning('Waiting');
-  return statusText(session, theme);
-}
-
-interface Column {
-  width: number;
-  /** Columns with a lower priority are left out first when the line is too narrow. */
-  priority: number;
-  text: (session: TorrentSession, theme: Theme) => string;
-}
-
-const COMPACT_COLUMNS: Column[] = [
-  { width: 12, priority: 5, text: shortStatus },
-  { width: 8, priority: 6, text: (s, t) => t.download(`↓ ${padStart(percent(s.downloadFraction), 6)}`) },
-  { width: 8, priority: 6, text: (s, t) => t.upload(`↑ ${padStart(percent(s.uploadFraction), 6)}`) },
-  {
-    width: 11,
-    priority: 3,
-    text: (s, t) => (s.isActive && s.status !== 'seeding' ? t.download(padStart(formatSpeed(s.downloadSpeed.speed()), 11)) : ''),
-  },
-  { width: 11, priority: 2, text: (s, t) => (s.isActive ? t.upload(padStart(formatSpeed(s.uploadSpeed.speed()), 11)) : '') },
-  { width: 9, priority: 1, text: (s, t) => t.dim(peers(s)) },
-  { width: 9, priority: 0, text: (s) => eta(s) },
-];
-const MIN_NAME_WIDTH = 12;
-const MAX_NAME_WIDTH = 40;
-
-/** One line in columns: name, status, both percentages and speeds, peers, time left. */
-function renderCompact(session: TorrentSession, { theme, width }: DashboardView, selected: boolean): string {
-  let columns = COMPACT_COLUMNS;
-  const used = (list: Column[]): number => list.reduce((sum, c) => sum + c.width + 2, 3);
-  while (columns.length > 1 && used(columns) + MIN_NAME_WIDTH > width) {
-    const lowest = Math.min(...columns.map((c) => c.priority));
-    columns = columns.filter((c) => c.priority !== lowest);
-  }
-  const nameWidth = Math.max(MIN_NAME_WIDTH, Math.min(MAX_NAME_WIDTH, width - used(columns)));
-  const cells = columns.map((c) => padEnd(c.text(session, theme), c.width));
-  return ` ${dot(session, theme, selected)} ${padEnd(theme.name(session.name), nameWidth)}  ${cells.join('  ')}`.trimEnd();
+  return spread([` ${theme.heading('bittorrent-ts')}  ${theme.dim(statusCounts(rows))}`, ` ${theme.heading('bittorrent-ts')}`], right, width);
 }
 
 /** Lines about one torrent, for the details view. */

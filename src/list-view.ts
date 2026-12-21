@@ -30,7 +30,7 @@ export function torrentLabel(t: { number: number; name: string; infoHash: string
   return `${theme.dim(`#${t.number}`)} ${theme.name(displayName(t))}`;
 }
 
-export function fraction(t: TorrentSummary): number | undefined {
+export function fraction(t: Pick<TorrentSummary, 'size' | 'state' | 'doneBytes'>): number | undefined {
   if (t.size === undefined) return t.state === 'done' ? 1 : undefined;
   return t.size === 0 ? 1 : Math.min(1, t.doneBytes / t.size);
 }
@@ -41,12 +41,12 @@ export function percent(t: TorrentSummary): string {
   return f >= 1 ? '100%' : `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
 }
 
-export function ratio(t: TorrentSummary): string {
+export function ratio(t: Pick<TorrentSummary, 'size' | 'uploadedBytes'>): string {
   return t.size === undefined || t.size === 0 ? '-' : (t.uploadedBytes / t.size).toFixed(2);
 }
 
 /** What the torrent is doing, in a word or three, colored. */
-export function stateText(t: TorrentSummary, theme: Theme, now = Date.now()): string {
+export function stateText(t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'>, theme: Theme, now = Date.now()): string {
   switch (t.state) {
     case 'starting':
       return theme.dim('Starting');

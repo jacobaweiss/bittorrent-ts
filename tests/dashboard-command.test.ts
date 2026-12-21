@@ -1,0 +1,249 @@
+/** `bittorrent-ts dashboard` against a real daemon (Story 41), in a stand-in terminal and in a real one. */
+import { execFile, execFileSync } from 'child_process';
+import * as crypto from 'crypto';
+import { EventEmitter } from 'events';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { promisify } from 'util';
+import { main } from '../src/cli';
+import { daemonInfo } from '../src/library-commands';
+import { captureIO } from './helpers/io';
+import { makeTorrentFile, MockTracker, startMockTracker } from './helpers/swarm';
+
+const PIECE = 16384;
+const REPO_ROOT = path.resolve(__dirname, '..');
+let dir: string;
+let home: string;
+let tracker: MockTracker;
+
+beforeEach(async () => {
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bt-dash-'));
+  home = path.join(dir, 'home');
+  await fs.mkdir(home);
+  await fs.writeFile(path.join(home, 'config.json'), JSON.stringify({ port: 0, udp: false, peerTimeout: 5 }));
+  tracker = await startMockTracker([]);
+});
+
+/** Dashboards still open when a test fails, closed so that the next test isn't stuck behind them. */
+const open: Array<{ type(keys: string): void; exit: Promise<number> }> = [];
+
+afterEach(async () => {
+  for (const term of open.splice(0)) {
+    term.type('q');
+    await term.exit;
+  }
+  await main(['daemon', 'stop', '--home', home], captureIO());
+  await tracker.close();
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+/** Adds paused torrents called `names`, without starting the daemon. */
+async function addPaused(...names: string[]): Promise<void> {
+  const files: string[] = [];
+  for (const name of names) {
+    const file = path.join(dir, `${name}.torrent`);
+    await fs.writeFile(file, makeTorrentFile(crypto.randomBytes(PIECE), PIECE, tracker.announceUrl, name).file);
+    files.push(file);
+  }
+  const io = captureIO();
+  expect(await main(['add', '--paused', '-o', dir, ...files, '--home', home], io)).toBe(0);
+}
+
+/**
+ * A terminal for `main()`: keys go in with `type`, and `screen()` is what
+ * it shows, worked out from the cursor movements the dashboard writes.
+ */
+function fakeTerminal(columns = 100, rows = 30) {
+  let written = '';
+  const stdin = Object.assign(new EventEmitter(), {
+    isTTY: true,
+    setRawMode: jest.fn(),
+    setEncoding: jest.fn(),
+    resume: jest.fn(),
+    pause: jest.fn(),
+  });
+  const stdout = Object.assign(new EventEmitter(), { isTTY: true, columns, rows, write: (t: string) => ((written += t), true) });
+  const io = { stdin, stdout, stderr: { write: (t: string) => ((written += t), true) }, env: { ...process.env, TERM: 'xterm-256color' } };
+  const screen = (): string[] => {
+    const grid = Array.from({ length: rows }, () => '');
+    let row = 0;
+    const start = Math.max(0, written.lastIndexOf('\x1b[?1049h'));
+    for (const [, args, command, text] of written.slice(start).matchAll(/\x1b\[([0-9;?]*)([A-Za-z])|([^\x1b]+)/g)) {
+      // The dashboard always writes a whole line from its first column, then clears what's left of it.
+      if (command === 'H') {
+        row = Number((args as string).split(';')[0]) - 1;
+        grid[row] = '';
+      } else if (command === 'J') grid.fill('');
+      else if (text !== undefined) grid[row] += text;
+    }
+    return grid;
+  };
+  return { io, stdin, type: (keys: string) => stdin.emit('data', keys), screen, written: () => written };
+}
+
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 10_000, what?: () => unknown): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`Timed out${what ? `: ${JSON.stringify(what(), null, 1)}` : ''}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Waits until a line on `term` matches `pattern`. */
+const until = (term: ReturnType<typeof fakeTerminal>, pattern: RegExp) => waitFor(() => term.screen().some((line) => pattern.test(line)), 10_000, term.screen);
+
+/** Runs `args` in `term`, closing it after the test if the test doesn't. */
+function openIn(term: ReturnType<typeof fakeTerminal>, args: string[]): Promise<number> {
+  const exit = main([...args, '--home', home], term.io as never);
+  open.push({ type: term.type, exit });
+  return exit;
+}
+
+it('opens, selects, filters and quits, leaving the terminal as it was and the daemon running', async () => {
+  await addPaused('first.bin', 'second.bin');
+  expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+  const term = fakeTerminal();
+  const exit = openIn(term, ['dash', '--no-color']);
+
+  await until(term, /❯ first\.bin +Paused/);
+  expect(term.stdin.setRawMode).toHaveBeenCalledWith(true);
+  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d {3}Port any · DHT off$/);
+  term.type('j');
+  expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
+  term.type('2'); // Downloading: nothing
+  expect(term.screen()[1]).toMatch(/\[Downloading 0\]/);
+  expect(term.screen().join('\n')).toContain('No torrents are downloading.');
+  term.type('4'); // Paused: both, and the selection is back
+  expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
+  term.type('q');
+
+  expect(await exit).toBe(0);
+  const out = term.written();
+  expect(out.slice(out.lastIndexOf('\x1b[?1049l'))).toBe('\x1b[?1049lThe daemon carries on in the background. To stop it: bittorrent-ts daemon stop\n');
+  expect(out.lastIndexOf('\x1b[?25h')).toBeGreaterThan(out.lastIndexOf('\x1b[?25l'));
+  expect(term.stdin.setRawMode).toHaveBeenLastCalledWith(false);
+  expect(term.stdin.listenerCount('data')).toBe(0);
+  expect(await daemonInfo(home)).toBeDefined();
+  const ui = JSON.parse(await fs.readFile(path.join(home, 'ui.json'), 'utf8'));
+  expect(ui).toEqual({ filter: 'Paused', sort: 'added', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/) });
+
+  // The next time, it opens where it was left.
+  const again = fakeTerminal();
+  const exit2 = openIn(again, ['dashboard', '--no-color']);
+  await until(again, /❯ second\.bin/);
+  expect(again.screen()[1]).toMatch(/\[Paused 2\]/);
+  again.type('\x03'); // Ctrl+C leaves too, and doesn't stop the daemon
+  expect(await exit2).toBe(0);
+  expect(await daemonInfo(home)).toBeDefined();
+}, 30_000);
+
+it('opens within 500 ms with 50 torrents', async () => {
+  await addPaused(...Array.from({ length: 50 }, (_, i) => `t${i}.bin`));
+  expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+  const term = fakeTerminal(120, 40);
+  const started = Date.now();
+  const exit = openIn(term, ['dashboard', '--no-color']);
+  await until(term, /\[All 50\]/);
+  expect(Date.now() - started).toBeLessThan(500);
+  expect(term.screen().filter((line) => /t\d+\.bin/.test(line))).toHaveLength(35); // one line each, as many as fit
+  term.type('q');
+  expect(await exit).toBe(0);
+}, 30_000);
+
+it('shows when the daemon goes away, and comes back with it without a key press', async () => {
+  await addPaused('kept.bin');
+  expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+  const term = fakeTerminal();
+  const exit = openIn(term, ['dashboard', '--no-color']);
+  await until(term, /kept\.bin/);
+  expect(await main(['daemon', 'stop', '--home', home], captureIO())).toBe(0);
+  await until(term, /^ Disconnected — reconnecting…$/);
+  expect(term.screen().join('\n')).toContain('kept.bin'); // the last frame stays
+  expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+  await waitFor(() => !term.screen().some((line) => line.includes('Disconnected')) && term.screen()[0]?.includes('up 0:0') === true, 10_000, term.screen);
+  expect(term.screen().join('\n')).toContain('kept.bin');
+  term.type('q');
+  expect(await exit).toBe(0);
+}, 30_000);
+
+it('asks before starting the daemon, and needs a terminal', async () => {
+  // In a pipe: no.
+  const pipe = captureIO();
+  expect(await main(['dashboard', '--home', home], pipe)).toBe(2);
+  expect(pipe.err()).toBe('Error: The dashboard needs a terminal. To list your torrents, use: bittorrent-ts list\n');
+  const dumb = fakeTerminal();
+  dumb.io.env.TERM = 'dumb';
+  expect(await main(['dashboard', '--home', home], dumb.io as never)).toBe(2);
+
+  const refused = fakeTerminal();
+  expect(await main(['dashboard', '--no-start', '--home', home], refused.io as never)).toBe(3);
+  expect(refused.written()).toContain("The daemon isn't running");
+
+  const declined = fakeTerminal();
+  const exit = main(['dashboard', '--no-color', '--home', home], declined.io as never);
+  await waitFor(() => declined.written().includes('Daemon not running. Start it? [Y/n] '));
+  declined.type('n\n');
+  expect(await exit).toBe(0);
+  expect(declined.written()).toContain('Nothing started. To see your torrents as last saved, use: bittorrent-ts list');
+  expect(await daemonInfo(home)).toBeUndefined();
+  expect(declined.written()).not.toContain('\x1b[?1049h');
+}, 30_000);
+
+describe('bittorrent-ts with nothing else, in a terminal', () => {
+  it('opens the dashboard once there are torrents, or lists them if the daemon stays off', async () => {
+    await addPaused('only.bin');
+    const declined = fakeTerminal();
+    const exit = main(['--no-color', '--home', home], declined.io as never);
+    await waitFor(() => declined.written().includes('Start it? [Y/n] '));
+    declined.type('no\r');
+    expect(await exit).toBe(0);
+    expect(declined.written()).toMatch(/1 +0\.0% +Paused .* only\.bin/);
+
+    const accepted = fakeTerminal();
+    const exit2 = openIn(accepted, ['--no-color']);
+    await waitFor(() => accepted.written().includes('Start it? [Y/n] '));
+    accepted.type('\r');
+    await until(accepted, /❯ only\.bin/);
+    accepted.type('q');
+    expect(await exit2).toBe(0);
+    expect(await daemonInfo(home)).toBeDefined();
+  }, 30_000);
+});
+
+const python = (() => {
+  try {
+    execFileSync('python3', ['-c', 'import pty, termios'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+// Only a real terminal shows whether raw mode was really turned off again.
+(python ? describe : describe.skip)('in a real pseudo-terminal', () => {
+  async function inPty(steps: Array<[number, string]>, ...args: string[]) {
+    const cli = [process.execPath, '-r', require.resolve('ts-node/register/transpile-only'), path.join(REPO_ROOT, 'src', 'cli.ts')];
+    const { stdout } = await promisify(execFile)('python3', ['-I', path.join(__dirname, 'helpers', 'run-in-pty.py'), JSON.stringify(steps), ...cli, ...args, '--home', home], {
+      env: { ...process.env, TERM: 'xterm-256color', TS_NODE_PROJECT: path.join(REPO_ROOT, 'tsconfig.json') },
+    });
+    return JSON.parse(stdout) as { code: number; restored: boolean; output: string };
+  }
+
+  beforeEach(async () => {
+    await addPaused('real.bin');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+  });
+
+  it('gives the terminal back after q, and after SIGTERM', async () => {
+    const quit = await inPty([[4, 'j'], [0.5, 'q']], 'dashboard');
+    expect(quit.output).toContain('real.bin');
+    expect(quit).toMatchObject({ code: 0, restored: true });
+    expect(quit.output).toMatch(/\x1b\[\?1049l[^]*carries on in the background/);
+
+    const killed = await inPty([[4, '!SIGTERM']], 'dashboard');
+    expect(killed).toMatchObject({ code: 143, restored: true });
+    expect(killed.output.lastIndexOf('\x1b[?1049l')).toBeGreaterThan(killed.output.lastIndexOf('\x1b[?1049h'));
+    expect(await daemonInfo(home)).toBeDefined();
+  }, 40_000);
+});

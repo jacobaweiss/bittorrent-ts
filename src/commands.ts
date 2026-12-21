@@ -10,6 +10,7 @@ import { defaultStateHome } from './paths';
 import { printable, Theme, themeFor } from './theme';
 import { DaemonSettings, describeSettings } from './torrent-manager';
 import { daemonInfo, LIBRARY_COMMANDS } from './library-commands';
+import { dashboardCommand } from './tui/dashboard-command';
 import { errorMessage } from './errors';
 
 export { COMMON_USAGE, CommandUsageError, EXIT } from './command-types';
@@ -157,7 +158,7 @@ const daemonCommand: Command = {
   },
 };
 
-export const COMMANDS: Command[] = [...LIBRARY_COMMANDS, daemonCommand];
+export const COMMANDS: Command[] = [...LIBRARY_COMMANDS, dashboardCommand, daemonCommand];
 
 export function findCommand(name: string | undefined): Command | undefined {
   if (name === undefined) return undefined;
