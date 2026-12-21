@@ -13,6 +13,17 @@ describe('PeerPool', () => {
     now = 1_000_000;
   });
 
+  it('remembers where it first heard of each peer, also when copied to another pool', () => {
+    const p = pool();
+    p.add([A], 'tracker');
+    p.add([A, B], 'pex');
+    expect([p.sourceOf(A), p.sourceOf(B), p.sourceOf(V6)]).toEqual(['tracker', 'pex', undefined]);
+    p.ban(B);
+    const copy = pool();
+    expect(copy.addFrom(p)).toBe(1);
+    expect([copy.sourceOf(A), copy.sourceOf(B)]).toEqual(['tracker', undefined]);
+  });
+
   it('hands out new peers in order, de-duplicated by address', () => {
     const p = pool();
     expect(p.add([A, B, { ...A }, V6])).toBe(3);

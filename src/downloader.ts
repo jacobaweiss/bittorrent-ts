@@ -1,8 +1,10 @@
 import { Log } from './log';
 import { PeerConnection, SelfConnectionError } from './peer';
-import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSessionContext, runPeerSession, SessionLifetime } from './peer-session';
+import { CorruptPeerError, IdlePeerError, MAX_HASH_FAILURES_PER_PEER, PeerSession, PeerSessionContext, SessionLifetime, WasteCounter } from './peer-session';
 import { buildPieceTasks, PieceTask, PieceWorkQueue, verifyPiece } from './piece-queue';
-import { PeerOutcome, PeerPool, PeerPoolOptions } from './peer-pool';
+import { PeerOutcome, PeerPool, PeerPoolOptions, PeerSource } from './peer-pool';
+import { FileLayout, FileProgress } from './file-layout';
+import type { LiveDetail } from './summary';
 import { PieceWriter } from './piece-writer';
 import { TorrentMetadata } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
@@ -155,7 +157,16 @@ export interface DownloadOptions extends Omit<OpenOutputOptions, 'outputPath'> {
    */
   onPeersLow?: () => void;
   lowPeerThreshold?: number;
+  /**
+   * Called once at the start with a function that describes the download's
+   * pieces, files and peers when called. Nothing is worked out until it is.
+   */
+  inspect?: (snapshot: () => DownloadSnapshot) => void;
 }
+
+/** What `inspect` describes. */
+export type DownloadSnapshot = Required<Pick<LiveDetail, 'pieces' | 'files' | 'peerList' | 'wastedBytes' | 'corruptPieces'>> &
+  Pick<LiveDetail, 'pex'>;
 
 /** Where incoming connections come from: a `PeerListener`. */
 export interface IncomingPeers {
@@ -265,6 +276,7 @@ export async function downloadTorrent(
       await writer.writePiece(task.index, data);
       uploader?.addPiece(task.index);
       queue.complete(task);
+      fileProgress?.addPiece(task.index);
       downloadedBytes += data.length;
       report();
     });
@@ -279,7 +291,10 @@ export async function downloadTorrent(
   };
 
   const pool = options.pool ?? new PeerPool(options.reconnect);
-  pool.add(peers);
+  pool.add(peers, 'tracker');
+  const waste: WasteCounter = { bytes: 0, corruptPieces: 0 };
+  /** Addresses learned from peer exchange. */
+  let pexPeers = 0;
 
   /** How many pieces each peer corrupted, also across reconnects. */
   const corruptions = new Map<string, number>();
@@ -302,9 +317,11 @@ export async function downloadTorrent(
     onCorrupt,
     pieceLength: torrent.pieceLength,
     onPiece,
+    waste,
     ...(options.pex !== false && {
       onPexPeers: (found: PeerAddress[]): void => {
-        const added = pool.add(found);
+        pexPeers += found.length;
+        const added = pool.add(found, 'pex');
         options.log?.(`Peer exchange returned ${found.length} peer${found.length === 1 ? '' : 's'} (${added} new or retried)`, 'info');
       },
     }),
@@ -340,8 +357,10 @@ export async function downloadTorrent(
   };
   /** Peer ids of connected peers: the same peer may reach us from a second address. */
   const connectedIds = new Set<string>();
+  /** Connected peers, and where we heard of each. */
+  const sessions = new Map<PeerSession, PeerSource>();
   /** Runs one connected peer, keeping the peer count and the no-peer timer up to date. */
-  const runConnected = async (conn: PeerConnection, label: string, peerCtx: PeerSessionContext): Promise<void> => {
+  const runConnected = async (conn: PeerConnection, label: string, peerCtx: PeerSessionContext, source: PeerSource): Promise<void> => {
     const id = conn.remotePeerId.toString('hex');
     if (connectedIds.has(id)) {
       await conn.close();
@@ -352,9 +371,13 @@ export async function downloadTorrent(
     activePeers += 1;
     clearTimeout(peerTimer);
     report();
+    let session: PeerSession | undefined;
     try {
-      await runPeerSession(conn, label, peerCtx);
+      session = new PeerSession(conn, label, peerCtx);
+      sessions.set(session, source);
+      await session.run();
     } finally {
+      if (session) sessions.delete(session);
       connectedIds.delete(id);
       connections.delete(formatPeer(conn.address));
       activePeers -= 1;
@@ -364,6 +387,31 @@ export async function downloadTorrent(
       report();
     }
   };
+  /** Built on the first snapshot, then kept up to date as pieces are verified. */
+  let fileProgress: FileProgress | undefined;
+  const files = torrent.files ?? [];
+  options.inspect?.(() => {
+    const now = Date.now();
+    const progress = (fileProgress ??= new FileProgress(new FileLayout(files), torrent.pieceLength, (index) => queue.have.hasPiece(index)));
+    const fileDetails = files.flatMap((file, i) => {
+      if (file.padding) return [];
+      const doneBytes = progress.doneBytes(i);
+      return [{ path: file.path.join('/'), size: file.length, doneBytes, percent: file.length > 0 ? (doneBytes / file.length) * 100 : 100 }];
+    });
+    return {
+      pieces: {
+        done: queue.completedCount,
+        missing: queue.total - queue.completedCount,
+        inProgress: queue.inProgress(),
+        bitfield: queue.have.buffer.toString('hex'),
+      },
+      files: fileDetails,
+      peerList: [...sessions].map(([session, source]) => ({ ...session.snapshot(now), source })),
+      wastedBytes: waste.bytes,
+      corruptPieces: waste.corruptPieces,
+      ...(options.pex !== false && { pex: { peers: pexPeers } }),
+    };
+  });
   armPeerTimer();
   report(); // an initial state, so a display has something to show before any peer connects
 
@@ -399,7 +447,8 @@ export async function downloadTorrent(
           },
         };
         try {
-          await runConnected(incoming ?? (await connect(peer)), label, peerCtx);
+          const source = incoming ? 'incoming' : (pool.sourceOf(peer) ?? 'tracker');
+          await runConnected(incoming ?? (await connect(peer)), label, peerCtx, source);
         } catch (err) {
           const message = `${label}: ${errorMessage(err)}`;
           peerErrors.push(message);

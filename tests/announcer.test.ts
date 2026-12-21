@@ -1,6 +1,6 @@
 import { Announcer } from '../src/announcer';
 import { PeerAddress, TrackerTorrent } from '../src/tracker';
-import { MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
+import { compactPeers, MockTracker, MockTrackerOptions, startMockTracker } from './helpers/swarm';
 
 const PEER_ID = Buffer.from('-BT0001-announcetest', 'ascii');
 const A: PeerAddress = { ip: '10.0.0.1', port: 1001 };
@@ -57,6 +57,25 @@ describe('Announcer', () => {
     expect(t.requests[1]).toContain('&downloaded=400&left=600&compact=1&numwant=50');
     expect(t.requests[1]).not.toContain('event=');
     expect(seen).toEqual([[A], [A]]);
+  });
+
+  it('says how each tracker is doing: not contacted, updating, working or failing', async () => {
+    const good = await tracker([A, B], { respond: () => ({ interval: 600, complete: 5, incomplete: 2, peers: compactPeers([A, B]) }) });
+    const bad = await tracker([], { failureReason: 'unregistered torrent' });
+    const announcer = make(torrent(good.announceUrl, [[good.announceUrl], [bad.announceUrl]]));
+    expect(announcer.snapshot().map((t) => [t.tier, t.status])).toEqual([
+      [0, 'not-contacted'],
+      [1, 'not-contacted'],
+    ]);
+    const started = announcer.start();
+    expect(announcer.snapshot().map((t) => t.status)).toEqual(['updating', 'updating']);
+    await started;
+    const [working, failing] = announcer.snapshot();
+    expect(working).toMatchObject({ url: good.announceUrl, status: 'working', peers: 2, seeders: 5, leechers: 2 });
+    expect(Date.parse(working?.nextAnnounceAt ?? '') - Date.now()).toBeGreaterThan(590_000);
+    expect(failing).toMatchObject({ url: bad.announceUrl, status: 'error', error: expect.stringMatching(/unregistered torrent/) });
+    expect(failing?.nextAnnounceAt).toBeDefined();
+    expect(failing?.lastAnnounceAt).toBeDefined();
   });
 
   it('honors min interval and echoes tracker id', async () => {

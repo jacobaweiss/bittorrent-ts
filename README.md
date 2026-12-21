@@ -331,7 +331,7 @@ bittorrent-ts remove 1        # forget it; its files stay
 bittorrent-ts remove 1 --delete-files   # forget it and delete what it downloaded (asks first)
 ```
 
-A torrent is named by its number in `list`, or by the start of its info hash (at least 4 characters). `pause`, `resume` and `remove` take several, and `pause --all` and `resume --all` act on every torrent. `list --json` and `show --json` print JSON, and `list` in a pipe prints one tab-separated line per torrent: number, info hash, state, bytes done, size, download and upload speed (bytes per second), name.
+A torrent is named by its number in `list`, or by the start of its info hash (at least 4 characters). `pause`, `resume` and `remove` take several, and `pause --all` and `resume --all` act on every torrent. `list --json` and `show --json` print JSON (for a running torrent, `show --json` also has its connected peers, how each tracker answered, how far along each file is, and which pieces it has), and `list` in a pipe prints one tab-separated line per torrent: number, info hash, state, bytes done, size, download and upload speed (bytes per second), name.
 
 Files are saved into the current directory of `add`, or the one given with `-o`. `list` and `show` work while the daemon is stopped: they show the last known state. So do `pause` and `remove`. `add --paused` doesn't start the daemon either.
 

@@ -1,4 +1,5 @@
 import { Desired, LibraryEntry } from './library';
+import type { PeerSource } from './peer-pool';
 import { TorrentSession } from './session';
 
 /**
@@ -53,17 +54,136 @@ export interface TorrentSummary {
   retryAt?: string;
 }
 
-/** One torrent in full, for `get` and `show`. */
-export interface TorrentDetail extends TorrentSummary {
+/** One torrent in full, for `get`, `show` and the show view. */
+export interface TorrentDetail extends TorrentSummary, Partial<LiveDetail> {
   /** For a torrent added from a magnet link. */
   magnet?: string;
   private: boolean;
   /** The rest is known once the metadata is. */
   pieceLength?: number;
   pieceCount?: number;
-  /** Paths below the torrent's root, `/`-separated. Untrusted. */
-  files?: Array<{ path: string; size: number }>;
+  /** Untrusted, from the `.torrent`. */
+  comment?: string;
+  createdBy?: string;
+  /** Every file but padding files. `doneBytes` and `percent` are there while it runs, and once it's done. */
+  files?: FileDetail[];
   trackers?: string[];
+  /** `uploadedBytes ÷ size`, as in the list. */
+  ratio?: number;
+}
+
+/** One file of a torrent. */
+export interface FileDetail {
+  /** Below the torrent's root, `/`-separated. Untrusted. */
+  path: string;
+  size: number;
+  /** Bytes of verified pieces in this file: a piece shared with the next file counts for both once it's verified. */
+  doneBytes?: number;
+  /** 0 to 100. */
+  percent?: number;
+}
+
+/**
+ * What only a running torrent knows, from `TorrentSession.detail()`. Worked
+ * out when asked, at most about once a second, never pushed.
+ */
+export interface LiveDetail {
+  /** When this run started. */
+  startedAt: string;
+  /** Verified bytes downloaded and bytes uploaded by this run. */
+  runDownloadedBytes: number;
+  runUploadedBytes: number;
+  /** Bytes thrown away: corrupt pieces, and blocks that arrived after their piece was done (end-game). */
+  wastedBytes: number;
+  /** Pieces that failed their hash check. */
+  corruptPieces: number;
+  /** The port we listen on, and the one the router forwards to it, if they differ. */
+  port?: number;
+  externalPort?: number;
+  /** Every peer address known, connected or not. */
+  knownPeers: number;
+  /** Once the metadata is known. */
+  pieces?: PiecesDetail;
+  files?: FileDetail[];
+  /** Connected peers. */
+  peerList: PeerDetail[];
+  /** One for each tracker we announce to, in the torrent's order. */
+  trackerList: TrackerDetail[];
+  /** Missing when the DHT is off, or the torrent is private. */
+  dht?: DhtDetail;
+  /** Missing until the download starts, and for a private torrent. */
+  pex?: { peers: number };
+}
+
+export interface PiecesDetail {
+  done: number;
+  missing: number;
+  /** Pieces being downloaded, or partly downloaded and set aside. */
+  inProgress: number[];
+  /** The pieces we have, as hex: the high bit of the first byte is piece 0 (BEP 3). */
+  bitfield: string;
+}
+
+export type { PeerSource };
+
+/** One connected peer. */
+export interface PeerDetail {
+  /** IPv6 without brackets. */
+  ip: string;
+  port: number;
+  /** From the extension handshake, or worked out from the peer ID. Untrusted; missing when unknown. */
+  client?: string;
+  source: PeerSource;
+  connectedAt: string;
+  /** How much of the torrent the peer has, 0 to 1. */
+  progress: number;
+  /** Bytes per second, and bytes over this connection. */
+  downloadSpeed: number;
+  uploadSpeed: number;
+  downloadedBytes: number;
+  uploadedBytes: number;
+  /** We want something it has. */
+  amInterested: boolean;
+  /** It won't send to us. */
+  peerChoking: boolean;
+  /** We won't send to it. */
+  amChoking: boolean;
+  /** It wants something we have. */
+  peerInterested: boolean;
+  /** It has our rotating upload slot. */
+  optimistic: boolean;
+  /** It has left a request of ours unanswered for a while. */
+  snubbed: boolean;
+  /** Our requests waiting for an answer. */
+  requests: number;
+}
+
+export type AnnounceStatus = 'working' | 'updating' | 'error' | 'not-contacted';
+
+export interface TrackerDetail {
+  /** Untrusted. */
+  url: string;
+  /** From 0, as in the torrent's announce list. */
+  tier: number;
+  status: AnnounceStatus;
+  /** When the last announce ended, and what it returned. */
+  lastAnnounceAt?: string;
+  peers?: number;
+  seeders?: number;
+  leechers?: number;
+  /** Why the last announce failed. Untrusted. */
+  error?: string;
+  nextAnnounceAt?: string;
+}
+
+export interface DhtDetail {
+  status: AnnounceStatus;
+  /** Nodes that answered the last lookup, and the peers it found. */
+  nodes: number;
+  peers: number;
+  lastLookupAt?: string;
+  nextLookupAt?: string;
+  error?: string;
 }
 
 /** What a running torrent adds to its library entry. */

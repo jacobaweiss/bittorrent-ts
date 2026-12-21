@@ -216,6 +216,9 @@ export interface TrackerResponse {
   trackerId?: string;
   /** A `warning message` the tracker sent alongside a successful response. */
   warning?: string;
+  /** How many seeders and leechers the tracker knows of, if it says. */
+  seeders?: number;
+  leechers?: number;
   peers: PeerAddress[];
 }
 
@@ -478,6 +481,12 @@ export function parseTrackerResponse(body: Buffer): TrackerResponse {
   if (Buffer.isBuffer(response['warning message'])) {
     result.warning = response['warning message'].toString('utf8');
   }
+  for (const [key, field] of [['complete', 'seeders'], ['incomplete', 'leechers']] as const) {
+    const count = response[key];
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+      result[field] = count;
+    }
+  }
   return result;
 }
 
@@ -574,9 +583,11 @@ async function announceToUdpTracker(
   signal: AbortSignal | undefined,
 ): Promise<TrackerResponse> {
   try {
-    const { interval, peers, ipv6 } = await udpAnnounce(url, request, { timeoutMs, ...(signal && { signal }) });
+    const { interval, seeders, leechers, peers, ipv6 } = await udpAnnounce(url, request, { timeoutMs, ...(signal && { signal }) });
     return {
       interval: Math.min(interval || DEFAULT_ANNOUNCE_INTERVAL, MAX_ANNOUNCE_INTERVAL),
+      seeders,
+      leechers,
       peers: usablePeers(ipv6 ? parseCompactPeers6(peers) : parseCompactPeers(peers)),
     };
   } catch (err) {

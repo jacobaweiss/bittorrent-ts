@@ -17,6 +17,7 @@ import {
   TrackerTorrent,
 } from './tracker';
 import { Log } from './log';
+import type { TrackerDetail } from './summary';
 import { errorMessage } from './errors';
 
 /** Never announce to a tracker more often than this, whatever it asks for. */
@@ -57,6 +58,7 @@ export interface AnnouncerOptions extends TrackerSelection {
 
 interface TrackerState {
   url: string;
+  tier: number;
   /** Whether an announce has succeeded, so `event=started` has been delivered. */
   started: boolean;
   trackerId?: string;
@@ -69,6 +71,9 @@ interface TrackerState {
   inFlight: boolean;
   timer: NodeJS.Timeout | undefined;
   nextAt: number | undefined;
+  /** When the last announce ended, and how. */
+  lastDoneAt?: number;
+  last?: { response: TrackerResponse } | { error: string };
 }
 
 /**
@@ -94,8 +99,10 @@ export class Announcer {
     if (urls.length === 0) {
       throw noTrackerError(options);
     }
+    const tierOf = (url: string): number => Math.max(0, torrent.announceList?.findIndex((tier) => tier.includes(url)) ?? 0);
     this.trackers = urls.map((url) => ({
       url,
+      tier: tierOf(url),
       started: false,
       intervalMs: 0,
       minIntervalMs: 0,
@@ -163,6 +170,29 @@ export class Announcer {
   nextAnnounceAt(): number | undefined {
     const times = this.trackers.flatMap((t) => (t.nextAt !== undefined && !t.inFlight ? [t.nextAt] : []));
     return times.length > 0 ? Math.min(...times) : undefined;
+  }
+
+  /** How each tracker is doing, for the show view. */
+  snapshot(): TrackerDetail[] {
+    const iso = (ms: number | undefined): string | undefined => (ms === undefined ? undefined : new Date(ms).toISOString());
+    return this.trackers.map((t) => {
+      const last = t.last;
+      const lastAnnounceAt = iso(t.lastDoneAt);
+      const nextAnnounceAt = t.inFlight ? undefined : iso(t.nextAt);
+      return {
+        url: t.url,
+        tier: t.tier,
+        status: t.inFlight ? 'updating' : last === undefined ? 'not-contacted' : 'error' in last ? 'error' : 'working',
+        ...(lastAnnounceAt !== undefined && { lastAnnounceAt }),
+        ...(last !== undefined && 'error' in last && { error: last.error }),
+        ...(last !== undefined && 'response' in last && {
+          peers: last.response.peers.length,
+          ...(last.response.seeders !== undefined && { seeders: last.response.seeders }),
+          ...(last.response.leechers !== undefined && { leechers: last.response.leechers }),
+        }),
+        ...(nextAnnounceAt !== undefined && { nextAnnounceAt }),
+      };
+    });
   }
 
   /**
@@ -236,6 +266,8 @@ export class Announcer {
         signal: this.controller.signal,
       });
       if (!this.stopped) {
+        t.last = { response };
+        t.lastDoneAt = Date.now();
         this.onSuccess(t, response);
         this.options.onPeers?.(response.peers, t.url);
       }
@@ -243,6 +275,8 @@ export class Announcer {
     } catch (err) {
       const message = errorMessage(err);
       if (!this.stopped && !this.controller.signal.aborted) {
+        t.last = { error: message };
+        t.lastDoneAt = Date.now();
         this.onFailure(t, message);
       }
       return { url: t.url, error: message };

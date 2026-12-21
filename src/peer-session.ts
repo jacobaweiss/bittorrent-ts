@@ -22,6 +22,8 @@ import {
 import { formatPeer, isLoopbackIp, PeerAddress } from './tracker';
 import { ADVERTISED_REQUESTS, Uploader, UploadPeer } from './uploader';
 import { CLIENT_VERSION } from './version';
+import { clientName, RateMeter } from './peer-detail';
+import type { PeerDetail } from './summary';
 import { errorMessage, toError } from './errors';
 
 /** Most `Request` messages in flight per peer (1 MiB of blocks). */
@@ -38,6 +40,8 @@ export const DEFAULT_UNCHOKE_TIMEOUT_MS = 60_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 /** Disconnect and ban a peer after it corrupted this many pieces. */
 export const MAX_HASH_FAILURES_PER_PEER = 3;
+/** A peer is shown as snubbing us when a request has gone unanswered this long (well before the request timeout). */
+export const SNUBBED_AFTER_MS = 15_000;
 
 /** The peer sent too many corrupt pieces; it should not be retried. */
 export class CorruptPeerError extends Error {
@@ -82,8 +86,20 @@ export interface PeerSessionContext {
   onPexPeers?: (peers: PeerAddress[]) => void;
   /** Port we accept connections on, told to peers that support extensions. */
   listenPort?: number;
+  /** Counts what was downloaded for nothing, shared by every peer of a torrent. */
+  waste?: WasteCounter;
   log?: Log;
 }
+
+export interface WasteCounter {
+  /** Bytes of corrupt pieces, of duplicate copies, and of blocks that came after their piece was done. */
+  bytes: number;
+  /** Pieces that failed their hash check. */
+  corruptPieces: number;
+}
+
+/** What the peer list shows about a connected peer, except where we heard of it. */
+export type PeerSessionSnapshot = Omit<PeerDetail, 'source'>;
 
 const enum BlockState {
   Missing = 0,
@@ -106,17 +122,13 @@ interface HeldPiece {
 }
 
 /**
- * Downloads from one connected peer (and uploads to it, with an `uploader`)
- * until the queue or `lifetime` finishes, then closes the
- * connection and returns. Rejects if the peer fails (connection error,
+ * Downloads from one connected peer (and uploads to it, with an `uploader`):
+ * `run()` goes on until the queue or `lifetime` finishes, then closes the
+ * connection and returns. It rejects if the peer fails (connection error,
  * timeout, too many corrupt pieces) or has nothing we need; every piece it was
  * still downloading goes back to the queue first, with the blocks received.
- */
-export async function runPeerSession(conn: PeerConnection, label: string, ctx: PeerSessionContext): Promise<void> {
-  await new PeerSession(conn, label, ctx).run();
-}
-
-/**
+ * `snapshot()` describes the peer for the peer list.
+ *
  * One loop drives everything: each turn drops pieces finished elsewhere,
  * updates our interest, tops up the request pipeline, and then waits for a
  * message, a queue change, or a timeout.
@@ -126,7 +138,8 @@ export async function runPeerSession(conn: PeerConnection, label: string, ctx: P
  * measured speed (`MIN_PIPELINE_DEPTH` plus the blocks received in the last
  * `PIPELINE_WINDOW_MS`), so a slow peer doesn't hoard pieces.
  */
-class PeerSession {
+export class PeerSession {
+  readonly connectedAt = Date.now();
   private readonly queue: PieceWorkQueue;
   private readonly lifetime: SessionLifetime;
   private upload: UploadPeer | undefined;
@@ -154,6 +167,10 @@ class PeerSession {
   private countedTotal = 0;
   private lastPexAt = -Infinity;
   private warnedMalformed = false;
+  /** What it sent us that we asked for. */
+  private readonly received = new RateMeter();
+  /** `v` from its extension handshake. Untrusted. */
+  private clientVersion: string | undefined;
 
   private reading = false;
   private inbox: FramedMessage | undefined;
@@ -214,6 +231,30 @@ class PeerSession {
       await this.conn.close();
       await Promise.all(this.writes);
     }
+  }
+
+  /** For the peer list. Cheap: everything here is kept up to date as messages arrive. */
+  snapshot(now = Date.now()): PeerSessionSnapshot {
+    const { address, remotePeerId } = this.conn;
+    const client = clientName(remotePeerId, this.clientVersion);
+    return {
+      ip: address.ip,
+      port: address.port,
+      ...(client !== undefined && { client }),
+      connectedAt: new Date(this.connectedAt).toISOString(),
+      progress: this.queue.total > 0 ? this.countedTotal / this.queue.total : 0,
+      downloadSpeed: this.received.rate(now),
+      uploadSpeed: this.upload?.uploaded.rate(now) ?? 0,
+      downloadedBytes: this.received.total,
+      uploadedBytes: this.upload?.uploaded.total ?? 0,
+      amInterested: this.conn.interested,
+      peerChoking: this.conn.choked,
+      amChoking: this.upload?.choked ?? true,
+      peerInterested: this.upload?.interested ?? false,
+      optimistic: this.upload?.optimistic ?? false,
+      snubbed: this.outstanding.size > 0 && now - this.oldestSince >= SNUBBED_AFTER_MS,
+      requests: this.outstanding.size,
+    };
   }
 
   // --- Waiting ---------------------------------------------------------------
@@ -417,6 +458,11 @@ class PeerSession {
         }
       }
       this.held.delete(index);
+      // Blocks this peer sent for nothing; it got blocks from others with the piece.
+      const { waste } = this.ctx;
+      piece.sources.forEach((source, block) => {
+        if (waste && source === this.conn.address) waste.bytes += blockLengthAt(length, block * BLOCK_SIZE);
+      });
     }
   }
 
@@ -491,6 +537,7 @@ class PeerSession {
     // Ignore blocks we aren't waiting for: duplicates, unrequested offsets, and
     // late answers to requests dropped by a choke or a cancel.
     if (!piece || piece.blocks[block] !== BlockState.Requested) {
+      if (this.ctx.waste) this.ctx.waste.bytes += bytes.length;
       return;
     }
     const expected = blockLengthAt(piece.task.length, begin);
@@ -505,7 +552,9 @@ class PeerSession {
     piece.receivedCount += 1;
     this.removeOutstanding(this.blockKey(index, block));
     this.upload?.addReceived(bytes.length);
-    this.arrivals.push(Date.now());
+    const now = Date.now();
+    this.received.add(bytes.length, now);
+    this.arrivals.push(now);
     if (this.arrivals.length > this.maxDepth) {
       this.arrivals.shift();
     }
@@ -518,6 +567,10 @@ class PeerSession {
     this.held.delete(task.index);
     this.workChanged = true; // there may be room for another piece now
     if (!verifyPiece(data, task)) {
+      if (this.ctx.waste) {
+        this.ctx.waste.bytes += task.length;
+        this.ctx.waste.corruptPieces += 1;
+      }
       const { address } = this.conn;
       if (sources.some((source) => source !== undefined && !samePeer(source, address))) {
         this.queue.markSuspect(task.index, { data, sources });
@@ -540,6 +593,7 @@ class PeerSession {
       return;
     }
     if (!this.queue.claimVerified(task)) {
+      if (this.ctx.waste) this.ctx.waste.bytes += task.length;
       return; // another worker's copy was first
     }
     for (const culprit of this.queue.findCulprits(task.index, data)) {
@@ -584,6 +638,7 @@ class PeerSession {
       if (extendedId === EXTENDED_HANDSHAKE_ID) {
         const handshake = parseExtendedHandshake(body);
         this.peerReqq = handshake.reqq ?? Infinity;
+        this.clientVersion = handshake.version;
         const names = [...handshake.extensions.keys()].filter((name) => /^[\w-]{1,32}$/.test(name)).slice(0, 10).join(', ');
         this.ctx.log?.(
           `Peer ${this.label} is ${handshake.version ?? 'an unnamed client'} (extensions: ${names || 'none'})`,

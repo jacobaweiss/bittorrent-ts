@@ -47,6 +47,8 @@ export interface UdpAnnounceRequest {
 export interface UdpAnnounceResponse {
   /** Seconds, exactly as sent. */
   interval: number;
+  leechers: number;
+  seeders: number;
   /** Compact peers: 6 bytes each, or 18 when `ipv6`. Always a whole number of them. */
   peers: Buffer;
   ipv6: boolean;
@@ -220,7 +222,13 @@ function parseAnnounceBody(body: Buffer, ipv6: boolean): UdpAnnounceResponse | u
   if (body.length < 12 || (body.length - 12) % (ipv6 ? 18 : 6) !== 0) {
     return undefined;
   }
-  return { interval: body.readUInt32BE(0), peers: Buffer.from(body.subarray(12)), ipv6 };
+  return {
+    interval: body.readUInt32BE(0),
+    leechers: body.readUInt32BE(4),
+    seeders: body.readUInt32BE(8),
+    peers: Buffer.from(body.subarray(12)),
+    ipv6,
+  };
 }
 
 /** Requests and answers over one UDP socket that only talks to the tracker. */

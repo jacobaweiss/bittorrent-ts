@@ -5,6 +5,7 @@ import { isMagnetLink, parseMagnetLink } from './magnet';
 import { printable } from './theme';
 import { TorrentMetadata } from './torrent';
 import { errorMessage } from './errors';
+import type { LiveDetail } from './summary';
 
 /** Speeds are averaged over this long. */
 export const SPEED_WINDOW_MS = 5000;
@@ -71,6 +72,7 @@ export class TorrentSession {
   /** Aborting it stops this torrent only. */
   readonly controller = new AbortController();
   readonly startedAt: number;
+  private snapshot: (() => LiveDetail) | undefined;
 
   constructor(
     /** Where it comes from: a `.torrent` path or a magnet link. */
@@ -98,9 +100,20 @@ export class TorrentSession {
     return size > 0 ? (this.progress?.uploadedBytes ?? 0) / size : 0;
   }
 
+  /**
+   * Peers, trackers, files and pieces, while the torrent runs: worked out
+   * now, so ask only while showing them, and at most about once a second.
+   */
+  detail(): LiveDetail | undefined {
+    return this.isActive ? this.snapshot?.() : undefined;
+  }
+
   handle(event: ClientEvent): void {
     const time = this.now();
     switch (event.type) {
+      case 'snapshot':
+        this.snapshot = event.snapshot;
+        break;
       case 'magnet':
         this.status = 'metadata';
         break;

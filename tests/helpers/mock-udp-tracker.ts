@@ -27,6 +27,8 @@ export interface MockUdpTrackerOptions {
   /** Compact peers, read when answering. */
   peers?: () => Buffer;
   interval?: number;
+  leechers?: number;
+  seeders?: number;
   /** Address to listen on. Default `127.0.0.1`. */
   host?: string;
   /**
@@ -76,6 +78,8 @@ export async function startMockUdpTracker(options: MockUdpTrackerOptions = {}): 
     });
     const head = Buffer.alloc(12);
     head.writeUInt32BE(options.interval ?? 1800, 0);
+    head.writeUInt32BE(options.leechers ?? 0, 4);
+    head.writeUInt32BE(options.seeders ?? 0, 8);
     return udpReply(packet, 1, Buffer.concat([head, options.peers?.() ?? Buffer.alloc(0)]));
   };
 

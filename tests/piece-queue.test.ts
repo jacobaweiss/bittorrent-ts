@@ -108,6 +108,19 @@ describe('PieceWorkQueue', () => {
     expect(queue.pendingCount).toBe(2);
   });
 
+  it('keeps a bitfield of the pieces done, and knows which are in progress', () => {
+    const queue = new PieceWorkQueue(tasks(10), { ...inOrder, completed: [0, 9] });
+    const a = queue.take(ALL) as PieceTask;
+    const b = queue.take(ALL) as PieceTask;
+    queue.requeue(b, { data: Buffer.alloc(100), sources: [{ ip: '10.0.0.1', port: 1 }] }); // partly downloaded, set aside
+    expect([a.index, b.index]).toEqual([1, 2]);
+    expect(queue.inProgress().sort()).toEqual([1, 2]);
+    expect(queue.have.buffer.toString('hex')).toBe('8040');
+    queue.complete(a);
+    expect(queue.inProgress()).toEqual([2]);
+    expect(queue.have.buffer.toString('hex')).toBe('c040');
+  });
+
   it('tells listeners when a piece is requeued, and hands it out again', () => {
     const queue = new PieceWorkQueue(tasks(1), inOrder);
     const first = queue.take(ALL) as PieceTask;

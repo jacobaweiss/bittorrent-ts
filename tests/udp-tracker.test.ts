@@ -34,9 +34,11 @@ describe('UDP trackers', () => {
     announce(TORRENT, PEER_ID, t.announceUrl, 6999, { retryDelaysMs: [], timeoutMs: 1000, ...options });
 
   it('connects, then announces with every field in place', async () => {
-    const t = await tracker({ interval: 900 });
+    const t = await tracker({ interval: 900, leechers: 4, seeders: 9 });
     await expect(send(t, { event: 'started', downloaded: 7, uploaded: 3, left: 4_999_999_993 })).resolves.toEqual({
       interval: 900,
+      seeders: 9,
+      leechers: 4,
       peers: [A, B],
     });
     expect(t.connects).toHaveLength(1);

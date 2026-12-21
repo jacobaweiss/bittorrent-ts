@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { FileLayout, LayoutFile, resolveInside, validateFilePaths } from '../src/file-layout';
+import { FileLayout, FileProgress, LayoutFile, resolveInside, validateFilePaths } from '../src/file-layout';
 
 /** Builds contiguous layout files from `[path, length]` pairs. */
 function layoutFiles(entries: Array<[string, number, boolean?]>): LayoutFile[] {
@@ -146,5 +146,26 @@ describe('resolveInside', () => {
     expect(() => resolveInside('/r', ['..', 'x'])).toThrow(/outside/);
     expect(() => resolveInside('/r', ['/etc'])).toThrow(/outside/);
     expect(() => resolveInside('/r', [])).toThrow(/outside/);
+  });
+});
+
+describe('FileProgress', () => {
+  // Pieces of 8 bytes over files of 10, 0 and 10: piece 1 is shared by a.bin and b.bin.
+  const layout = new FileLayout(layoutFiles([['a.bin', 10], ['empty', 0], ['b.bin', 10]]));
+  const done = (progress: FileProgress): number[] => [0, 1, 2].map((i) => progress.doneBytes(i));
+
+  it('counts a piece shared by two files toward both, only once it is verified', () => {
+    const progress = new FileProgress(layout, 8, () => false);
+    progress.addPiece(0);
+    expect(done(progress)).toEqual([8, 0, 0]); // a.bin's last 2 bytes are in piece 1, not verified yet
+    progress.addPiece(1);
+    expect(done(progress)).toEqual([10, 0, 6]);
+    progress.addPiece(2);
+    expect(done(progress)).toEqual([10, 0, 10]);
+  });
+
+  it('starts from the pieces there already, the same as adding them one by one', () => {
+    expect(done(new FileProgress(layout, 8, (i) => i === 1))).toEqual([2, 0, 6]);
+    expect(done(new FileProgress(layout, 8, (i) => i !== 1))).toEqual([8, 0, 4]);
   });
 });

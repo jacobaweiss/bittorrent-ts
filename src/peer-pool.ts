@@ -10,6 +10,9 @@ export const DEFAULT_MAX_POOL_SIZE = 2_000;
 
 export type PeerState = 'new' | 'connecting' | 'backoff' | 'gave-up' | 'banned';
 
+/** Where we first heard of a peer: shown in the peer list. A peer that connected to us is `incoming`. */
+export type PeerSource = 'tracker' | 'dht' | 'pex' | 'magnet' | 'incoming';
+
 export interface PeerPoolOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
@@ -31,6 +34,7 @@ export type PeerOutcome =
 
 interface Entry {
   address: PeerAddress;
+  source: PeerSource | undefined;
   state: PeerState;
   failures: number;
   retryAt: number;
@@ -72,9 +76,9 @@ export class PeerPool {
    * Adds addresses. New ones become ready to try; one we had given up on
    * becomes ready again (the source still lists it). Others are unchanged.
    * When the pool is full, new addresses only replace ones we gave up on.
-   * Returns how many became ready.
+   * Returns how many became ready. `source` is remembered for new addresses.
    */
-  add(peers: readonly PeerAddress[]): number {
+  add(peers: readonly PeerAddress[], source?: PeerSource): number {
     let added = 0;
     for (const address of peers) {
       const key = formatPeer(address);
@@ -83,7 +87,7 @@ export class PeerPool {
         if (!this.accept(address) || !this.makeRoom()) {
           continue;
         }
-        this.entries.set(key, { address, state: 'new', failures: 0, retryAt: 0 });
+        this.entries.set(key, { address, source, state: 'new', failures: 0, retryAt: 0 });
         added += 1;
       } else if (entry.state === 'gave-up') {
         entry.state = 'new';
@@ -113,6 +117,25 @@ export class PeerPool {
   /** Every address known, except banned ones. */
   addresses(): PeerAddress[] {
     return [...this.entries.values()].filter((e) => e.state !== 'banned').map((e) => e.address);
+  }
+
+  /** Adds every address `other` knows, except banned ones, keeping where each came from. */
+  addFrom(other: PeerPool): number {
+    const bySource = new Map<PeerSource | undefined, PeerAddress[]>();
+    for (const { address, source, state } of other.entries.values()) {
+      if (state === 'banned') continue;
+      const list = bySource.get(source) ?? [];
+      list.push(address);
+      bySource.set(source, list);
+    }
+    let added = 0;
+    bySource.forEach((addresses, source) => (added += this.add(addresses, source)));
+    return added;
+  }
+
+  /** Where `peer` came from, if the pool knows. */
+  sourceOf(peer: PeerAddress): PeerSource | undefined {
+    return this.entries.get(formatPeer(peer))?.source;
   }
 
   /** Never tries `peer` again, and refuses incoming connections from its IP address. */

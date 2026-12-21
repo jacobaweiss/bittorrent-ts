@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'timers/promises';
 import { Bitfield } from './bitfield';
 import { Log } from './log';
 import { Message, MessageId, parseRequest } from './message';
+import { RateMeter } from './peer-detail';
 import { pieceCount, pieceLengthAt } from './piece-queue';
 import { errorMessage } from './errors';
 
@@ -81,6 +82,12 @@ export interface UploadPeer {
   readonly interested: boolean;
   /** When we last sent it a block (ms since epoch), or 0. */
   readonly lastSentAt: number;
+  /** Whether we're choking it. */
+  readonly choked: boolean;
+  /** Whether it has the rotating extra slot. */
+  readonly optimistic: boolean;
+  /** What we sent it, for the peer list. */
+  readonly uploaded: RateMeter;
   /** Handles `Interested`, `NotInterested`, `Request`, and `Cancel`. */
   handle(msg: Message): void;
   /** The peer sent us this much of what we asked for. */
@@ -140,6 +147,11 @@ export class Uploader {
   close(): void {
     clearInterval(this.timer);
     this.peers.forEach((peer) => peer.close());
+  }
+
+  /** @internal */
+  isOptimistic(peer: Peer): boolean {
+    return this.optimistic === peer;
   }
 
   /** @internal */
@@ -245,6 +257,7 @@ class Peer implements UploadPeer {
   sent = 0;
   received = 0;
   score = 0;
+  readonly uploaded = new RateMeter();
   private queue: QueuedRequest[] = [];
   private sending = false;
   private readonly controller = new AbortController();
@@ -257,6 +270,10 @@ class Peer implements UploadPeer {
   /** A failed write closes the connection, which its reader reports. */
   send(sending: Promise<void>): void {
     sending.catch(() => undefined);
+  }
+
+  get optimistic(): boolean {
+    return this.uploader.isOptimistic(this);
   }
 
   handle(msg: Message): void {
@@ -344,6 +361,7 @@ class Peer implements UploadPeer {
           await this.conn.sendBlock(request.index, request.begin, block); // resolves once the socket takes it
           this.sent += block.length;
           this.lastSentAt = Date.now();
+          this.uploaded.add(block.length, this.lastSentAt);
           this.uploader.uploaded(block.length);
         }
       }

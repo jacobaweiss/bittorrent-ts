@@ -378,6 +378,13 @@ describe('tracker response parsing', () => {
       });
     });
 
+    it('reads how many seeders and leechers there are, ignoring nonsense', () => {
+      expect(parseTrackerResponse(encode({ complete: 12, incomplete: 3, peers: Buffer.alloc(0) }))).toMatchObject({ seeders: 12, leechers: 3 });
+      const odd = parseTrackerResponse(encode({ complete: 'lots', incomplete: -1, peers: Buffer.alloc(0) }));
+      expect(odd.seeders).toBeUndefined();
+      expect(odd.leechers).toBeUndefined();
+    });
+
     it('drops unconnectable addresses', () => {
       const body = encode({
         peers: compactPeers(['0.0.0.0', 80], ['224.0.0.1', 80], ['255.255.255.255', 80], ['5.5.5.5', 80]),

@@ -83,6 +83,49 @@ export class FileLayout {
 }
 
 /**
+ * How many verified bytes each file has. Built from the pieces we have when
+ * first asked, then kept up to date one piece at a time with `addPiece`, so
+ * that reading it never scans every piece. A piece that spans two files counts
+ * for both, and only once it's verified.
+ */
+export class FileProgress {
+  private readonly done: Float64Array;
+
+  constructor(
+    private readonly layout: FileLayout,
+    private readonly pieceLength: number,
+    has: (index: number) => boolean,
+  ) {
+    this.done = new Float64Array(layout.files.length);
+    // Each file looks only at the pieces it overlaps: pieces + files steps in all.
+    layout.files.forEach((file, i) => {
+      if (file.length === 0) return;
+      const end = file.offset + file.length;
+      for (let piece = Math.floor(file.offset / pieceLength); piece * pieceLength < end; piece += 1) {
+        if (has(piece)) {
+          const start = piece * pieceLength;
+          this.done[i] = (this.done[i] as number) + Math.min(end, start + pieceLength) - Math.max(file.offset, start);
+        }
+      }
+    });
+  }
+
+  /** A piece has been verified. */
+  addPiece(index: number): void {
+    const start = index * this.pieceLength;
+    const length = Math.min(this.pieceLength, this.layout.totalLength - start);
+    for (const segment of this.layout.segments(start, length)) {
+      this.done[segment.fileIndex] = (this.done[segment.fileIndex] as number) + segment.length;
+    }
+  }
+
+  /** Verified bytes of file `index`. */
+  doneBytes(index: number): number {
+    return this.done[index] ?? 0;
+  }
+}
+
+/**
  * Checks one path component from a `.torrent`. These come from an untrusted
  * file, so anything that could climb out of or redirect within the download
  * root is rejected rather than cleaned up.

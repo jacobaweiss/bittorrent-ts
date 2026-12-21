@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { Bitfield } from './bitfield';
 import { TorrentMetadata } from './torrent';
 import { PeerAddress } from './tracker';
 
@@ -134,6 +135,8 @@ export class PieceWorkQueue {
   private readonly suspects = new Map<number, PieceBlocks>();
   private readonly inFlight = new Map<number, InFlightPiece>();
   private readonly completed: Set<number>;
+  /** The same as `completed`, kept as a bitfield for the piece map. */
+  readonly have: Bitfield;
   private readonly listeners = new Set<() => void>();
   private readonly endGame: boolean;
   private finished = false;
@@ -144,6 +147,8 @@ export class PieceWorkQueue {
     this.pending = tasks.filter((task) => !this.completed.has(task.index));
     shuffle(this.pending, options.random ?? Math.random);
     this.total = tasks.length;
+    this.have = Bitfield.createEmpty(this.total);
+    this.completed.forEach((index) => this.have.setPiece(index));
     this.peerCounts = new Uint32Array(this.total);
     this.endGame = options.endGame ?? true;
     if (this.isComplete) {
@@ -161,6 +166,15 @@ export class PieceWorkQueue {
 
   get pendingCount(): number {
     return this.pending.length;
+  }
+
+  /** Pieces being downloaded, or partly downloaded and set aside, in no particular order. */
+  inProgress(): number[] {
+    const indices = [...this.inFlight.keys()];
+    for (const index of this.partials.keys()) {
+      if (!this.inFlight.has(index)) indices.push(index);
+    }
+    return indices;
   }
 
   /** `true` once every piece is complete. */
@@ -395,6 +409,7 @@ export class PieceWorkQueue {
       throw new Error(`Piece ${task.index} completed but was not in flight`);
     }
     this.completed.add(task.index);
+    this.have.setPiece(task.index);
     if (this.isComplete) {
       this.finish();
     } else {

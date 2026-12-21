@@ -46,6 +46,9 @@ export interface TorrentMetadata {
   isPrivate?: true;
   /** `host:port` of DHT nodes listed in the torrent, usually a trackerless one (BEP 5). */
   nodes?: string[];
+  /** From the `.torrent`, outside the info dictionary: anyone may have changed them. */
+  comment?: string;
+  createdBy?: string;
 }
 
 export type TorrentFile = TorrentMetadata;
@@ -207,7 +210,15 @@ export function parseTorrent(buf: Buffer): TorrentMetadata {
   if (nodes.length > 0) {
     trackers.nodes = nodes;
   }
-  return { ...metadata, ...trackers };
+  // Only informational: a malformed one is left out rather than rejected.
+  const comment = root['comment'];
+  const createdBy = root['created by'];
+  return {
+    ...metadata,
+    ...trackers,
+    ...(Buffer.isBuffer(comment) && comment.length > 0 && { comment: comment.toString('utf8') }),
+    ...(Buffer.isBuffer(createdBy) && createdBy.length > 0 && { createdBy: createdBy.toString('utf8') }),
+  };
 }
 
 /**

@@ -363,7 +363,8 @@ its files and trackers. <torrent> is its number from "list", or the start
 of its info hash.
 
 Options:
-  --json               Print it as JSON
+  --json               Print it as JSON; while it runs, also its peers,
+                       trackers, piece map and how far along each file is
 ${COMMON_USAGE}
 `,
   options: { json: { type: 'boolean' } },

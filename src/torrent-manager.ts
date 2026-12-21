@@ -367,21 +367,33 @@ export class TorrentManager {
     this.listeners.forEach((listener) => listener(event));
   }
 
-  /** Everything known about one torrent. */
+  /**
+   * Everything known about one torrent. A running one adds its peers,
+   * trackers, files and pieces, worked out now: ask only for a torrent being shown.
+   */
   async detail(infoHash: string): Promise<TorrentDetail> {
     const summary = this.summary(infoHash);
     const entry = this.entry(infoHash);
     const metadata = await this.metadataOf(entry);
+    const run = this.runs.get(infoHash);
+    const live = run?.retryTimer === undefined ? run?.session.detail() : undefined;
+    const done = entry.completedAt !== undefined;
     return {
       ...summary,
       ...(entry.source.kind === 'magnet' && { magnet: entry.source.uri }),
       private: metadata?.isPrivate === true,
+      ...(summary.size !== undefined && summary.size > 0 && { ratio: summary.uploadedBytes / summary.size }),
       ...(metadata && {
         pieceLength: metadata.pieceLength,
         pieceCount: metadata.pieceHashes.length,
-        files: metadata.files.filter((f) => !f.padding).map((f) => ({ path: f.path.join('/'), size: f.length })),
+        ...(metadata.comment !== undefined && { comment: metadata.comment }),
+        ...(metadata.createdBy !== undefined && { createdBy: metadata.createdBy }),
+        files: metadata.files
+          .filter((f) => !f.padding)
+          .map((f) => ({ path: f.path.join('/'), size: f.length, ...(done && { doneBytes: f.length, percent: 100 }) })),
         trackers: [...new Set([...(metadata.announce !== undefined ? [metadata.announce] : []), ...(metadata.announceList ?? []).flat()])],
       }),
+      ...live,
     };
   }
 

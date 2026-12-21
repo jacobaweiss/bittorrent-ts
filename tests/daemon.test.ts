@@ -7,7 +7,7 @@ import { ControlClient } from '../src/control';
 import { AlreadyRunningError, loadSettings, parseSettings, RunningDaemon, startDaemonHere } from '../src/daemon';
 import { DaemonLog } from '../src/daemon-log';
 import { LibraryStore } from '../src/library';
-import { TorrentSummary } from '../src/summary';
+import { TorrentDetail, TorrentSummary } from '../src/summary';
 import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
 import { makeTorrentFile, MockTracker, startMockTracker, TorrentFixture } from './helpers/swarm';
 
@@ -173,6 +173,35 @@ describe('daemon', () => {
     client.close();
     await d.shutdown();
     expect((await fs.readdir(home)).sort()).toEqual(['daemon.log', 'library.json']); // no lock or socket left
+  });
+
+  it('sends a running torrent’s peers, trackers, files and pieces with get and subscribe', async () => {
+    const a = await torrent('a.bin', PIECE * 8);
+    await seed(a.fixture, { pieces: [0, 1, 2, 3] }); // half: the torrent stays running
+    const d = await daemon();
+    await d.manager.add({ source: a.file, outputDir: downloads });
+    await waitFor(() => (state(d, 1)?.doneBytes ?? 0) >= PIECE * 4);
+    const client = await ControlClient.connect(home);
+    cleanups.push(async () => client.close());
+
+    const detail = await client.call<TorrentDetail>('get', { id: '1' });
+    expect(detail).toMatchObject({
+      state: 'downloading',
+      files: [{ path: 'a.bin', size: PIECE * 8, doneBytes: PIECE * 4, percent: 50 }],
+      pieces: { done: 4, missing: 4 },
+      trackerList: [{ url: tracker.announceUrl, status: 'working', peers: 1 }],
+      peerList: [{ ip: '127.0.0.1', source: 'tracker', progress: 0.5 }],
+      knownPeers: 1,
+      ratio: 0,
+    });
+    expect(detail.pieces?.bitfield).toBe('f0');
+    expect(detail.port).toBeGreaterThan(0);
+
+    const events: TorrentDetail[] = [];
+    await client.subscribe(['torrent'], (event, data) => event === 'torrent' && events.push(data as TorrentDetail), { id: '1' });
+    const sent = await waitFor(() => events[0]);
+    expect(sent.peerList).toHaveLength(1);
+    expect(sent.files?.[0]?.doneBytes).toBe(PIECE * 4);
   });
 });
 

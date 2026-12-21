@@ -4,6 +4,7 @@ import { Resolver } from 'dns/promises';
 import { isIPv4, isIPv6 } from 'net';
 import { asBuffer, asDict, BencodeDict, decode, encode } from './bencode';
 import { Log } from './log';
+import type { DhtDetail } from './summary';
 import { isConnectablePeer, isLoopbackIp, normalizePeerIp, parseCompactPeers, parseCompactPeers6, PeerAddress } from './tracker';
 import { errorMessage } from './errors';
 
@@ -426,6 +427,9 @@ export class DhtPeerFinder {
   private gapMs: number;
   private running: Promise<void> | undefined;
   private stopped = false;
+  /** For the show view: whether a lookup is under way, and how the last one went. */
+  private lookingUp = false;
+  private last: { nodes: number; peers: number; error?: string } | undefined;
 
   constructor(
     private readonly infoHash: Buffer,
@@ -504,8 +508,23 @@ export class DhtPeerFinder {
     }, Math.max(0, at - Date.now()));
   }
 
+  /** How the DHT is doing, for the show view. */
+  snapshot(): DhtDetail {
+    const { last } = this;
+    const status = this.lookingUp ? 'updating' : last === undefined ? 'not-contacted' : last.error !== undefined ? 'error' : 'working';
+    return {
+      status,
+      nodes: last?.nodes ?? 0,
+      peers: last?.peers ?? 0,
+      ...(last !== undefined && { lastLookupAt: new Date(this.lastLookupAt).toISOString() }),
+      ...(this.timer !== undefined && !this.lookingUp && { nextLookupAt: new Date(this.nextAt).toISOString() }),
+      ...(last?.error !== undefined && { error: last.error }),
+    };
+  }
+
   private async run(): Promise<void> {
     const { log } = this.options;
+    this.lookingUp = true;
     try {
       this.clients ??= await this.openClients();
       if (this.stopped) {
@@ -528,13 +547,18 @@ export class DhtPeerFinder {
         return;
       }
       if (answered === 0) {
-        log?.('DHT lookup failed: no DHT node answered (is UDP blocked?)', 'warning');
+        this.last = { nodes: 0, peers, error: 'no DHT node answered (is UDP blocked?)' };
+        log?.(`DHT lookup failed: ${this.last.error}`, 'warning');
       } else {
+        this.last = { nodes: answered, peers };
         log?.(`DHT lookup found ${peers} peer${peers === 1 ? '' : 's'} (${answered} nodes answered)`, 'info');
         await this.announce();
       }
     } catch (err) {
-      log?.(`DHT lookup failed: ${errorMessage(err)}`, 'warning');
+      this.last = { nodes: 0, peers: 0, error: errorMessage(err) };
+      log?.(`DHT lookup failed: ${this.last.error}`, 'warning');
+    } finally {
+      this.lookingUp = false;
     }
     if (!this.stopped) {
       this.lastLookupAt = Date.now();

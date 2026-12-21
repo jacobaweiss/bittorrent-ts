@@ -9,6 +9,7 @@ import {
   DownloadProgress,
   DownloadResult,
   DEFAULT_PEER_TIMEOUT_MS,
+  DownloadSnapshot,
   downloadTorrent,
   openOutput,
   PeersExhaustedError,
@@ -18,13 +19,14 @@ import { Log, LogLevel } from './log';
 import { MagnetLink, parseMagnetLink } from './magnet';
 import { fetchMetadata } from './metadata';
 import { PeerListener } from './peer-listener';
-import { PeerPool, PeerPoolOptions } from './peer-pool';
+import { PeerPool, PeerPoolOptions, PeerSource } from './peer-pool';
 import { PART_SUFFIX } from './piece-writer';
 import { PortMapper, PortMapperOptions } from './port-mapper';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 import { RateLimiter } from './uploader';
 import { describeFileError, errorMessage } from './errors';
+import type { LiveDetail } from './summary';
 
 /** Download progress, plus what the client knows. */
 export interface ClientProgress extends DownloadProgress {
@@ -48,7 +50,14 @@ export type ClientEvent =
   /** The download did not finish, but what there is of it was kept at `path` to be resumed. */
   | { type: 'kept'; path: string }
   | { type: 'progress'; progress: ClientProgress }
-  | { type: 'log'; level: LogLevel; message: string };
+  | { type: 'log'; level: LogLevel; message: string }
+  /**
+   * Sent once, as soon as the torrent runs: `snapshot()` describes its peers,
+   * trackers, files and pieces when called, for a show view. It's pulled, not
+   * pushed, so nothing is worked out while nobody looks, and calls closer
+   * together than `SNAPSHOT_MAX_AGE_MS` get the same answer.
+   */
+  | { type: 'snapshot'; snapshot: () => LiveDetail };
 
 /**
  * Reported as `left` until a magnet link's metadata says how large the
@@ -57,6 +66,8 @@ export type ClientEvent =
 const UNKNOWN_LEFT = 16384;
 /** How often progress is re-emitted while nothing else changes (e.g. waiting for peers). */
 const PROGRESS_TICK_MS = 1000;
+/** A snapshot younger than this is given again rather than worked out anew. */
+export const SNAPSHOT_MAX_AGE_MS = 900;
 
 export interface ClientOptions {
   /**
@@ -279,8 +290,8 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   /** Resolves once any source has given us a peer to try. */
   let onFirstPeers: () => void = () => undefined;
   const firstPeers = new Promise<void>((resolve) => (onFirstPeers = resolve));
-  const addPeers = (peers: PeerAddress[]): number => {
-    const added = pool.add(peers);
+  const addPeers = (peers: PeerAddress[], source: PeerSource): number => {
+    const added = pool.add(peers, source);
     if (added > 0) {
       onFirstPeers();
     }
@@ -294,7 +305,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         ],
         onPeers: (peers) => {
           if (!torrent?.isPrivate) {
-            addPeers(peers);
+            addPeers(peers, 'dht');
           }
         },
         wantMorePeers,
@@ -323,6 +334,36 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           },
         })
       : undefined;
+  /** Set once the download starts: its pieces, files and peers. */
+  let downloadSnapshot: (() => DownloadSnapshot) | undefined;
+  const startedAt = new Date().toISOString();
+  const snapshot = (): LiveDetail => {
+    const external = listener && listener.publicPort !== listener.port ? listener.publicPort : undefined;
+    const dhtDetail = dht?.snapshot();
+    return {
+      startedAt,
+      runDownloadedBytes: newBytes(),
+      runUploadedBytes: uploadedBytes,
+      wastedBytes: 0,
+      corruptPieces: 0,
+      ...(listener !== undefined && { port: listener.port }),
+      ...(external !== undefined && { externalPort: external }),
+      knownPeers: pool.size,
+      peerList: [],
+      trackerList: announcer?.snapshot() ?? [],
+      ...(dhtDetail !== undefined && { dht: dhtDetail }),
+      ...downloadSnapshot?.(),
+    };
+  };
+  let last: { at: number; detail: LiveDetail } | undefined;
+  emit({
+    type: 'snapshot',
+    snapshot: () => {
+      const now = Date.now();
+      if (!last || now - last.at >= SNAPSHOT_MAX_AGE_MS) last = { at: now, detail: snapshot() };
+      return last.detail;
+    },
+  });
   let completed = false;
   let tick: NodeJS.Timeout | undefined;
   try {
@@ -347,8 +388,8 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           left: torrent ? torrent.length - verifiedBytes : UNKNOWN_LEFT,
         }),
         onPeers: (peers, url) => {
-          trackerPeers.add(peers);
-          const added = addPeers(peers);
+          trackerPeers.add(peers, 'tracker');
+          const added = addPeers(peers, 'tracker');
           log(`Tracker ${url} returned ${peers.length} peer${peers.length === 1 ? '' : 's'} (${added} new or retried)`, 'info');
         },
         wantMorePeers,
@@ -376,7 +417,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       trackerError = err as Error; // no tracker we can use
     }
 
-    addPeers(source.peers);
+    addPeers(source.peers, 'magnet');
     dht?.start();
     // Don't let a slow tracker hold up peers we already have.
     await Promise.race([trackersDone, firstPeers]);
@@ -416,9 +457,9 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       if (torrent.isPrivate) {
         // Only now do we know that peers may come only from the trackers (BEP 27).
         await dht?.stop();
-        pool.add(trackerPeers.addresses());
+        pool.addFrom(trackerPeers);
       } else {
-        pool.add(known.addresses());
+        pool.addFrom(known);
         dht?.announceNow();
       }
       listener?.setNumPieces(torrent.pieceHashes.length);
@@ -475,6 +516,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         emitProgress();
       },
       log,
+      inspect: (describeDownload) => (downloadSnapshot = describeDownload),
       pex: !metadata.isPrivate,
       ...(listener !== undefined && { incoming: listener }),
       ...(options.signal !== undefined && { signal: options.signal }),
