@@ -23,7 +23,7 @@ bittorrent-ts '<magnet-link>'... [options]
 bittorrent-ts <command> [arguments]
 ```
 
-Give it torrents and it downloads them here, until they're done or you press Ctrl+C. To have them download in the background instead, and carry on after you close the terminal, use `add` (see [Background downloads](#background-downloads)).
+Run `bittorrent-ts` with nothing else to see your torrents: what's downloading, and what's done. Give it torrents and it downloads them here, until they're done or you press Ctrl+C. To have them download in the background instead, and carry on after you close the terminal, use `add` (see [Background downloads](#background-downloads)).
 
 ### Running the CLI
 

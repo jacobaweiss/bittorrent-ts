@@ -178,3 +178,24 @@ it('uses the current directory when io is the process itself', async () => {
   const code = await main(['list', '--json', '--home', home], io as never);
   expect({ code, out: io.out() }).toEqual({ code: 0, out: '[]\n' });
 });
+
+describe('bittorrent-ts with nothing else', () => {
+  it('shows how to start when the library is empty', async () => {
+    const empty = strip((await run([], { tty: true })).out);
+    expect(empty).toMatch(/^bittorrent-ts: no torrents yet\.\n\n  Download in the background: +bittorrent-ts add <torrent-file\|magnet-link>\n/);
+  });
+
+  it('lists the torrents in a terminal', async () => {
+    const fixture = makeTorrentFile(crypto.randomBytes(PIECE), PIECE, tracker.announceUrl, 'kept.bin');
+    await run(['add', '--paused', await writeTorrent(fixture, 'kept.torrent')]);
+    const { code, out } = await run([], { tty: true });
+    expect(code).toBe(0);
+    expect(strip(out)).toMatch(/^# +Done +Status +Size +Ratio +Name\n1 +0\.0% +Paused .* kept\.bin\n\n1 torrent · 1 paused\nDetails: bittorrent-ts show <#>/);
+  });
+
+  it('still explains the usage outside a terminal, so scripts never wait', async () => {
+    const { code, out, err } = await run([]);
+    expect({ code, out }).toEqual({ code: 1, out: '' });
+    expect(err).toMatch(/Missing <torrent-file>/);
+  });
+});

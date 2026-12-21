@@ -324,14 +324,48 @@ ${COMMON}
         plainList(list).forEach((line) => ctx.out(line));
         return EXIT.ok;
       }
+      printTable(ctx, list, backend.live);
+      return EXIT.ok;
+    });
+  },
+};
+
+/** The table, its totals, and a note if torrents wait for the daemon. */
+function printTable(ctx: CommandContext, list: TorrentSummary[], live: boolean): void {
+  if (list.length === 0) {
+    ctx.out(noTorrentsYet(ctx));
+    return;
+  }
+  renderList(list, { theme: ctx.theme, width: width(ctx) }).forEach((line) => ctx.out(line));
+  ctx.out();
+  ctx.out(listTotals(list, ctx.theme));
+  if (!live && list.some((t) => t.state === 'stopped')) ctx.out(notRunningNote(ctx));
+}
+
+/**
+ * Plain `bittorrent-ts` in a terminal: your torrents, and what to do next.
+ * Not listed among the commands; `main()` runs it when given no torrent.
+ */
+export const homeCommand: Command = {
+  name: '',
+  summary: ['', ''],
+  usage: '',
+  options: {},
+  async run(ctx) {
+    const { theme } = ctx;
+    return withBackend(ctx, false, async (backend) => {
+      const list = await backend.list();
       if (list.length === 0) {
-        ctx.out(noTorrentsYet(ctx));
+        ctx.out(`${theme.heading('bittorrent-ts')}: no torrents yet.`);
+        ctx.out();
+        ctx.out(`  Download in the background:  ${theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`);
+        ctx.out(`  Or right here, until done:   ${theme.download('bittorrent-ts <torrent-file|magnet-link>')}`);
+        ctx.out();
+        ctx.out(theme.dim('Torrents you add show up here when you run bittorrent-ts. More: bittorrent-ts --help'));
         return EXIT.ok;
       }
-      renderList(list, { theme: ctx.theme, width: width(ctx) }).forEach((line) => ctx.out(line));
-      ctx.out();
-      ctx.out(listTotals(list, ctx.theme));
-      if (!backend.live && list.some((t) => t.state === 'stopped')) ctx.out(notRunningNote(ctx));
+      printTable(ctx, list, backend.live);
+      ctx.out(theme.dim('Details: bittorrent-ts show <#> · Add: bittorrent-ts add <torrent> · More: bittorrent-ts --help'));
       return EXIT.ok;
     });
   },

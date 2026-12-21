@@ -11,6 +11,7 @@ import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
 import { ColorLevel, chooseColorLevel, createTheme, printable, Theme } from './theme';
 import { colorHelp, commandList, COMMANDS, EXIT, findCommand, runCommand, suggestCommand } from './commands';
+import { homeCommand } from './library-commands';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
 
@@ -24,7 +25,7 @@ export const USAGE = `Usage: bittorrent-ts <torrent-file>... [options]
 Download single-file or multi-file torrents, from .torrent files or
 magnet links (in quotes, since they contain &), several at once if you
 like. Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange,
-and peers that connect to you.
+and peers that connect to you. Run with nothing else to see your torrents.
 
 Commands, for torrents that keep going in the background:
 ${commandList()}
@@ -283,9 +284,14 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
   if (command) {
     return runCommand(command, rest, io);
   }
+  const bare = isBare(argv);
+  if (bare && io.stdout.isTTY) {
+    return runCommand(homeCommand, argv, io);
+  }
   let args: CliArgs;
   try {
-    args = parseCliArgs(argv);
+    // Outside a terminal, plain `bittorrent-ts` says what it needs, as it always has.
+    args = parseCliArgs(bare ? argv.filter((a) => a === '--no-color') : argv);
   } catch (err) {
     if (err instanceof UsageError) {
       const { error } = themeFor(io, io.stderr, !argv.includes('--no-color'));
@@ -405,6 +411,16 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
     process.off('exit', restoreCursor);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
+  }
+}
+
+/** No torrent and no download options: just `--home` or `--no-color`, if anything. */
+function isBare(argv: string[]): boolean {
+  try {
+    const { positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { home: { type: 'string' }, 'no-color': { type: 'boolean' } } });
+    return positionals.length === 0;
+  } catch {
+    return false; // download options: the usual path explains what's missing
   }
 }
 
