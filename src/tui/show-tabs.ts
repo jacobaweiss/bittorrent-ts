@@ -58,7 +58,7 @@ export function shortDuration(ms: number): string {
 }
 
 /** The selection marker, as in the list. */
-function marker(selected: boolean, theme: Theme): string {
+export function marker(selected: boolean, theme: Theme): string {
   return selected ? theme.heading(theme.download('❯')) : ' ';
 }
 
@@ -101,6 +101,17 @@ export function shortenPath(p: string, width: number): string {
     if (visibleWidth(name) + 2 <= width) return `…/${name}`;
   }
   return truncateMiddle(name, width);
+}
+
+/**
+ * A whole path in `width` columns, cut in the middle of its directories so
+ * that its name stays whole when it can: `/home/me/Do…ads/ubuntu.iso`.
+ */
+export function truncatePath(p: string, width: number): string {
+  if (visibleWidth(p) <= width) return p;
+  const name = p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1);
+  const room = width - visibleWidth(name);
+  return room >= 8 ? truncateMiddle(p.slice(0, p.length - name.length), room) + name : truncateMiddle(p, width);
 }
 
 interface Column<T> {

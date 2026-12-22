@@ -3,6 +3,7 @@ import { displayName, fraction, percentText, ratio, stateText } from '../list-vi
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
+import { pauseOrResume } from '../torrent-actions';
 import { isRunning, spread } from '../torrent-rows';
 import { Key } from './keys';
 import type { Area } from './list-view';
@@ -287,6 +288,7 @@ export class ShowView {
       this.tab === FILES ? [`s sort: ${FILE_SORTS[this.fileSort]?.label}`] : this.tab === PEERS ? [`s sort: ${PEER_SORTS[this.peerSort]?.label}`] : [];
     const move = this.selectable() ? '↑↓ select' : '↑↓ scroll';
     return [
+      ['tab next tab', '[ ] prev/next', move, ...sort, `p ${pauseOrResume(this.torrent)}`, 'd remove', 'c recheck', '? keys', 'esc back'],
       ['tab next tab', '[ ] prev/next', move, ...sort, 'c recheck', '? keys', 'esc back'],
       ['tab next tab', '[ ] prev/next', ...sort, '? keys', 'esc back'],
       ['tab next tab', '? keys', 'esc back'],

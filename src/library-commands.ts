@@ -2,19 +2,26 @@ import * as os from 'os';
 import * as path from 'path';
 import { ControlClient, NotRunningError } from './control';
 import { Command, CommandContext, COMMON_USAGE, CommandUsageError, confirm, EXIT } from './command-types';
-import { DaemonInfo, loadSettings, startDaemon } from './daemon';
+import { DaemonInfo, startDaemon } from './daemon';
 import { DaemonLog } from './daemon-log';
-import { validateFilePaths } from './file-layout';
-import { formatBytes } from './format';
 import { acquireLock, describeLookupError, findEntry, LibraryStore, Lock, QUEUE_MOVES, QueueMove } from './library';
-import { displayName, displayPath, listTotals, ordinal, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
-import { isMagnetLink, parseMagnetLink } from './magnet';
+import { displayName, listTotals, ordinal, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
 import { statePaths } from './paths';
-import { TorrentDetail, TorrentSummary } from './summary';
+import { TorrentSummary } from './summary';
 import { printable } from './theme';
-import { parseTorrentFile } from './torrent';
-import { AddRequest, DaemonSettings, DEFAULT_SETTINGS, RemoveResult, TorrentManager } from './torrent-manager';
-import { describeFileError, errorMessage } from './errors';
+import {
+  addTorrent,
+  Backend,
+  checkSource,
+  defaultOutputDir,
+  filesToDelete,
+  pauseTorrent,
+  remoteBackend,
+  removeTorrent,
+  resumeTorrent,
+} from './torrent-actions';
+import { DEFAULT_SETTINGS, TorrentManager } from './torrent-manager';
+import { errorMessage } from './errors';
 import { canShowDashboard, ensureDaemonFor, showDashboard } from './tui/dashboard-command';
 
 /** What the running daemon says about itself, or undefined if none is running. */
@@ -35,40 +42,7 @@ export async function daemonInfo(home: string): Promise<DaemonInfo | undefined> 
 
 // ---------------------------------------------------------------------------
 // Commands work the same with or without a daemon: through its socket while
-// it runs, and on the library file while it doesn't.
-
-interface Backend {
-  /** Whether the daemon is running: whether anything is downloading. */
-  readonly live: boolean;
-  list(): Promise<TorrentSummary[]>;
-  detail(infoHash: string): Promise<TorrentDetail>;
-  add(request: AddRequest): Promise<{ summary: TorrentSummary; existed: boolean }>;
-  pause(infoHash: string): Promise<TorrentSummary>;
-  resume(infoHash: string): Promise<TorrentSummary>;
-  forceStart(infoHash: string): Promise<TorrentSummary>;
-  move(infoHash: string, move: QueueMove): Promise<TorrentSummary>;
-  recheck(infoHash: string): Promise<TorrentSummary>;
-  files(infoHash: string): Promise<{ files: number; bytes: number; outputPath?: string }>;
-  remove(infoHash: string, deleteFiles: boolean): Promise<RemoveResult>;
-  close(): Promise<void>;
-}
-
-function remoteBackend(client: ControlClient): Backend {
-  return {
-    live: true,
-    list: () => client.call('list'),
-    detail: (infoHash) => client.call('get', { id: infoHash }),
-    add: (request) => client.call('add', { ...request }, 30_000),
-    pause: (infoHash) => client.call('pause', { id: infoHash }, 30_000),
-    resume: (infoHash) => client.call('resume', { id: infoHash }),
-    forceStart: (infoHash) => client.call('forceStart', { id: infoHash }),
-    move: (infoHash, move) => client.call('queue', { id: infoHash, move }),
-    recheck: (infoHash) => client.call('recheck', { id: infoHash }, 30_000),
-    files: (infoHash) => client.call('files', { id: infoHash }),
-    remove: (infoHash, deleteFiles) => client.call('remove', { id: infoHash, deleteFiles }, 60_000),
-    close: async () => client.close(),
-  };
-}
+// it runs (`remoteBackend`), and on the library file while it doesn't.
 
 async function offlineBackend(ctx: CommandContext, lock: Lock | undefined): Promise<Backend> {
   const store = new LibraryStore(ctx.home);
@@ -213,28 +187,13 @@ ${COMMON_USAGE}
     if (ctx.positionals.length === 0) throw new CommandUsageError('Say what to add: a .torrent file or a magnet link');
     const out = ctx.values['out'];
     if (out === '') throw new CommandUsageError('--out must not be empty');
-    let outputDir: string;
-    if (typeof out === 'string') {
-      outputDir = path.resolve(cwd, out);
-    } else {
-      outputDir = (await loadSettings(ctx.home).catch(() => DEFAULT_SETTINGS)).downloadDir ?? cwd;
-    }
+    const outputDir = typeof out === 'string' ? path.resolve(cwd, out) : await defaultOutputDir(ctx.home, cwd);
     // Check every source first, so that a typo doesn't start the daemon.
     let failed = false;
     const sources: string[] = [];
     for (const source of ctx.positionals) {
       try {
-        if (isMagnetLink(source)) {
-          parseMagnetLink(source);
-          sources.push(source);
-        } else {
-          const file = path.resolve(cwd, source);
-          const torrent = await parseTorrentFile(file).catch((err: unknown) => {
-            throw new Error(`Could not load torrent file "${source}": ${describeFileError(err)}`);
-          });
-          if (torrent.isMultiFile) validateFilePaths(torrent.files);
-          sources.push(file);
-        }
+        sources.push(await checkSource(source, cwd));
       } catch (err) {
         failed = true;
         ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
@@ -248,15 +207,9 @@ ${COMMON_USAGE}
       let added = 0;
       for (const source of sources) {
         try {
-          const { summary, existed } = await backend.add({ source, outputDir, paused, seed: ctx.values['seed'] === true });
-          if (existed) {
-            ctx.out(`Already in the library: ${torrentLabel(summary, theme)}`);
-            continue;
-          }
-          added += 1;
-          const where = summary.outputPath !== undefined ? `saving to ${displayPath(summary.outputPath)}` : `saving into ${displayPath(summary.outputDir + path.sep)}`;
-          const queued = summary.state === 'queued' && summary.queue ? theme.dim(` (queued, ${ordinal(summary.queue.position)} in line)`) : '';
-          ctx.out(`${theme.good('Added')} ${torrentLabel(summary, theme)}${paused ? theme.dim(' (paused)') : queued}, ${where}`);
+          const { existed, message } = await addTorrent(backend, { source, outputDir, paused, seed: ctx.values['seed'] === true }, theme);
+          if (!existed) added += 1;
+          ctx.out(message);
         } catch (err) {
           failed = true;
           ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
@@ -433,16 +386,7 @@ ${COMMON_USAGE}
       const list = await backend.list();
       const chosen = targets(ctx, list);
       if (chosen.length === 0) ctx.out(noTorrentsYet(ctx));
-      for (const t of chosen) {
-        if (t.state === 'done') {
-          ctx.out(`${torrentLabel(t, ctx.theme)} is already done`);
-        } else if (t.desired === 'paused') {
-          ctx.out(`${torrentLabel(t, ctx.theme)} was already paused`);
-        } else {
-          await backend.pause(t.infoHash);
-          ctx.out(`${ctx.theme.warning('Paused')} ${torrentLabel(t, ctx.theme)}${t.state === 'seeding' ? ctx.theme.dim(' (no longer seeding)') : ''}`);
-        }
-      }
+      for (const t of chosen) ctx.out(await pauseTorrent(backend, t, ctx.theme));
       return EXIT.ok;
     });
   },
@@ -476,31 +420,7 @@ ${COMMON_USAGE}
       if (chosen.length === 0) ctx.out(noTorrentsYet(ctx));
       const toRun = chosen.filter((t) => t.state !== 'done');
       if (toRun.length > 0) backend = await ensureDaemon(ctx, backend);
-      for (const t of chosen) {
-        const running = t.desired === 'running' && t.state !== 'failed' && t.state !== 'stopped' && t.state !== 'queued';
-        if (t.state === 'done') {
-          ctx.out(`${torrentLabel(t, theme)} is already complete`);
-        } else if (force) {
-          if (t.forced) {
-            ctx.out(`${torrentLabel(t, theme)} was already forced to start`);
-            continue;
-          }
-          const after = await backend.forceStart(t.infoHash);
-          ctx.out(`${theme.good('Started')} ${torrentLabel(after, theme)}${theme.dim(", whatever the queue's limits, until you pause it")}`);
-        } else if (t.state === 'queued' && t.queue && backend.live) {
-          ctx.out(`${torrentLabel(t, theme)} is waiting in the queue, ${ordinal(t.queue.position)} in line (${queueSlots(t.queue)})`);
-          ctx.out(theme.dim(`To start it now anyway: bittorrent-ts resume --force ${t.number}`));
-        } else if (running && backend.live) {
-          ctx.out(`${torrentLabel(t, theme)} is already running`);
-        } else {
-          const after = await backend.resume(t.infoHash);
-          if (after.state === 'queued' && after.queue) {
-            ctx.out(`${theme.good('Resumed')} ${torrentLabel(after, theme)}; it waits in the queue, ${ordinal(after.queue.position)} in line (${queueSlots(after.queue)})`);
-          } else {
-            ctx.out(`${theme.good('Resumed')} ${torrentLabel(after, theme)}`);
-          }
-        }
-      }
+      for (const t of chosen) ctx.out(await resumeTorrent(backend, t, ctx.theme, { force }));
       return EXIT.ok;
     } finally {
       await backend.close();
@@ -535,25 +455,14 @@ ${COMMON_USAGE}
         }
         ctx.out(`This deletes ${chosen.length === 1 ? "this torrent's" : `these ${chosen.length} torrents'`} files from disk:`);
         for (const t of chosen) {
-          const files = await backend.files(t.infoHash);
-          const what = files.files === 0 ? theme.dim('nothing downloaded yet') : `${formatBytes(files.bytes)} in ${displayPath(files.outputPath ?? t.outputDir)}`;
-          ctx.out(`  ${torrentLabel(t, theme)}  ${what}`);
+          ctx.out(`  ${torrentLabel(t, theme)}  ${filesToDelete(t, await backend.files(t.infoHash), theme)}`);
         }
         if (!(await confirm(ctx, theme.warning(chosen.length === 1 ? 'Delete it?' : 'Delete them?')))) {
           ctx.out('Nothing removed.');
           return EXIT.ok;
         }
       }
-      for (const t of chosen) {
-        const result = await backend.remove(t.infoHash, deleteFiles);
-        if (result.deleted) {
-          const what = result.deleted.files === 0 ? 'there were no files to delete' : `deleted its files (${formatBytes(result.deleted.bytes)})`;
-          ctx.out(`${theme.warning('Removed')} ${torrentLabel(t, theme)}; ${what}`);
-        } else {
-          const kept = t.doneBytes > 0 && t.outputPath !== undefined ? `; its files are still in ${displayPath(t.outputPath)}` : '';
-          ctx.out(`${theme.warning('Removed')} ${torrentLabel(t, theme)}${kept}`);
-        }
-      }
+      for (const t of chosen) ctx.out(await removeTorrent(backend, t, deleteFiles, theme));
       return EXIT.ok;
     });
   },

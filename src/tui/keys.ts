@@ -5,7 +5,8 @@
  *
  * A key is either one printable character (`'q'`, `'G'`, `'日'`) or the name
  * of a key that prints nothing (`'up'`, `'enter'`, `'ctrl-c'`). Names are
- * longer than one character, so they never clash with typed text.
+ * longer than one character, so they never clash with typed text. Pasted
+ * text is one key too (see `pasted`), so that a newline in it isn't Enter.
  */
 export type Key = string;
 
@@ -38,8 +39,12 @@ const CONTROLS: Record<string, Key> = {
   '\t': 'tab',
   '\x7f': 'backspace',
   '\b': 'backspace',
+  '\x01': 'ctrl-a',
   '\x03': 'ctrl-c',
+  '\x05': 'ctrl-e',
+  '\x0b': 'ctrl-k',
   '\x15': 'ctrl-u',
+  '\x17': 'ctrl-w',
   '\x1b': 'escape',
 };
 
@@ -58,4 +63,49 @@ export function parseKeys(data: string): Key[] {
     }
   }
   return keys;
+}
+
+// Bracketed paste: the terminal wraps pasted text in these, once the screen asks for it.
+const PASTE_START = '\x1b[200~';
+const PASTE_END = '\x1b[201~';
+const PASTE = 'paste:';
+
+/** The text of a paste key, or undefined for any other key. */
+export function pasted(key: Key): string | undefined {
+  return key.startsWith(PASTE) ? key.slice(PASTE.length) : undefined;
+}
+
+/**
+ * `parseKeys` for a stream of input: a paste comes as one key however many
+ * chunks it arrives in (a pseudo-terminal passes about 1 KiB at a time).
+ */
+export class KeyReader {
+  private paste: string | undefined;
+
+  read(data: string): Key[] {
+    const keys: Key[] = [];
+    let rest = data;
+    while (rest !== '') {
+      if (this.paste !== undefined) {
+        // Look again a little before the new data: the end marker may have been split.
+        const from = Math.max(0, this.paste.length - PASTE_END.length);
+        const text = this.paste + rest;
+        const end = text.indexOf(PASTE_END, from);
+        if (end < 0) {
+          this.paste = text;
+          break;
+        }
+        keys.push(PASTE + text.slice(0, end));
+        this.paste = undefined;
+        rest = text.slice(end + PASTE_END.length);
+        continue;
+      }
+      const start = rest.indexOf(PASTE_START);
+      keys.push(...parseKeys(start < 0 ? rest : rest.slice(0, start)));
+      if (start < 0) break;
+      this.paste = '';
+      rest = rest.slice(start + PASTE_START.length);
+    }
+    return keys;
+  }
 }

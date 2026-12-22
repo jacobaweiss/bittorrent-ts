@@ -9,7 +9,8 @@ import { promisify } from 'util';
 import { main } from '../src/cli';
 import { daemonInfo } from '../src/library-commands';
 import { captureIO } from './helpers/io';
-import { makeTorrentFile, MockTracker, startMockTracker } from './helpers/swarm';
+import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
+import { makeTorrentFile, MockTracker, startMockTracker, TorrentFixture } from './helpers/swarm';
 
 const PIECE = 16384;
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -30,7 +31,7 @@ const open: Array<{ type(keys: string): void; exit: Promise<number> }> = [];
 
 afterEach(async () => {
   for (const term of open.splice(0)) {
-    term.type('q');
+    term.type('\x03\x03'); // closes a dialog, then the dashboard
     await term.exit;
   }
   await main(['daemon', 'stop', '--home', home], captureIO());
@@ -71,9 +72,11 @@ function fakeTerminal(columns = 100, rows = 30) {
     const start = Math.max(0, written.lastIndexOf('\x1b[?1049h'));
     for (const [, args, command, text] of written.slice(start).matchAll(/\x1b\[([0-9;?]*)([A-Za-z])|([^\x1b]+)/g)) {
       // The dashboard always writes a whole line from its first column, then clears what's left of it.
+      // Elsewhere, it only puts the cursor in a text field.
       if (command === 'H') {
-        row = Number((args as string).split(';')[0]) - 1;
-        grid[row] = '';
+        const [r, c = '1'] = (args as string).split(';');
+        row = Number(r) - 1;
+        if (c === '1') grid[row] = '';
       } else if (command === 'J') grid.fill('');
       else if (text !== undefined) grid[row] += text;
     }
@@ -297,4 +300,182 @@ const python = (() => {
     expect(killed.output.lastIndexOf('\x1b[?1049l')).toBeGreaterThan(killed.output.lastIndexOf('\x1b[?1049h'));
     expect(await daemonInfo(home)).toBeDefined();
   }, 40_000);
+});
+
+describe('acting on torrents (Story 43)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    await Promise.all(cleanups.splice(0).map((close) => close()));
+  });
+
+  /** A torrent of `pieces` pieces called `name`, and a peer that has it. */
+  async function seeded(name: string, pieces: number, options: MockPeerOptions = {}): Promise<{ fixture: TorrentFixture; payload: Buffer; peer: MockPeer; file: string }> {
+    const payload = crypto.randomBytes(PIECE * pieces);
+    const addresses: Array<{ ip: string; port: number }> = [];
+    const own = await startMockTracker(addresses); // with the peer, once it listens
+    const fixture = makeTorrentFile(payload, PIECE, own.announceUrl, name);
+    const peer = await MockPeer.start(fixture.torrent, { metadata: { info: fixture.info }, ...options });
+    addresses.push(peer.address);
+    cleanups.push(() => peer.close(), () => own.close());
+    const file = path.join(dir, `${name}.torrent`);
+    await fs.writeFile(file, fixture.file);
+    return { fixture, payload, peer, file };
+  }
+
+  const magnetOf = (s: { fixture: TorrentFixture; peer: MockPeer }, name: string) =>
+    `magnet:?xt=urn:btih:${s.fixture.torrent.infoHash.toString('hex')}&dn=${name}&x.pe=127.0.0.1:${s.peer.port}`;
+  const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+  const fits = (term: ReturnType<typeof fakeTerminal>, columns: number) => term.screen().every((line) => line.length <= columns);
+
+  it('adds magnet links from the dashboard: at once in metadata state, then downloading to the end', async () => {
+    const stuck = await seeded('stuck.bin', 2, { metadata: { info: Buffer.alloc(0), refuse: 'ignore' } });
+    const good = await seeded('good.bin', 4);
+    const out = path.join(dir, 'out');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const term = fakeTerminal();
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /Press a to add a torrent file or a magnet link\./);
+
+    term.type('a');
+    await until(term, /Add a torrent/);
+    term.type(paste(magnetOf(stuck, 'stuck.bin')));
+    term.type('\x1b[B\x15' + out); // the save folder: Ctrl+U, then another one
+    term.type('\r');
+    await until(term, /^ Added #1 stuck\.bin, saving into /);
+    expect(term.screen().join('\n')).not.toContain('Add a torrent');
+    await until(term, /stuck\.bin +Getting metadata/);
+
+    term.type('a');
+    await until(term, /Add a torrent/);
+    term.type(paste(magnetOf(good, 'good.bin')));
+    term.type('\x1b[B\x15' + out + '\r');
+    await until(term, /Added #2 good\.bin/);
+    await until(term, /good\.bin +Done/);
+    expect(await fs.readFile(path.join(out, 'good.bin'))).toEqual(good.payload);
+
+    // The same again: said in the dialog, which stays open.
+    term.type('a');
+    term.type(paste(magnetOf(good, 'good.bin')) + '\r');
+    await until(term, /Already in the library: #2 good\.bin/);
+    expect(term.screen().join('\n')).toContain('Add a torrent');
+    term.type('\x1b');
+    await waitFor(() => !term.screen().join('\n').includes('Add a torrent'), 5000, term.screen);
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 40_000);
+
+  it('pastes a 2 KiB magnet link into the add dialog without drawing wider than the terminal', async () => {
+    await addPaused('kept.bin');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const term = fakeTerminal(60, 20);
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /kept\.bin/);
+    term.type('a');
+    const long = `magnet:?xt=urn:btih:${'ab'.repeat(20)}&dn=long&tr=${encodeURIComponent('http://127.0.0.1:1/announce?k=')}`.padEnd(2048, 'x');
+    const data = paste(long);
+    term.type(data.slice(0, 1000)); // in pieces, as a pseudo-terminal passes it on
+    term.type(data.slice(1000));
+    await until(term, /xxxx/);
+    expect(fits(term, 60)).toBe(true);
+    expect(term.written()).toMatch(/\x1b\[\d+;\d+H\x1b\[\?25h$/); // the cursor in the field
+    term.type('\x1b');
+    await waitFor(() => !term.screen().join('\n').includes('Add a torrent'), 5000, term.screen);
+    expect(term.written()).toMatch(/\x1b\[\?25l[^]*$/);
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 30_000);
+
+  it('pauses with p, keeping the partial download, also after the daemon restarts', async () => {
+    const slow = await seeded('slow.bin', 40, { blockEveryMs: 100 });
+    expect(await main(['add', slow.file, '-o', dir, '--home', home], captureIO())).toBe(0);
+    const term = fakeTerminal();
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /slow\.bin +Downloading/);
+    await until(term, /slow\.bin +Downloading/);
+    await until(term, /\d+\.\d% +[1-9][\d.]* KiB \/ 640\.0 KiB/); // some of it
+    term.type('p');
+    await until(term, /^ Paused #1 slow\.bin$/);
+    await until(term, /slow\.bin +Paused/);
+    term.type('q');
+    expect(await exit).toBe(0);
+
+    expect(await main(['daemon', 'stop', '--home', home], captureIO())).toBe(0);
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const io = captureIO();
+    expect(await main(['list', '--json', '--home', home], io)).toBe(0);
+    const [t] = JSON.parse(io.out());
+    expect(t).toMatchObject({ state: 'paused', desired: 'paused' });
+    expect(t.doneBytes).toBeGreaterThan(0);
+    expect(await fs.stat(path.join(dir, 'slow.bin.part'))).toBeDefined();
+
+    // And p again resumes it.
+    const again = fakeTerminal();
+    const exit2 = openIn(again, ['dashboard', '--no-color']);
+    await until(again, /slow\.bin +Paused/);
+    again.type('p');
+    await until(again, /^ Resumed #1 slow\.bin$/);
+    again.type('q');
+    expect(await exit2).toBe(0);
+  }, 40_000);
+
+  it('removes with d: files kept by default, or only that torrent\'s files deleted after typing y', async () => {
+    const a = await seeded('a.bin', 2);
+    const b = await seeded('b.bin', 2);
+    expect(await main(['add', a.file, b.file, '-o', dir, '--home', home], captureIO())).toBe(0);
+    const neighbour = path.join(dir, 'neighbour.txt');
+    await fs.writeFile(neighbour, 'not a torrent');
+    const term = fakeTerminal();
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /a\.bin +Done/);
+    await until(term, /b\.bin +Done/);
+
+    term.type('d');
+    await until(term, /Remove "a\.bin"\?/);
+    await until(term, /Delete its files too: 32\.0 KiB/);
+    await until(term, / {4}in \/.*a\.bin/);
+    term.type('\r'); // keep the files
+    await until(term, /^ Removed #1 a\.bin; its files are still in /);
+    expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
+
+    await until(term, /❯ b\.bin/);
+    term.type('\x1b[3~'); // Delete
+    await until(term, /Remove "b\.bin"\?/);
+    term.type('\x1b[B\r');
+    await until(term, /Type y to delete them/);
+    term.type('n'); // back, nothing deleted
+    await until(term, /Remove "b\.bin"\?/);
+    expect(await fs.readFile(path.join(dir, 'b.bin'))).toEqual(b.payload);
+    term.type('\r');
+    await until(term, /Type y to delete them/);
+    term.type('y');
+    await until(term, /^ Removed #1 b\.bin; deleted its files \(32\.0 KiB\)$/); // #1 now that a.bin is gone
+    await expect(fs.access(path.join(dir, 'b.bin'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
+    expect(await fs.readFile(neighbour, 'utf8')).toBe('not a torrent');
+    await until(term, /No torrents yet\./);
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 40_000);
+
+  it('pauses and resumes everything with P and R, and says the queue keys need a newer daemon', async () => {
+    await addPaused('one.bin', 'two.bin');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const term = fakeTerminal(120, 30);
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /two\.bin/);
+    term.type('P');
+    await until(term, /^ Nothing to pause: every torrent is paused or done\.$/);
+    term.type('R');
+    await until(term, /^ Resumed 2 torrents\.$/);
+    await waitFor(() => !term.screen().some((line) => / Paused$/.test(line)), 10_000, term.screen);
+    term.type('P');
+    await until(term, /^ Paused 2 torrents\.$/);
+    for (const key of ['+', '-', 'F']) {
+      term.type(key);
+      // Story 45's queue, or this message where the daemon doesn't have it yet.
+      await until(term, /^ (The download queue isn't available in this version\.|Moved #1 one\.bin (up|down) the queue\.|Starting #1 one\.bin now.*)$/);
+    }
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 30_000);
 });

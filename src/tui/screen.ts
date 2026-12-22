@@ -1,5 +1,5 @@
 import type { KeyInput } from '../dashboard';
-import { Key, parseKeys } from './keys';
+import { Key, KeyReader } from './keys';
 
 /** The part of a terminal's output that a full-screen view needs. */
 export interface TerminalOutput {
@@ -13,22 +13,26 @@ export interface TerminalOutput {
 /** Drawing again for new data waits at least this long after the last drawing, against flicker over SSH. */
 export const MIN_REDRAW_MS = 250;
 
-const ENTER = '\x1b[?1049h\x1b[?25l\x1b[2J'; // alternate screen, cursor hidden, cleared
-const LEAVE = '\x1b[?25h\x1b[?1049l'; // cursor shown, main screen back as it was
+const ENTER = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?2004h'; // alternate screen, cursor hidden, cleared, pastes marked
+const LEAVE = '\x1b[?2004l\x1b[?25h\x1b[?1049l'; // pastes as typed, cursor shown, main screen back as it was
+const HIDE_CURSOR = '\x1b[?25l';
+const SHOW_CURSOR = '\x1b[?25h';
 
 export interface ScreenOptions {
   input: KeyInput;
   output: TerminalOutput;
   /** The lines to show, at most `height` of them and none wider than `width`. */
   render(size: { width: number; height: number }): string[];
+  /** Where to show the cursor after drawing, from 0, as in a text field; hidden when undefined. */
+  cursor?(): { row: number; col: number } | undefined;
   onKey(key: Key): void;
   minRedrawMs?: number;
 }
 
 /**
  * The whole terminal, for as long as it's open: the alternate screen, with
- * the cursor hidden and the input in raw mode. Only the lines that changed
- * since the last drawing are written. `close()` gives the terminal back as it
+ * the cursor hidden (unless a text field wants it) and the input in raw
+ * mode. Only the lines that changed since the last drawing are written. `close()` gives the terminal back as it
  * was; `restoreOnExit` makes sure that happens however the process ends.
  */
 export class Screen {
@@ -36,8 +40,10 @@ export class Screen {
   private lastDraw = 0;
   private timer: NodeJS.Timeout | undefined;
   private closed = false;
+  private cursorShown = false;
+  private readonly keys = new KeyReader();
   private readonly onData = (data: string | Buffer): void => {
-    for (const key of parseKeys(data.toString())) {
+    for (const key of this.keys.read(data.toString())) {
       if (this.closed) return;
       this.options.onKey(key);
     }
@@ -90,6 +96,17 @@ export class Screen {
       if (line !== this.drawn[i]) out += `\x1b[${i + 1};1H${line}\x1b[0m\x1b[K`;
     }
     this.drawn = lines;
+    const cursor = this.options.cursor?.();
+    if (cursor) {
+      // Hidden while the lines are written, so that it doesn't flicker across the screen.
+      const at = `\x1b[${cursor.row + 1};${cursor.col + 1}H`;
+      out = out === '' ? at : `${this.cursorShown ? HIDE_CURSOR : ''}${out}${at}`;
+      out += SHOW_CURSOR;
+      this.cursorShown = true;
+    } else if (this.cursorShown) {
+      out = HIDE_CURSOR + out;
+      this.cursorShown = false;
+    }
     if (out !== '') this.options.output.write(out);
   }
 

@@ -94,7 +94,7 @@ describe('Screen', () => {
 
   it('takes over the terminal, writes only the lines that changed, and gives the terminal back', () => {
     const { input, output, screen, keys, setFrame, written, clear } = setup();
-    expect(written()).toBe('\x1b[?1049h\x1b[?25l\x1b[2J');
+    expect(written()).toBe('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?2004h'); // and pastes marked (Story 43)
     expect(input.setRawMode).toHaveBeenCalledWith(true);
     expect(screen.size).toEqual({ width: 19, height: 4 });
     screen.drawNow();
@@ -229,7 +229,9 @@ describe('dashboard frames', () => {
     expect(lines[5]).toMatch(/↑ .* 5\.0% {2}50 B +0 B\/s {2}ratio 0\.05$/);
     expect(lines[7]).toMatch(/^ ● torrent-2\.iso +Paused$/);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
-    expect(lines[23]).toBe(' ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit');
+    expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  tab filter  s sort: added  / find  ? keys  q quit');
+    expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  p pause  a add  d remove  tab filter  / find  ? keys  q quit');
+    expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit');
     dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
     expect(dash.render(100, 24, NOW)[0]).toMatch(/^ debian\.iso +Downloading $/);
   });
@@ -260,11 +262,24 @@ describe('dashboard frames', () => {
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     dash.torrents([summary(1)]);
     dash.handleKey('?');
-    const lines = dash.render(80, 16, NOW);
-    expect(lines.join('\n')).toContain('q  Esc  Ctrl+C');
+    let lines = dash.render(80, 30, NOW);
+    expect(lines.join('\n')).toMatch(/q {2}Esc {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Move it up or down the download queue/);
     expect(lines.at(-1)).toBe(' Press any key to go back');
     dash.handleKey('j');
-    expect(dash.render(80, 16, NOW).join('\n')).not.toContain('Ctrl+C');
+    expect(dash.render(80, 30, NOW).join('\n')).not.toContain('Ctrl+C');
+
+    // Too many for the screen: ↑↓ scroll to the rest, any other key goes back.
+    dash.handleKey('?');
+    lines = dash.render(80, 16, NOW);
+    expect(lines).toHaveLength(16);
+    expect(lines.join('\n')).toContain('q  Esc  Ctrl+C');
+    expect(lines[13]).toMatch(/^ {3}↓ \d+ more$/);
+    expect(lines.at(-1)).toBe(' ↑↓ scroll · any other key to go back');
+    dash.handleKey('pagedown');
+    lines = dash.render(80, 16, NOW);
+    expect(lines.join('\n')).toMatch(/F +Start it now[\s\S]*\(end\)/);
+    dash.handleKey('x');
+    expect(dash.render(80, 16, NOW).join('\n')).not.toContain('Start it now');
   });
 
   it('never draws a line wider than the terminal, or more lines than it has, whatever the names', () => {

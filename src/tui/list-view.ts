@@ -2,6 +2,7 @@ import { displayName, fraction } from '../list-view';
 import { TorrentSummary } from '../summary';
 import { truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
+import { pauseOrResume } from '../torrent-actions';
 import { renderCompact, renderFull, spread } from '../torrent-rows';
 import { Key } from './keys';
 import { UiState } from './ui-state';
@@ -270,7 +271,16 @@ export class ListView {
   keys(): string[][] {
     if (this.searching) return [['type a name', 'enter done', 'esc clear']];
     const full = ['↑↓ select', 'tab filter', `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'];
-    return [full, ['↑↓ select', 'tab filter', '/ find', '? keys', 'q quit'], ['? keys', 'q quit']];
+    const selected = this.selected();
+    const act = selected ? ['enter open', `p ${pauseOrResume(selected)}`, 'a add', 'd remove'] : ['a add'];
+    return [
+      ['↑↓ select', ...act, 'tab filter', `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...act, 'tab filter', '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...act.slice(1), 'tab filter', '/ find', '? keys', 'q quit'],
+      full,
+      ['↑↓ select', 'tab filter', '/ find', '? keys', 'q quit'],
+      ['? keys', 'q quit'],
+    ];
   }
 
   /** The tabs line and the table, in at most `area.height` lines. */
@@ -326,7 +336,9 @@ export class ListView {
         '',
         `  ${theme.heading('No torrents yet.')}`,
         '',
-        '  Add one from the shell, and it shows up here at once:',
+        `  Press ${theme.download('a')} to add a torrent file or a magnet link.`,
+        '',
+        '  Or add one from the shell, and it shows up here at once:',
         `    ${theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`,
       ];
     }

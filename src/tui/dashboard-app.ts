@@ -10,9 +10,12 @@ import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
 import { statusCounts, totalSpeeds } from '../torrent-rows';
+import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
+import { CursorAt, Dialog, overlay } from './dialog';
 import { Key } from './keys';
 import { LIST_HELP, ListView } from './list-view';
+import { openFolder } from './open-folder';
 import { ProcessLike, restoreOnExit, Screen, TerminalOutput } from './screen';
 import { PEER_FLAGS } from './show-tabs';
 import { MIN_SHOW_SIZE, SHOW_HELP, SHOW_TABS, ShowView, tooSmall } from './show-view';
@@ -108,6 +111,10 @@ export interface DashboardOptions {
   onCrash?(err: unknown): void;
   retryMs?: number;
   minRedrawMs?: number;
+  /** Where paths typed into the add dialog start. Default: the current directory. */
+  cwd?: string;
+  /** Shows a folder in the file manager (`O`); false without a display. Default: `openFolder`. */
+  openFolder?(dir: string, onError: (err: Error) => void): boolean;
 }
 
 export interface DashboardResult {
@@ -142,8 +149,16 @@ export class DashboardApp implements FeedEvents {
   private disconnectReason: string | undefined;
   private lastWarning: LogLine | undefined;
   /** The result of the last action, shown for a few seconds. */
-  private message: { text: string; until: number } | undefined;
+  private message: { text: Message; until: number } | undefined;
   private showHelp = false;
+  /** The first line of the `?` overlay shown, when it doesn't fit. */
+  private helpScroll = 0;
+  private helpOverflows = false;
+  /** The open dialog, which gets every key. */
+  private dialog: Dialog | undefined;
+  /** Where the dialog wants the cursor, from the last drawing. */
+  private cursorAt: CursorAt | undefined;
+  private readonly actions: Actions;
   private screen: Screen | undefined;
   private quit: ((result: DashboardResult) => void) | undefined;
   /** The show view of one torrent, while it's open. */
@@ -159,6 +174,26 @@ export class DashboardApp implements FeedEvents {
     showTab?: string,
   ) {
     this.showTab = Math.max(0, SHOW_TABS.findIndex((name) => name === showTab));
+    this.actions = new Actions({
+      home: options.home,
+      theme: options.theme,
+      cwd: options.cwd ?? process.cwd(),
+      torrents: () => this.torrentList,
+      say: (message) => this.say(message),
+      openDialog: (dialog) => {
+        this.dialog = dialog;
+      },
+      forget: (infoHash) => {
+        if (this.show?.infoHash === infoHash) this.closeShow();
+      },
+      openFolder: options.openFolder ?? openFolder,
+      update: () => this.screen?.update(),
+    });
+  }
+
+  /** The open dialog, if any. */
+  get openDialog(): Dialog | undefined {
+    return this.dialog;
   }
 
   /** What to remember for next time. */
@@ -178,6 +213,7 @@ export class DashboardApp implements FeedEvents {
       input: options.input,
       output: options.output,
       render: (size) => this.render(size.width, size.height),
+      cursor: () => this.cursorAt,
       onKey: (key) => this.handleKey(key),
       ...(options.minRedrawMs !== undefined && { minRedrawMs: options.minRedrawMs }),
     });
@@ -263,15 +299,27 @@ export class DashboardApp implements FeedEvents {
   }
 
   handleKey(key: Key): void {
+    if (this.dialog) {
+      this.dialog.handleKey(key);
+      if (this.dialog.closed) this.dialog = undefined;
+      return;
+    }
     if (this.showHelp) {
+      const scroll = HELP_SCROLL[key];
+      if (scroll !== undefined && this.helpOverflows) {
+        this.helpScroll = Math.max(0, this.helpScroll + scroll);
+        return;
+      }
       this.showHelp = false;
       if (key === 'ctrl-c') this.leave();
       return;
     }
     if (key === '?' && !this.list.editing) {
       this.showHelp = true;
+      this.helpScroll = 0;
       return;
     }
+    if (!this.list.editing && this.actions.handleKey(key, this.show ? this.show.torrent : this.list.selected())) return;
     if (this.show) {
       this.handleShowKey(this.show, key);
       return;
@@ -356,18 +404,30 @@ export class DashboardApp implements FeedEvents {
   }
 
   /** Shows `text` in the status line for 5 seconds. */
-  private say(text: string): void {
+  private say(text: Message): void {
     this.message = { text, until: Date.now() + 5000 };
   }
 
   /** One frame: at most `height` lines, none wider than `width`. */
   render(width: number, height: number, now = Date.now()): string[] {
+    if (this.dialog?.closed) this.dialog = undefined; // closed by itself, once its work was done
+    const lines = this.renderScreen(width, height, now);
+    if (!this.dialog) {
+      this.cursorAt = undefined;
+      return lines;
+    }
+    const frame = overlay(lines, this.dialog, width, height, this.options.theme);
+    this.cursorAt = frame.cursor;
+    return frame.lines;
+  }
+
+  /** The frame under any dialog. */
+  private renderScreen(width: number, height: number, now: number): string[] {
     const { theme } = this.options;
     if (this.show && !this.showHelp && (width < MIN_SHOW_SIZE.width || height < MIN_SHOW_SIZE.height)) {
       return tooSmall(width, height, theme);
     }
     const status = this.statusLine(width, now);
-    const keys = this.keyBar(width);
     let lines: string[];
     if (this.showHelp) {
       lines = [this.header(width, now), ...this.helpLines(Math.max(0, height - 3))];
@@ -376,6 +436,7 @@ export class DashboardApp implements FeedEvents {
     } else {
       lines = [this.header(width, now), ...this.list.render({ width, height: Math.max(0, height - 3), theme, now })];
     }
+    const keys = this.keyBar(width); // after the `?` overlay, which says whether it scrolls
     lines = lines.slice(0, Math.max(0, height - 2));
     if (!this.isConnected && this.info) {
       // The last frame, dimmed, until the daemon is back.
@@ -413,7 +474,10 @@ export class DashboardApp implements FeedEvents {
       const why = this.disconnectReason !== undefined ? ` ${printable(this.disconnectReason)}` : '';
       return ` ${theme.warning(this.info ? 'Disconnected — reconnecting…' : 'Connecting…')}${theme.dim(why)}`;
     }
-    if (this.message && this.message.until > now) return ` ${this.message.text}`;
+    if (this.message && this.message.until > now) {
+      const { text } = this.message;
+      return ` ${typeof text === 'string' ? text : text(width - 1)}`;
+    }
     const about = this.show?.statusText(theme, width);
     if (about !== undefined) return about;
     const selected = this.show ? undefined : this.list.selected();
@@ -433,30 +497,36 @@ export class DashboardApp implements FeedEvents {
   /** As many of the keys as fit on one line. */
   private keyBar(width: number): string {
     const { theme } = this.options;
-    if (this.showHelp) return theme.dim(' Press any key to go back');
+    if (this.showHelp) return theme.dim(this.helpOverflows ? ' ↑↓ scroll · any other key to go back' : ' Press any key to go back');
     const sets = (this.show ? this.show.keys() : this.list.keys()).map((set) => ` ${set.join('  ')}`);
     return theme.dim(sets.find((s) => visibleWidth(s) <= width) ?? (sets.at(-1) as string));
   }
 
+  /** Every key, in `height` lines: scrolled with ↑↓ when they don't fit. */
   private helpLines(height: number): string[] {
     const { theme } = this.options;
-    const help = this.show ? [...SHOW_HELP, ...PEER_FLAGS] : LIST_HELP;
+    const help = this.show ? [...SHOW_HELP, ...ACTION_HELP, ...PEER_FLAGS] : [...LIST_HELP, ...ACTION_HELP];
     const keyWidth = Math.max(...help.map(([key]) => visibleWidth(key)));
     const entry = ([key, what]: readonly [string, string]): string => `   ${theme.download(padEnd(key, keyWidth))}  ${what}`;
-    const lines = this.show
-      ? ['', ` ${theme.heading('Keys')}`, '', ...SHOW_HELP.map(entry), '', ` ${theme.heading('Peer flags')}`, '', ...PEER_FLAGS.map(entry)]
-      : [
-          '',
-          ` ${theme.heading('Keys')}`,
-          '',
-          ...LIST_HELP.map(entry),
-          '',
-          theme.dim('   The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop'),
-        ];
-    // Without the blank lines when that's what it takes to show every key.
-    return lines.length <= height ? lines : lines.filter((line) => line !== '');
+    const section = (title: string, entries: ReadonlyArray<readonly [string, string]>): string[] => ['', ` ${theme.heading(title)}`, '', ...entries.map(entry)];
+    const keys = section('Keys', this.show ? SHOW_HELP : LIST_HELP);
+    const actions = section(this.show ? 'Act on this torrent' : 'Act on the selected torrent', ACTION_HELP);
+    let lines = this.show
+      ? [...keys, ...actions, ...section('Peer flags', PEER_FLAGS)]
+      : [...keys, ...actions, '', theme.dim('   The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop')];
+    // Without the blank lines when that's what it takes to show every key, and scrolled if even that isn't enough.
+    if (lines.length > height) lines = lines.filter((line) => line !== '');
+    this.helpOverflows = lines.length > height;
+    if (!this.helpOverflows) return lines;
+    const room = Math.max(1, height - 1);
+    this.helpScroll = Math.min(this.helpScroll, lines.length - room);
+    const below = lines.length - room - this.helpScroll;
+    return [...lines.slice(this.helpScroll, this.helpScroll + room), theme.dim(below > 0 ? `   ↓ ${below} more` : '   (end)')];
   }
 }
+
+/** How the keys that scroll the `?` overlay move it, when it doesn't fit. */
+const HELP_SCROLL: Record<string, number> = { up: -1, k: -1, down: 1, j: 1, pageup: -10, pagedown: 10 };
 
 function reportCrash(err: unknown): void {
   const detail = err instanceof Error && err.stack !== undefined ? err.stack : errorMessage(err);

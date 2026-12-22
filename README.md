@@ -186,7 +186,7 @@ In a terminal, the client shows a live dashboard of every torrent, redrawn twice
 | `v` | Change how much is logged above the dashboard: nothing, details with failed peers summed up (like `-v`), or everything (like `-vv`). |
 | `q` or `Ctrl+C` | Stop everything, as Ctrl+C does without the dashboard. |
 
-Keys are read only when the input is a terminal.
+Keys are read only when the input is a terminal. Pausing and adding torrents (`p`, `a`) are only in [`bittorrent-ts dashboard`](#the-dashboard), for torrents in your library: this dashboard runs just the torrents you gave it.
 
 When the torrents don't fit, each gets a single line with the same numbers, and the ones that still don't fit are counted at the bottom. The dashboard follows the terminal's size when you resize it. When the client exits, the final state stays on screen.
 
@@ -393,7 +393,7 @@ If a finished torrent's files are gone altogether, it shows as `Files missing`, 
    ↑ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 125.0%  7.0 GiB                  3.6 MiB/s  ratio 1.25
 
  12:03 warning: debian-13.8.0-amd64-netinst.iso: Piece 812 failed its SHA-1 check
- ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit
+ ↑↓ select  enter open  p pause  a add  d remove  tab filter  s sort: added  / find  ? keys  q quit
 ```
 
 At the top: total speeds, how many torrents are in each state, how long the daemon has been running, and its port and DHT setting. Under it, tabs that show only some of the torrents. Each torrent gets three lines while they fit, otherwise one line each, scrolled to keep the selected one in view. The line above the keys shows the selected torrent's error if it failed, otherwise the daemon's last warning.
@@ -405,8 +405,42 @@ At the top: total speeds, how many torrents are in each state, how long the daem
 | `s` | Sort by when they were added, name, progress, download speed, upload speed, ratio, or time left. `S` reverses. |
 | `/` | Find torrents by name as you type. `Enter` keeps the search, `Esc` clears it. |
 | `Enter` (or `l`) | Open the selected torrent: see [one torrent](#one-torrent) below. |
-| `?` | List every key. |
+| `?` | List every key. `↑` `↓` scroll the list when it doesn't fit. |
 | `q`, `Esc` or `Ctrl+C` | Leave the dashboard. |
+
+These act on the selected torrent, and work the same in the [torrent view](#one-torrent):
+
+| Key | Action |
+|---|---|
+| `p` | Pause it, or resume it if it's paused or failed. What it has downloaded is kept, and it stays paused after a restart. |
+| `P` / `R` | Pause every torrent / resume every torrent. |
+| `a` | Add a torrent: see below. |
+| `d` (or `Delete`) | Remove it from the library: see below. |
+| `o` | Show where it's saved. `O` opens that folder in Finder, Explorer, or your desktop's file manager (`xdg-open`), when there's a display to show it on; over SSH it just shows the path. |
+| `+` / `-` | Move it up / down the download queue. A daemon without a queue says so. |
+| `F` | Start it now, whatever the queue. |
+
+What happened shows on the line above the keys for a few seconds: `Paused #1 ubuntu.iso`, or what went wrong. The list itself changes when the daemon says so, a moment later.
+
+**Adding.** `a` opens a dialog with three fields; `↑` `↓` move between them, `Enter` adds, and `Esc` cancels:
+
+```
+┌─ Add a torrent ────────────────────────────────────────────────────┐
+│ Torrent file or magnet link                                        │
+│ ❯  ~/Downloads/debian-13.8.0-amd64-netinst.iso.torrent             │
+│                                                                    │
+│ Save in                                                            │
+│    ~/Downloads                                                     │
+│                                                                    │
+│   [ ] Keep seeding when it's done                                  │
+│                                                                    │
+│ enter add · tab complete · ↑↓ move · esc cancel                    │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+Type the path of a `.torrent` file, or paste a magnet link: a long link scrolls sideways in the field. `Tab` completes paths as a shell does (folders and `.torrent` files), and `~` means your home folder. A file dragged into the terminal works too, quoted or with its spaces escaped. Relative paths start where you opened the dashboard. The save folder starts as `downloadDir` from `config.json`, or that same folder; `Space` turns seeding on or off. In the text fields, `←` `→`, `Home` `End` (or `Ctrl+A` `Ctrl+E`) move, `Backspace` and `Delete` delete, `Ctrl+W` deletes a word, `Ctrl+U` everything before the cursor and `Ctrl+K` everything after it. A mistake (no such file, not a torrent, already in the library) shows in the dialog, which stays open so that you can fix it.
+
+**Removing.** `d` asks first, with removing and keeping the files already chosen: `Enter` does that. Choose "Delete its files too", which shows how much it would delete and where, and you're asked once more: type `y` to delete them, any other key to go back. Only the files that torrent downloaded are deleted, as with `bittorrent-ts remove --delete-files`.
 
 Leaving the dashboard never stops anything: the daemon goes on downloading and seeding, and the dashboard says so as it closes. Stop it with `bittorrent-ts daemon stop`. If the daemon stops while the dashboard is open, the dashboard keeps showing the last state, dimmed, with `Disconnected — reconnecting…`, and comes back by itself when the daemon does.
 
@@ -443,6 +477,7 @@ A paused or finished torrent has no peers, and its trackers aren't asked. How mu
 | `↑` `↓` (or `k` `j`), `PgUp` `PgDn`, `g` `G` | Select a file or a peer, or scroll. |
 | `s` | Sort the files (by name, size or progress) or the peers (by download or upload speed, progress, address or client). |
 | `c` | Check every piece on disk again. |
+| `p` `P` `R` `a` `d` `o` `O` `+` `-` `F` | As in the list, for this torrent. Removing it goes back to the list. |
 | `?` | List every key, and what the peer flags mean. |
 | `Esc`, `q`, `h` or `Backspace` | Back to the list, with the same torrent selected. |
 
