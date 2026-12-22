@@ -2,6 +2,9 @@
 
 A BitTorrent client for the terminal, written in TypeScript for Node.js. It downloads and seeds single-file and multi-file torrents, from `.torrent` files or magnet links. You can run a download in the foreground, or hand torrents to a background daemon and watch them in a full-screen dashboard.
 
+<img width="1188" height="985" alt="torrent-details" src="https://github.com/user-attachments/assets/44c226b1-4161-40f3-b658-c260583745d5" />
+
+
 Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange, and incoming connections. The only runtime dependency is [Chalk](https://github.com/chalk/chalk), for colors.
 
 - [Install](#install)
