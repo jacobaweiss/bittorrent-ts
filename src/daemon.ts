@@ -7,8 +7,9 @@ import { DaemonLog, DaemonVerbosity } from './daemon-log';
 import { parseHostPort } from './dht';
 import { acquireLock, LibraryStore, Lock, QUEUE_MOVES, QueueMove } from './library';
 import { ensureStateHome, statePaths } from './paths';
+import { PeerNetwork, PeerNetworkOptions } from './peer-network';
 import { TorrentState } from './summary';
-import { DaemonSettings, DEFAULT_MAX_DOWNLOADS, DEFAULT_MAX_SEEDS, DEFAULT_SETTINGS, ManagerOptions, TorrentManager } from './torrent-manager';
+import { DaemonSettings, DEFAULT_MAX_DOWNLOADS, DEFAULT_MAX_SEEDS, DEFAULT_SETTINGS, ManagerOptions, networkOptions, TorrentManager } from './torrent-manager';
 import { errorMessage } from './errors';
 
 /** Set in the environment of a daemon started in the background, whose output goes to the log. */
@@ -98,6 +99,10 @@ export interface DaemonInfo {
   home: string;
   log: string;
   settings: DaemonSettings;
+  /** The port every torrent accepts peers on; missing if none could be opened. */
+  port?: number;
+  /** The port the router forwards to it, if it's another. */
+  externalPort?: number;
   counts: Partial<Record<TorrentState, number>>;
 }
 
@@ -110,6 +115,8 @@ export interface DaemonOptions {
   print?: (line: string) => void;
   /** For tests. */
   manager?: Partial<ManagerOptions>;
+  /** For tests: how the shared port is opened, over the settings (a host, a mock router). */
+  network?: Partial<PeerNetworkOptions>;
   /** Handle SIGINT/SIGTERM. Default true. */
   handleSignals?: boolean;
   /** How often to look for changes to `config.json`; default `CONFIG_POLL_MS`. */
@@ -191,6 +198,7 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
   const paths = statePaths(home);
   const lock = await takeDaemonLock(home);
   let server: ControlServer | undefined;
+  let network: PeerNetwork | undefined;
   let stopWatching = (): void => undefined;
   try {
     let fileSettings = await loadSettings(home);
@@ -198,13 +206,16 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     const log = new DaemonLog(paths.log, options.verbosity ?? 0);
     const store = new LibraryStore(home);
     const { library, warnings } = await store.load();
-    const manager = new TorrentManager({ store, library, settings, log, ...options.manager });
-    const startedAt = new Date();
     if (options.print) {
       const print = options.print;
       log.subscribe((line) => print(`${line.time.slice(11, 19)} ${line.level === 'warning' ? 'warning: ' : ''}${line.torrent !== undefined ? `[${line.torrent}] ` : ''}${line.message}`));
     }
     warnings.forEach((w) => log.write('warning', w));
+    // One port, one router mapping and one DHT node for every torrent, for as long as the daemon runs.
+    const peers = await PeerNetwork.open({ ...networkOptions(settings), log: (message, level) => log.write(level, message), ...options.network });
+    network = peers;
+    const manager = new TorrentManager({ store, library, settings, log, network: peers, ...options.manager });
+    const startedAt = new Date();
 
     let resolveStopped: () => void = () => undefined;
     const stopped = new Promise<void>((resolve) => (resolveStopped = resolve));
@@ -212,14 +223,24 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     const info = (): DaemonInfo => {
       const counts: Partial<Record<TorrentState, number>> = {};
       for (const t of manager.list()) counts[t.state] = (counts[t.state] ?? 0) + 1;
-      return { pid: process.pid, startedAt: startedAt.toISOString(), home, log: paths.log, settings: manager.settings, counts };
+      const { externalPort } = peers;
+      return {
+        pid: process.pid,
+        startedAt: startedAt.toISOString(),
+        home,
+        log: paths.log,
+        settings: manager.settings,
+        ...(peers.listener !== undefined && { port: peers.listener.port }),
+        ...(externalPort !== undefined && { externalPort }),
+        counts,
+      };
     };
     const shutdown = (): Promise<void> =>
       (shuttingDown ??= (async () => {
         log.write('info', 'Stopping');
         stopWatching();
         await manager.stop();
-        await server?.close();
+        await Promise.all([peers.close(), server?.close()]);
         log.write('info', 'Stopped');
         await lock.release();
         process.off('exit', lock.releaseSync);
@@ -302,7 +323,7 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     return { info, manager, log, stopped, shutdown };
   } catch (err) {
     stopWatching();
-    await server?.close();
+    await Promise.all([network?.close(), server?.close()]);
     await lock.release();
     throw err;
   }

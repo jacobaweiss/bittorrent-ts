@@ -14,6 +14,7 @@ import { colorHelp, commandList, COMMANDS, EXIT, findCommand, runCommand, sugges
 import { CommandUsageError, parsePeerTimeout, parsePort, parseUploadLimit } from './command-types';
 import { homeCommand } from './library-commands';
 import { pathKey } from './paths';
+import { PeerNetwork } from './peer-network';
 import { describeSettings as describeDaemonSettings } from './torrent-manager';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
@@ -46,7 +47,7 @@ Options:
   -p, --port <number>  Port to accept peers on and report to trackers
                        (default: ${DEFAULT_PORT}). If it's taken, the next free one
                        of the 10 after it is used. 0 picks any free port.
-                       With several torrents, each uses the next port.
+                       Every torrent shares this one port.
   --no-dht             Don't look for peers in the DHT. UDP trackers are still
                        used; see --no-udp.
   --no-udp             Send no UDP traffic: no DHT, no UDP trackers, and no
@@ -345,7 +346,17 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
   /** Where each torrent is saved, so that no two torrents use the same place. */
   const claimed = new Map<string, TorrentSession>();
 
-  const run = async (session: TorrentSession, index: number): Promise<void> => {
+  // One port, router mapping and DHT node for every torrent on the command line.
+  const network = await PeerNetwork.open({
+    port: args.port,
+    listen: true,
+    udp: args.udp,
+    mapPort: args.mapPort,
+    dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
+    log: (message, level) => output.networkLog(level, message),
+  });
+
+  const run = async (session: TorrentSession): Promise<void> => {
     const onEvent = (event: ClientEvent): void => {
       if (event.type === 'metadata') {
         const key = pathKey(event.outputPath);
@@ -360,15 +371,11 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
     try {
       const start = isMagnetLink(session.source) ? downloadFromMagnetLink : downloadFromTorrentFile;
       const result = await start(session.source, {
-        // Each torrent listens on its own port.
-        port: args.port === 0 || args.port + index > 65535 ? 0 : args.port + index,
-        listen: true,
+        network,
         udp: args.udp,
-        mapPort: args.mapPort,
         keepPartial: args.keep,
         seed: args.seed,
         ...(uploadLimit !== undefined && { uploadLimit }),
-        dht: args.dht && (args.dhtBootstrap ? { bootstrap: args.dhtBootstrap } : true),
         signal: session.controller.signal,
         ...(args.peerTimeout !== undefined && { peerTimeoutMs: args.peerTimeout * 1000 }),
         onEvent,
@@ -391,6 +398,7 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
     }
     return 0; // done, or stopped one by one from the dashboard
   } finally {
+    await network.close();
     output.close();
     process.off('exit', restoreCursor);
     process.off('SIGINT', onSignal);

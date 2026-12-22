@@ -512,22 +512,27 @@ describe('end-to-end', () => {
       const seed = await MockPeer.start(torrent, { latencyMs: 5 });
       cleanups.push(() => seed.close());
       addresses.push(seed.address);
-      return { torrentPath, payload, tracker };
+      return { torrentPath, payload, tracker, seed, torrent, addresses };
     }
 
-    it('downloads them at once, into the --out directory, each on its own port', async () => {
+    it('downloads them at once, into the --out directory, all on the one --port', async () => {
       const first = await setupSwarm([{ latencyMs: 5 }]);
       const second = await another('second.bin');
+      second.addresses.splice(0); // its seed can only connect to us
       const port = await freePort();
       const io = captureIO();
-      const code = await runInProcess(['--no-dht', first.torrentPath, second.torrentPath, '-o', path.join(dir, 'all'), '-p', String(port)], io);
+      const running = runInProcess(['--no-dht', first.torrentPath, second.torrentPath, '-o', path.join(dir, 'all'), '-p', String(port)], io);
+      await waitFor(() => second.tracker.requests.length > 0);
+      void second.seed.dial(port, second.torrent);
+      const code = await running;
       expect({ code, stderr: io.err() }).toEqual({ code: 0, stderr: '' });
       expect((await fs.readFile(path.join(dir, 'all', TORRENT_NAME))).equals(first.payload)).toBe(true);
       expect((await fs.readFile(path.join(dir, 'all', 'second.bin'))).equals(second.payload)).toBe(true);
       expect(io.out()).toContain(`[${TORRENT_NAME}] Torrent:   ${TORRENT_NAME}`);
       expect(io.out()).toMatch(/^\[second\.bin\] Done: saved /m);
       expect(first.tracker.requests[0]).toContain(`&port=${port}&`);
-      expect(second.tracker.requests[0]).toContain(`&port=${port + 1}&`);
+      expect(second.tracker.requests[0]).toContain(`&port=${port}&`);
+      expect(second.seed.stats.connections).toBe(1);
     }, 20_000);
 
     it('goes on with the others when one fails, and then exits 1', async () => {

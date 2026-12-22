@@ -145,6 +145,8 @@ export interface CliOutput {
   finished(session: TorrentSession, interrupted: boolean): void;
   /** A message from the CLI itself, such as that Ctrl+C was pressed. */
   notice(text: string): void;
+  /** A log line about what every torrent shares (the port, the router, the DHT), shown as a torrent's would be. */
+  networkLog(level: LogLevel, message: string): void;
   /** Every torrent has finished. */
   close(): void;
 }
@@ -167,7 +169,7 @@ export class LineOutput implements CliOutput {
   }
 
   event(session: TorrentSession, event: ClientEvent): void {
-    const { stdout, theme, verbose } = this.options;
+    const { stdout, theme } = this.options;
     const p = this.prefix(session);
     switch (event.type) {
       case 'checking':
@@ -210,11 +212,7 @@ export class LineOutput implements CliOutput {
         this.display(session).update(event.progress);
         break;
       case 'log':
-        if (event.level === 'peer-failure' && verbose === 1) {
-          this.peerFailures.add();
-        } else if (verbose > 0) {
-          this.printLog(session, event.level, event.message);
-        }
+        this.showLog(session, event.level, event.message);
         break;
       case 'kept':
         break;
@@ -242,6 +240,10 @@ export class LineOutput implements CliOutput {
     } else if (interrupted && !this.options.keep) {
       stderr.write(`${p}The partial download was removed.\n`);
     }
+  }
+
+  networkLog(level: LogLevel, message: string): void {
+    this.showLog(undefined, level, message);
   }
 
   notice(text: string): void {
@@ -274,6 +276,15 @@ export class LineOutput implements CliOutput {
       this.displays.set(session, display);
     }
     return display;
+  }
+
+  /** Log lines appear with `-v`; single peer failures only with `-vv`. */
+  private showLog(session: TorrentSession | undefined, level: LogLevel, message: string): void {
+    if (level === 'peer-failure' && this.options.verbose === 1) {
+      this.peerFailures.add();
+    } else if (this.options.verbose > 0) {
+      this.printLog(session, level, message);
+    }
   }
 
   private printLog(session: TorrentSession | undefined, level: LogLevel, message: string): void {

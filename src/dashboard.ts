@@ -286,11 +286,7 @@ export class Dashboard implements CliOutput {
         break;
       }
       case 'log':
-        if (event.level === 'peer-failure' && this.verbose === 1) {
-          this.peerFailures.add();
-        } else if (this.verbose > 0) {
-          this.log(session, event.level, event.message);
-        }
+        this.showLog(session, event.level, event.message);
         break;
       default:
         break;
@@ -314,6 +310,19 @@ export class Dashboard implements CliOutput {
       this.region.print(`${text}\n`, (t) => void this.options.stderr.write(t));
     }
     this.redraw();
+  }
+
+  networkLog(level: LogLevel, message: string): void {
+    this.showLog(undefined, level, message);
+  }
+
+  /** Log lines appear with `v` or `-v`; single peer failures only at the most detail. */
+  private showLog(session: TorrentSession | undefined, level: LogLevel, message: string): void {
+    if (level === 'peer-failure' && this.verbose === 1) {
+      this.peerFailures.add();
+    } else if (this.verbose > 0) {
+      this.log(session, level, message);
+    }
   }
 
   notice(text: string): void {

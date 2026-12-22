@@ -1,7 +1,7 @@
 import * as dgram from 'dgram';
 import * as os from 'os';
 import { encode } from '../src/bencode';
-import { DhtClient, DhtPeerFinder, MAX_LOOKUP_PEERS, MAX_LOOKUP_QUERIES, parseHostPort } from '../src/dht';
+import { DhtClient, DhtNode, DhtPeerFinder, MAX_LOOKUP_PEERS, MAX_LOOKUP_QUERIES, parseHostPort } from '../src/dht';
 import { PeerAddress } from '../src/tracker';
 import { compactNodes, MockDhtNode, MockDhtNodeOptions, startMockDhtNode } from './helpers/mock-dht';
 import { compactPeers } from './helpers/swarm';
@@ -204,6 +204,54 @@ describe('DhtPeerFinder', () => {
     hurried.start();
     await hurried.stop();
     expect(logs).toHaveLength(1);
+  });
+});
+
+describe('one DHT node for several torrents', () => {
+  const OTHER_HASH = Buffer.alloc(20, 0x55);
+
+  it("starts each torrent's lookup from the nodes earlier lookups found, and announces each torrent to its own nodes", async () => {
+    const holder = await node({ id: idAt(8, 1), values: [compactPeers([PEER_A])] });
+    const bootstrap = await startMockDhtNode({ id: idAt(0, 4), nodes: [holder] });
+    const dht = await client([bootstrap]);
+    await lookup(dht);
+    await bootstrap.close(); // the routers are gone: the next torrent must find its way without them
+
+    const found: PeerAddress[] = [];
+    await dht.lookup(OTHER_HASH, (peers) => found.push(...peers));
+    expect(found).toEqual([PEER_A]);
+    expect(String(received(holder, 'get_peers').at(-1).info_hash)).toBe(String(OTHER_HASH));
+
+    expect(await dht.announce(INFO_HASH, 7000)).toBe(1);
+    expect(await dht.announce(OTHER_HASH, 7000)).toBe(1);
+    expect(received(holder, 'announce_peer').map((a) => Buffer.from(a.info_hash).toString('hex'))).toEqual([
+      INFO_HASH.toString('hex'),
+      OTHER_HASH.toString('hex'),
+    ]);
+  });
+
+  it('keeps its sockets while torrents stop, and a stopped torrent no longer hears of peers', async () => {
+    const only = await node({ values: [compactPeers([PEER_A])] });
+    const shared = new DhtNode({ bootstrap: [`127.0.0.1:${only.port}`], queryTimeoutMs: 100 });
+    cleanups.push(() => shared.close());
+    const finder = (infoHash: Buffer, batches: PeerAddress[][]) =>
+      new DhtPeerFinder(infoHash, { node: shared, minGapMs: 20, intervalMs: 40, onPeers: (peers) => batches.push(peers), wantMorePeers: () => true });
+    const first: PeerAddress[][] = [];
+    const second: PeerAddress[][] = [];
+    const a = finder(INFO_HASH, first);
+    const b = finder(OTHER_HASH, second);
+    a.start();
+    b.start();
+    await waitFor(() => first.length > 0 && second.length > 0);
+    const clients = await shared.clients();
+
+    await a.stop();
+    const heard = first.length;
+    const before = second.length;
+    await waitFor(() => second.length >= before + 2);
+    expect(first).toHaveLength(heard);
+    expect(await shared.clients()).toBe(clients); // the same sockets throughout
+    await b.stop();
   });
 });
 

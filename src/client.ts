@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { Announcer } from './announcer';
-import { DEFAULT_DHT_BOOTSTRAP, DhtPeerFinder } from './dht';
+import { DhtPeerFinder } from './dht';
 import {
   CheckProgress,
   DEFAULT_LOW_PEER_THRESHOLD,
@@ -20,12 +20,11 @@ import { Log, LogLevel } from './log';
 import { MagnetLink, parseMagnetLink } from './magnet';
 import { fetchMetadata } from './metadata';
 import { nameSome } from './output-files';
-import { PeerListener } from './peer-listener';
+import { PeerNetwork, PeerNetworkOptions } from './peer-network';
 import { PeerPool, PeerPoolOptions, PeerSource } from './peer-pool';
 import { PART_SUFFIX } from './piece-writer';
-import { PortMapper, PortMapperOptions } from './port-mapper';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
-import { DEFAULT_PORT, generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
+import { generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 import { RateLimiter } from './uploader';
 import { describeFileError, errorMessage } from './errors';
 import type { LiveDetail } from './summary';
@@ -79,23 +78,29 @@ export interface ClientOptions {
    */
   out?: string;
   /**
+   * The port, router mapping and DHT node shared with other torrents. With
+   * it, `port`, `listen`, `mapPort` and `dht` are the network's, and they're
+   * ignored here. Without it, the download opens its own for as long as it runs.
+   */
+  network?: PeerNetwork;
+  /**
    * Port reported to the tracker. Default 6881. With `listen`, the port to
    * listen on: if it's taken, one of the next 10 is used, and 0 lets the OS choose.
    */
   port?: number;
   /** Accept connections from peers. Default `false`. */
-  listen?: boolean | { host?: string };
+  listen?: PeerNetworkOptions['listen'];
   /**
    * With `listen`, ask the router to forward the port (PCP, NAT-PMP, or UPnP),
    * so that peers outside the local network can connect. These use UDP, so
    * `udp: false` turns them off too. Default `false`.
    */
-  mapPort?: boolean | Omit<PortMapperOptions, 'port' | 'log' | 'onMapped'>;
+  mapPort?: PeerNetworkOptions['mapPort'];
   /**
    * Also find peers through the DHT (never for a private torrent). Default
    * `false`. `bootstrap` lists `host:port` of nodes to start from.
    */
-  dht?: boolean | { bootstrap?: readonly string[] };
+  dht?: PeerNetworkOptions['dht'];
   /**
    * `false` sends no UDP traffic at all: no DHT, no `udp://` trackers, and no `mapPort`.
    * Default `true`.
@@ -292,8 +297,31 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     emit({ type: 'complete', result });
     return result;
   }
-  const listener = options.listen ? await openListener(infoHash, torrent?.pieceHashes.length, peerId, options, log) : undefined;
-  const port = listener?.port ?? (options.port || DEFAULT_PORT);
+  // Peers of a private torrent may come only from its trackers (BEP 27).
+  const udp = options.udp ?? true;
+  const wantDht = udp && (options.network ? options.network.dht !== undefined : options.dht !== undefined && options.dht !== false) && !torrent?.isPrivate;
+  const ownNetwork = options.network
+    ? undefined
+    : await PeerNetwork.open({
+        udp,
+        log,
+        ...(options.port !== undefined && { port: options.port }),
+        ...(options.listen !== undefined && { listen: options.listen }),
+        ...(options.mapPort !== undefined && { mapPort: options.mapPort }),
+        ...(wantDht && options.dht !== undefined && { dht: options.dht }),
+      });
+  const network = (options.network ?? ownNetwork) as PeerNetwork;
+  /** Peers that connect to us for this torrent, on the shared port. */
+  const listener = network.listener?.register({
+    infoHash,
+    peerId,
+    log,
+    ...(torrent !== undefined && { numPieces: torrent.pieceHashes.length }),
+  });
+  if (network.listener && !listener) {
+    log('Another run of this torrent is already accepting its peers, so this one only connects to them', 'warning');
+  }
+  const { port } = network;
 
   // A tracker may list us back to ourselves; skip our own address on loopback.
   const notSelf = (peer: PeerAddress): boolean => !(peer.port === port && isLoopbackIp(peer.ip));
@@ -301,10 +329,6 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   let pool = newPool();
   let activePeers = 0;
   const wantMorePeers = (): boolean => !isComplete() && activePeers < DEFAULT_LOW_PEER_THRESHOLD;
-
-  // Peers of a private torrent may come only from its trackers (BEP 27).
-  const udp = options.udp ?? true;
-  const useDht = udp && options.dht !== undefined && options.dht !== false && !torrent?.isPrivate;
   /** Resolves once any source has given us a peer to try. */
   let onFirstPeers: () => void = () => undefined;
   const firstPeers = new Promise<void>((resolve) => (onFirstPeers = resolve));
@@ -315,12 +339,10 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     }
     return added;
   };
-  const dht = useDht
+  const dht = wantDht && network.dht
     ? new DhtPeerFinder(infoHash, {
-        bootstrap: [
-          ...((typeof options.dht === 'object' ? options.dht.bootstrap : undefined) ?? DEFAULT_DHT_BOOTSTRAP),
-          ...(source.nodes ?? []),
-        ],
+        node: network.dht,
+        ...(source.nodes !== undefined && { bootstrap: source.nodes }),
         onPeers: (peers) => {
           if (!torrent?.isPrivate) {
             addPeers(peers, 'dht');
@@ -337,26 +359,15 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   const trackerPeers = new PeerPool();
 
   let announcer: Announcer | undefined;
-  const portMapper =
-    listener && udp && options.mapPort
-      ? new PortMapper({
-          ...(typeof options.mapPort === 'object' && options.mapPort),
-          port: listener.port,
-          log,
-          onMapped: (externalPort) => {
-            if (listener.publicPort !== externalPort) {
-              listener.publicPort = externalPort;
-              dht?.announceNow();
-              announcer?.requestMorePeers(); // correct the port we announced at the start
-            }
-          },
-        })
-      : undefined;
+  const stopWatchingPort = network.onPortChange(() => {
+    dht?.announceNow();
+    announcer?.requestMorePeers(); // correct the port we announced at the start
+  });
   /** Set once the download starts: its pieces, files and peers. */
   let downloadSnapshot: (() => DownloadSnapshot) | undefined;
   const startedAt = new Date().toISOString();
   const snapshot = (): LiveDetail => {
-    const external = listener && listener.publicPort !== listener.port ? listener.publicPort : undefined;
+    const external = network.externalPort;
     const dhtDetail = dht?.snapshot();
     return {
       startedAt,
@@ -364,7 +375,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
       runUploadedBytes: uploadedBytes,
       wastedBytes: 0,
       corruptPieces: 0,
-      ...(listener !== undefined && { port: listener.port }),
+      ...(network.listener !== undefined && { port: network.listener.port }),
       ...(external !== undefined && { externalPort: external }),
       knownPeers: pool.size,
       peerList: [],
@@ -385,7 +396,6 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
   let completed = false;
   let tick: NodeJS.Timeout | undefined;
   try {
-    portMapper?.start();
     /** Why the trackers gave us nothing to start with. The DHT or incoming peers may still save the download. */
     let trackerError: Error | undefined;
     let trackerAnswered = false;
@@ -398,7 +408,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         ...(source.announceList !== undefined && { announceList: source.announceList }),
       };
       announcer = new Announcer(trackerTorrent, peerId, {
-        port: () => listener?.publicPort ?? port,
+        port: () => network.publicPort,
         udp,
         stats: () => ({
           uploaded: uploadedBytes,
@@ -553,7 +563,9 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     // A torrent that was complete from the start isn't a completed download (BEP 3).
     // After seeding, the trackers have already heard `completed`.
     const event = completed && !seed && newBytes() > 0 ? 'completed' : 'stopped';
-    await Promise.all([announcer?.stop(event), dht?.stop(), listener?.close(), portMapper?.stop(), output?.writer.abort()]);
+    stopWatchingPort();
+    listener?.close();
+    await Promise.all([announcer?.stop(event), dht?.stop(), ownNetwork?.close(), output?.writer.abort()]);
     if (output?.writer.isPartialKept) {
       emit({ type: 'kept', path: output.writer.writePath });
     }
@@ -570,31 +582,5 @@ function parseMetadata(rawInfo: Buffer): TorrentMetadata {
     return torrent;
   } catch (err) {
     throw new Error(`Could not use the torrent's metadata: ${errorMessage(err)}`);
-  }
-}
-
-/** Starts listening for peers. Not being able to is only a warning: we can still connect to others. */
-async function openListener(
-  infoHash: Buffer,
-  numPieces: number | undefined,
-  peerId: Buffer,
-  options: ClientOptions,
-  log: Log,
-): Promise<PeerListener | undefined> {
-  const port = options.port ?? DEFAULT_PORT;
-  try {
-    const listener = await PeerListener.open({
-      port,
-      infoHash,
-      peerId,
-      ...(numPieces !== undefined && { numPieces }),
-      log,
-      ...(typeof options.listen === 'object' && options.listen.host !== undefined && { host: options.listen.host }),
-    });
-    log(`Listening for peers on port ${listener.port}${port !== 0 && listener.port !== port ? ` (port ${port} is not available)` : ''}`, 'info');
-    return listener;
-  } catch (err) {
-    log(`Not accepting incoming peers: ${errorMessage(err)}`, 'warning');
-    return undefined;
   }
 }

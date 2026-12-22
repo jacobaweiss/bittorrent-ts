@@ -25,6 +25,7 @@ import {
 import { PeerFailureSummary } from './line-output';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { MISSING_FILES, MissingOutputError, nameSome, outputFiles, recordFiles } from './output-files';
+import { PeerNetwork, PeerNetworkOptions } from './peer-network';
 import { PART_SUFFIX } from './piece-writer';
 import { deleteTorrentFiles, findTorrentFiles } from './remove-files';
 import { TorrentSession } from './session';
@@ -38,7 +39,7 @@ import { pathKey } from './paths';
 
 /** How the daemon runs torrents: `config.json`, overridden by `daemon` flags. */
 export interface DaemonSettings {
-  /** The first torrent listens here, the next on the next port, and so on. 0: any. */
+  /** Every torrent accepts peers on this one port. 0: any free port, chosen when the daemon starts. */
   port: number;
   dht: boolean;
   udp: boolean;
@@ -73,6 +74,17 @@ export function describeSettings(settings: Pick<DaemonSettings, 'port' | 'dht' |
     `Port mapping ${onOff(settings.mapPort)}`,
     `Upload limit ${limit}`,
   ];
+}
+
+/** How the daemon's `PeerNetwork` is opened. */
+export function networkOptions(settings: DaemonSettings): PeerNetworkOptions {
+  return {
+    port: settings.port,
+    listen: true,
+    udp: settings.udp,
+    mapPort: settings.mapPort,
+    dht: settings.dht && (settings.dhtBootstrap ? { bootstrap: settings.dhtBootstrap } : true),
+  };
 }
 
 /** `3 downloads and 5 seeds at once`, for `daemon status`. */
@@ -120,6 +132,11 @@ export interface ManagerOptions {
   log: DaemonLog;
   /** Only change the library, never run anything: for commands while the daemon isn't running. */
   offline?: boolean;
+  /**
+   * The port, router mapping and DHT node every torrent shares. Without one,
+   * each torrent opens its own from `settings` while it runs.
+   */
+  network?: PeerNetwork;
   retryDelaysMs?: readonly number[];
   saveIntervalMs?: number;
   /** Passed to every download (tests use it for short timeouts). */
@@ -147,7 +164,6 @@ export interface RemoveResult {
 
 interface Run extends RunState {
   done: Promise<void>;
-  portOffset: number;
   retryTimer?: NodeJS.Timeout;
   /** When `pending.activeSeconds` was last brought up to date. */
   lastTick: number;
@@ -828,14 +844,6 @@ export class TorrentManager {
     await run.done;
   }
 
-  /** A port for a new run: the first one not used by another. */
-  private portOffset(): number {
-    const used = new Set([...this.runs.values()].map((r) => r.portOffset));
-    let offset = 0;
-    while (used.has(offset)) offset += 1;
-    return offset;
-  }
-
   private flushTotals(infoHash: string, run: Run): void {
     const now = Date.now();
     if (run.session.isActive) {
@@ -859,7 +867,6 @@ export class TorrentManager {
       session,
       pending: { downloadedBytes: 0, uploadedBytes: 0, activeSeconds: 0 },
       done: Promise.resolve(),
-      portOffset: options.checkOnly ? -1 : this.portOffset(),
       lastTick: Date.now(),
       lastPeerAt: Date.now(),
       ...options,
@@ -1054,18 +1061,15 @@ export class TorrentManager {
     let retry = false;
     try {
       if (!inPlace) await fs.mkdir(entry.outputDir, { recursive: true }); // finished files that are gone stay gone
-      const port = settings.port === 0 || settings.port + run.portOffset > 65535 ? 0 : settings.port + run.portOffset;
+      const { network } = this.options;
       const clientOptions: ClientOptions = {
         out: entry.outputDir + path.sep,
         cwd: entry.outputDir,
-        port,
-        listen: true,
+        ...(network ? { network } : networkOptions(settings)),
         udp: settings.udp,
-        mapPort: settings.mapPort,
         keepPartial: true,
         seed: entry.options.seed,
         ...(this.limiter !== undefined && { uploadLimit: this.limiter }),
-        dht: settings.dht && (settings.dhtBootstrap ? { bootstrap: settings.dhtBootstrap } : true),
         signal: session.controller.signal,
         checkRate: this.checkLimiter,
         ...(inPlace && { inPlace: { recheck: run.recheck === true, ...(entry.completedFiles && { recorded: entry.completedFiles }) } }),

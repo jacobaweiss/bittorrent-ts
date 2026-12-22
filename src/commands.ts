@@ -2,7 +2,7 @@ import * as path from 'path';
 import { parseArgs, ParseArgsOptionsConfig } from 'util';
 import { Command, CommandContext, CommandIO, COMMON_USAGE, CommandUsageError, EXIT, parsePeerTimeout, parsePort, parseUploadLimit } from './command-types';
 import { NotRunningError, RemoteError } from './control';
-import { AlreadyRunningError, DETACHED_ENV, runDaemon, startDaemon, stopDaemon } from './daemon';
+import { AlreadyRunningError, DaemonInfo, DETACHED_ENV, runDaemon, startDaemon, stopDaemon } from './daemon';
 import { DaemonVerbosity } from './daemon-log';
 import { parseHostPort } from './dht';
 import { formatDuration } from './format';
@@ -36,10 +36,11 @@ Commands:
   run                  Run it here, printing what it does, until Ctrl+C
 
 Options for start and run (they override config.json in the state directory):
-  -p, --port <number>  Port of the first torrent; the others use the next ones
+  -p, --port <number>  Port to accept peers on, for every torrent. If it's in use,
+                       one of the 10 after it is used. 0 picks any free port.
   --no-dht             Don't look for peers in the DHT
   --no-udp             Send no UDP traffic: no DHT, UDP trackers, or port mapping
-  --no-port-mapping    Don't ask the router to forward ports
+  --no-port-mapping    Don't ask the router to forward the port
   --upload-limit <n>   Upload at most this many KiB/s, for all torrents together
   --peer-timeout <s>   Give up on a torrent after this long with no peer
   --dht-bootstrap <host:port>
@@ -47,6 +48,14 @@ Options for start and run (they override config.json in the state directory):
   -v, --verbose        Log every failed peer connection too
 ${COMMON_USAGE}
 `;
+
+/** The port every torrent shares, for `daemon status`: what to forward on the router by hand, if anything. */
+function describePeerPort({ port, externalPort, settings }: DaemonInfo): string {
+  if (port === undefined) return "none: it couldn't open one, so only torrents' outgoing connections work (see the log)";
+  const taken = settings.port !== 0 && port !== settings.port ? ` (${settings.port} is in use)` : '';
+  const router = externalPort !== undefined ? `; the router forwards its port ${externalPort} to it` : '';
+  return `${port}, for every torrent${taken}${router}`;
+}
 
 function settingsFromFlags(values: CommandContext['values']): Partial<DaemonSettings> {
   const overrides: Partial<DaemonSettings> = {};
@@ -137,6 +146,7 @@ const daemonCommand: Command = {
         ctx.out(`${theme.good('Daemon running')} (PID ${info.pid}) for ${formatDuration(Date.now() - Date.parse(info.startedAt))}`);
         ctx.out(row('Torrents', counts.length > 0 ? counts.join(' · ') : 'none'));
         ctx.out(row('Settings', describeSettings(info.settings).join(' · ')));
+        ctx.out(row('Peer port', describePeerPort(info)));
         ctx.out(row('Queue', describeQueueLimits(info.settings)));
         ctx.out(row('State directory', printable(info.home)));
         ctx.out(row('Log', printable(info.log)));

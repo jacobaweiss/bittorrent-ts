@@ -81,6 +81,7 @@ describe('daemon start, status, and stop', () => {
     expect(status.code).toBe(0);
     expect(status.out).toMatch(/^Daemon running \(PID \d+\) for 0:0\d\n/);
     expect(status.out).toContain('Port any · DHT off · UDP off · Port mapping off · Upload limit none');
+    expect(status.out).toMatch(/Peer port {8}\d+, for every torrent\n/);
 
     expect(await run(['daemon', 'stop', '--home', home])).toMatchObject({ code: 0, out: expect.stringMatching(/^Daemon stopped\./) });
     expect((await fs.readdir(home)).sort()).toEqual(['config.json', 'daemon.log', 'library.json']);

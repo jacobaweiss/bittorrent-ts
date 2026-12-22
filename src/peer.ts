@@ -132,6 +132,32 @@ export interface PeerConnectionOptions extends PeerSessionOptions {
   connectTimeoutMs?: number;
 }
 
+/**
+ * For a connection a peer opened to us: the torrent its handshake asks for,
+ * by info hash, or `undefined` to hang up without answering.
+ */
+export type TorrentLookup = (infoHash: Buffer) => PeerSessionOptions | undefined;
+
+export interface AcceptOptions {
+  lookup: TorrentLookup;
+  /** Time allowed for the peer's handshake to arrive. */
+  handshakeTimeoutMs?: number;
+  /** Aborting ends the handshake. Once it's done, the torrent's own `signal` closes the connection. */
+  signal?: AbortSignal;
+}
+
+/** Our side of a handshake for one torrent, worked out (and its options checked) before we send it. */
+interface PreparedHandshake {
+  handshake: Buffer;
+  framer: MessageFramer;
+}
+
+function prepare(options: PeerSessionOptions): PreparedHandshake {
+  const handshake = serializeHandshake(options.infoHash, options.peerId, extensionReserved());
+  Bitfield.createEmpty(options.numPieces ?? 0);
+  return { handshake, framer: new MessageFramer(options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE) };
+}
+
 interface ReadWaiter {
   resolve: (msg: FramedMessage) => void;
   reject: (err: Error) => void;
@@ -230,10 +256,10 @@ export class PeerConnection {
 
   /**
    * Completes the handshake on a connection a peer opened to us. The peer
-   * speaks first, and we answer only if it wants our torrent. The socket is
-   * destroyed on failure.
+   * speaks first, and we answer only if `lookup` knows the torrent it asks
+   * for. The socket is destroyed on failure.
    */
-  static accept(socket: net.Socket, options: PeerSessionOptions): Promise<PeerConnection> {
+  static accept(socket: net.Socket, options: AcceptOptions): Promise<PeerConnection> {
     const address = { ip: normalizePeerIp(socket.remoteAddress ?? 'unknown'), port: socket.remotePort ?? 0 };
     return PeerConnection.establish(address, options, undefined, () => socket);
   }
@@ -244,26 +270,20 @@ export class PeerConnection {
    */
   private static establish(
     address: PeerAddress,
-    options: PeerSessionOptions,
+    options: PeerSessionOptions | AcceptOptions,
     connectTimeoutMs: number | undefined,
     openSocket: () => net.Socket,
   ): Promise<PeerConnection> {
-    const {
-      infoHash,
-      peerId,
-      numPieces,
-      handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
-      maxMessageSize = DEFAULT_MAX_MESSAGE_SIZE,
-      signal,
-    } = options;
+    const { handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS, signal } = options;
     const outgoing = connectTimeoutMs !== undefined;
     const label = formatPeer(address);
+    /** The torrent a handshake is for: ours, or for an incoming connection, whichever the peer asks for. */
+    const torrentFor: TorrentLookup =
+      'lookup' in options ? options.lookup : (infoHash) => (infoHash.equals(options.infoHash) ? options : undefined);
 
     return new Promise((resolve, reject) => {
       // Validate inputs before opening a socket.
-      const handshake = serializeHandshake(infoHash, peerId, extensionReserved());
-      Bitfield.createEmpty(numPieces ?? 0);
-      const framer = new MessageFramer(maxMessageSize);
+      const ours = 'lookup' in options ? undefined : prepare(options);
 
       if (signal?.aborted) {
         if (!outgoing) {
@@ -307,8 +327,8 @@ export class PeerConnection {
           () => fail(new Error(`Handshake with ${label} timed out after ${handshakeTimeoutMs}ms`)),
           handshakeTimeoutMs,
         );
-        if (outgoing) {
-          socket.write(handshake);
+        if (ours) {
+          socket.write(ours.handshake);
         }
       };
       const onData = (chunk: Buffer): void => {
@@ -329,22 +349,30 @@ export class PeerConnection {
           fail(new Error(`${toError(err).message} (from ${label})`));
           return;
         }
-        if (!remote.infoHash.equals(infoHash)) {
-          fail(new Error(`Handshake info_hash mismatch from ${label}`));
+        const session = torrentFor(remote.infoHash);
+        if (!session) {
+          fail(new Error(outgoing ? `Handshake info_hash mismatch from ${label}` : `${label} asked for a torrent that isn't running here`));
           return;
         }
-        if (remote.peerId.equals(peerId)) {
+        if (remote.peerId.equals(session.peerId)) {
           fail(new SelfConnectionError(label));
+          return;
+        }
+        let prepared: PreparedHandshake;
+        try {
+          prepared = ours ?? prepare(session);
+        } catch (err) {
+          fail(toError(err));
           return;
         }
         settled = true;
         cleanup();
         if (!outgoing) {
-          socket.write(handshake);
+          socket.write(prepared.handshake);
         }
         // Listeners are swapped synchronously, so no 'data' event is missed.
         resolve(
-          new PeerConnection(socket, address, framer, remote, options, received.subarray(HANDSHAKE_LENGTH)),
+          new PeerConnection(socket, address, prepared.framer, remote, session, received.subarray(HANDSHAKE_LENGTH)),
         );
       };
       const onError = (err: Error): void => {

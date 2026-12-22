@@ -6,7 +6,7 @@ import * as path from 'path';
 import { DownloadOptions, downloadTorrent } from '../src/downloader';
 import { MessageId } from '../src/message';
 import { serializeHandshake } from '../src/peer';
-import { PeerListener, PeerListenerOptions } from '../src/peer-listener';
+import { ListenerRegistration, PeerListener, PeerListenerOptions } from '../src/peer-listener';
 import { PeerPool } from '../src/peer-pool';
 import { makeTestTorrent, MockPeer, TestTorrent } from './helpers/mock-peer';
 
@@ -26,17 +26,22 @@ afterEach(async () => {
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-async function listen(torrent: TestTorrent, options: Partial<PeerListenerOptions> = {}): Promise<PeerListener> {
-  const listener = await PeerListener.open({
-    port: 0,
-    host: HOST,
-    infoHash: torrent.infoHash,
-    peerId: PEER_ID,
-    numPieces: torrent.pieceHashes.length,
-    ...options,
-  });
+/** A listener on its own port, with `torrent` registered. */
+async function listen(torrent: TestTorrent, options: Partial<PeerListenerOptions> = {}): Promise<ListenerRegistration & { port: number; listener: PeerListener }> {
+  const listener = await open(options);
+  return Object.assign(register(listener, torrent), { port: listener.port, listener });
+}
+
+async function open(options: Partial<PeerListenerOptions> = {}): Promise<PeerListener> {
+  const listener = await PeerListener.open({ port: 0, host: HOST, ...options });
   cleanups.push(() => listener.close());
   return listener;
+}
+
+function register(listener: PeerListener, torrent: TestTorrent, peerId = PEER_ID): ListenerRegistration {
+  const registration = listener.register({ infoHash: torrent.infoHash, peerId, numPieces: torrent.pieceHashes.length });
+  if (!registration) throw new Error('not registered');
+  return registration;
 }
 
 async function mockPeer(torrent: TestTorrent, options: Parameters<typeof MockPeer.start>[1] = {}): Promise<MockPeer> {
@@ -45,8 +50,8 @@ async function mockPeer(torrent: TestTorrent, options: Parameters<typeof MockPee
   return peer;
 }
 
-async function download(torrent: TestTorrent, incoming: PeerListener, options: Partial<DownloadOptions> = {}) {
-  const outputPath = path.join(dir, 'out.bin');
+async function download(torrent: TestTorrent, incoming: ListenerRegistration, options: Partial<DownloadOptions> = {}, name = 'out.bin') {
+  const outputPath = path.join(dir, name);
   await downloadTorrent(torrent, [], { outputPath, peerId: PEER_ID, incoming, ...options });
   expect((await fs.readFile(outputPath)).equals(torrent.payload)).toBe(true);
 }
@@ -88,13 +93,43 @@ describe('PeerListener', () => {
     expect(peer.stats.blocksServed).toBe(2);
   });
 
-  it('closes a connection for another torrent without answering', async () => {
+  it('closes a connection for a torrent it does not run without answering', async () => {
     const torrent = makeTestTorrent(BLOCK, BLOCK);
     const logs: string[] = [];
     const listener = await listen(torrent, { log: (m) => logs.push(m) });
     const reply = await exchange(listener.port, serializeHandshake(Buffer.alloc(20, 7), OTHER_ID));
     expect(reply).toHaveLength(0);
-    expect(logs[0]).toMatch(/Incoming peer rejected: Handshake info_hash mismatch/);
+    expect(logs[0]).toMatch(/Incoming peer rejected: 127\.0\.0\.1:\d+ asked for a torrent that isn't running here/);
+
+    // Once a torrent stops, its peers are turned away the same way.
+    listener.close();
+    expect(await exchange(listener.port, serializeHandshake(torrent.infoHash, OTHER_ID))).toHaveLength(0);
+    expect(logs).toHaveLength(2);
+  });
+
+  it('gives each torrent on one port only the peers that ask for it', async () => {
+    const first = makeTestTorrent(BLOCK * 4, BLOCK);
+    const second = makeTestTorrent(BLOCK * 6, BLOCK * 2);
+    const listener = await open();
+    const a = await mockPeer(first);
+    const b = await mockPeer(second);
+    void a.dial(listener.port, first);
+    void b.dial(listener.port, second);
+    await Promise.all([
+      download(first, register(listener, first), {}, 'first.bin'),
+      download(second, register(listener, second, OTHER_ID), {}, 'second.bin'),
+    ]);
+    expect([a.stats.connections, a.stats.blocksServed]).toEqual([1, 4]);
+    expect([b.stats.connections, b.stats.blocksServed]).toEqual([1, 6]);
+  });
+
+  it('registers a torrent once, and again after it stops', async () => {
+    const torrent = makeTestTorrent(BLOCK, BLOCK);
+    const listener = await open();
+    const registration = register(listener, torrent);
+    expect(listener.register({ infoHash: torrent.infoHash, peerId: OTHER_ID })).toBeUndefined();
+    registration.close();
+    expect(listener.register({ infoHash: torrent.infoHash, peerId: OTHER_ID })).toBeDefined();
   });
 
   it('closes a connection that never sends a handshake, or that is our own', async () => {
@@ -162,7 +197,7 @@ describe('PeerListener', () => {
     const waiting = peer.dial(listener.port, torrent);
     const halfway = exchange(listener.port, Buffer.from([19]));
     await new Promise((resolve) => setTimeout(resolve, 30));
-    await listener.close();
+    await listener.listener.close();
     await Promise.all([waiting, halfway]);
   });
 });

@@ -49,7 +49,7 @@ With `npm run dev`, put `--` before the CLI's own arguments so npm doesn't take 
 |---|---|---|
 | `<torrent-file>` | (required) | Path to a `.torrent` file (single-file or multi-file), or a [magnet link](#magnet-links). Give several to download them at once; see [Several torrents](#several-torrents). |
 | `-o, --out <path>` | `./<torrent name>` | Where to save the download. See [Choosing where the file is saved](#choosing-where-the-file-is-saved). |
-| `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
+| `-p, --port <number>` | `6881` | TCP port to accept peers on and report to trackers, an integer from 0 to 65535, shared by every torrent. If it's taken, the next free one of the 10 after it is used. `0` picks any free port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
 | `--no-dht` | DHT on | Don't look for peers in the DHT. UDP trackers are still used. |
 | `--no-udp` | UDP on | Send no UDP traffic at all: no DHT, no UDP trackers, and no port mapping. |
 | `--no-port-mapping` | on | Don't ask the router to forward the port. See [Letting peers connect to you](#letting-peers-connect-to-you). |
@@ -86,7 +86,7 @@ bittorrent-ts debian.torrent 'magnet:?xt=urn:btih:...' -o ~/Downloads/
 ```
 
 - `--out` is then always a directory, and each torrent is saved inside it as described below.
-- Each torrent listens on its own port: `--port`, the next one, and so on.
+- They all share one port, `--port`: a peer that connects says which torrent it wants, and gets that one. The router forwards that one port, and the DHT is searched for all of them through one node.
 - `--upload-limit` is shared by all of them.
 - In a terminal, the dashboard shows them all. Otherwise every line starts with the torrent's name in brackets, for example `[debian-13.8.0-amd64-netinst.iso] Done: saved ...`.
 - If one torrent fails, the others go on. The exit code is then 1.
@@ -265,9 +265,9 @@ Peer failures are normal in a real swarm, so they're summed up every 30 seconds.
 
 #### Letting peers connect to you
 
-The client listens on `--port` (6881 by default). Many peers are behind a router that blocks incoming connections, and those can only send you data if they can connect to you.
+The client listens on `--port` (6881 by default), one port for every torrent, in a foreground download and in the daemon alike. A peer that connects names the torrent it wants and is passed to it; one that asks for a torrent that isn't running (paused, queued, or unknown) is disconnected without an answer. If the port is in use, the next free one of the 10 after it is used, and with `-v` (or in the daemon's log) a warning says which; `bittorrent-ts daemon status` shows the port in use on its `Peer port` line, so you know what to forward. Many peers are behind a router that blocks incoming connections, and those can only send you data if they can connect to you.
 
-If you're behind a router too, the client asks it to forward that TCP port to your computer, first with PCP or NAT-PMP, then with UPnP. With `-v` it says whether that worked. The router may pick a different port on its side, which is then the one reported to trackers and peers. The forwarding is asked for an hour at a time, renewed while the client runs, and removed when it exits. After a crash it ends by itself within the hour, except on routers that only allow permanent forwarding. Use `--no-port-mapping` to leave the router alone.
+If you're behind a router too, the client asks it to forward that one TCP port to your computer, however many torrents run, first with PCP or NAT-PMP, then with UPnP. With `-v` it says whether that worked. The router may pick a different port on its side, which is then the one reported to trackers and peers. The forwarding is asked for an hour at a time, renewed while the client runs, and removed when it exits. After a crash it ends by itself within the hour, except on routers that only allow permanent forwarding. Use `--no-port-mapping` to leave the router alone.
 
 If the router doesn't support this or refuses, forward the port by hand in its settings (often called "port forwarding"). Either way, your firewall must allow the port. Without it, downloads still work through the peers you can connect to.
 
@@ -518,7 +518,7 @@ Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` 
 }
 ```
 
-`maxActiveDownloads` and `maxActiveSeeds` (see [the queue](#the-queue)) take effect as soon as you save the file, and `downloadDir` with the next `add`. The other settings take effect when the daemon starts again (`bittorrent-ts daemon stop`, then `daemon start`); the log says so when it sees them change. `daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Each running torrent listens on its own port, counting up from `port`.
+`maxActiveDownloads` and `maxActiveSeeds` (see [the queue](#the-queue)) take effect as soon as you save the file, and `downloadDir` with the next `add`. The other settings take effect when the daemon starts again (`bittorrent-ts daemon stop`, then `daemon start`); the log says so when it sees them change. `daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Every torrent accepts peers on the one `port`; with `0`, the daemon picks a free port when it starts and keeps it until it stops. `daemon status` shows it.
 
 To start the daemon when you log in, have your system run `bittorrent-ts daemon run`: a launchd agent on macOS (`~/Library/LaunchAgents`, with `KeepAlive` off so `daemon stop` sticks), or a systemd user service on Linux. Run it with the same `BITTORRENT_TS_HOME`, if you set one.
 
