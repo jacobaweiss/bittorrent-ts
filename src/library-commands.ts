@@ -6,8 +6,8 @@ import { DaemonInfo, loadSettings, startDaemon } from './daemon';
 import { DaemonLog } from './daemon-log';
 import { validateFilePaths } from './file-layout';
 import { formatBytes } from './format';
-import { acquireLock, describeLookupError, findEntry, LibraryStore, Lock } from './library';
-import { displayPath, listTotals, plainList, renderList, renderShow, torrentLabel } from './list-view';
+import { acquireLock, describeLookupError, findEntry, LibraryStore, Lock, QUEUE_MOVES, QueueMove } from './library';
+import { displayName, displayPath, listTotals, ordinal, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { statePaths } from './paths';
 import { TorrentDetail, TorrentSummary } from './summary';
@@ -45,6 +45,8 @@ interface Backend {
   add(request: AddRequest): Promise<{ summary: TorrentSummary; existed: boolean }>;
   pause(infoHash: string): Promise<TorrentSummary>;
   resume(infoHash: string): Promise<TorrentSummary>;
+  forceStart(infoHash: string): Promise<TorrentSummary>;
+  move(infoHash: string, move: QueueMove): Promise<TorrentSummary>;
   recheck(infoHash: string): Promise<TorrentSummary>;
   files(infoHash: string): Promise<{ files: number; bytes: number; outputPath?: string }>;
   remove(infoHash: string, deleteFiles: boolean): Promise<RemoveResult>;
@@ -59,6 +61,8 @@ function remoteBackend(client: ControlClient): Backend {
     add: (request) => client.call('add', { ...request }, 30_000),
     pause: (infoHash) => client.call('pause', { id: infoHash }, 30_000),
     resume: (infoHash) => client.call('resume', { id: infoHash }),
+    forceStart: (infoHash) => client.call('forceStart', { id: infoHash }),
+    move: (infoHash, move) => client.call('queue', { id: infoHash, move }),
     recheck: (infoHash) => client.call('recheck', { id: infoHash }, 30_000),
     files: (infoHash) => client.call('files', { id: infoHash }),
     remove: (infoHash, deleteFiles) => client.call('remove', { id: infoHash, deleteFiles }, 60_000),
@@ -94,6 +98,8 @@ async function offlineBackend(ctx: CommandContext, lock: Lock | undefined): Prom
     add: (request) => (changing(), manager.add(request)),
     pause: (infoHash) => (changing(), manager.pause(infoHash)),
     resume: (infoHash) => (changing(), manager.resume(infoHash)),
+    forceStart: (infoHash) => (changing(), manager.forceStart(infoHash)),
+    move: (infoHash, move) => (changing(), manager.move(infoHash, move)),
     recheck: (infoHash) => manager.recheck(infoHash), // refused: only the daemon reads the files
     files: (infoHash) => manager.filesOf(infoHash),
     remove: (infoHash, deleteFiles) => (changing(), manager.remove(infoHash, deleteFiles)),
@@ -249,7 +255,8 @@ ${COMMON_USAGE}
           }
           added += 1;
           const where = summary.outputPath !== undefined ? `saving to ${displayPath(summary.outputPath)}` : `saving into ${displayPath(summary.outputDir + path.sep)}`;
-          ctx.out(`${theme.good('Added')} ${torrentLabel(summary, theme)}${paused ? theme.dim(' (paused)') : ''}, ${where}`);
+          const queued = summary.state === 'queued' && summary.queue ? theme.dim(` (queued, ${ordinal(summary.queue.position)} in line)`) : '';
+          ctx.out(`${theme.good('Added')} ${torrentLabel(summary, theme)}${paused ? theme.dim(' (paused)') : queued}, ${where}`);
         } catch (err) {
           failed = true;
           ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
@@ -306,6 +313,7 @@ function printTable(ctx: CommandContext, list: TorrentSummary[], live: boolean):
   renderList(list, { theme: ctx.theme, width: width(ctx) }).forEach((line) => ctx.out(line));
   ctx.out();
   ctx.out(listTotals(list, ctx.theme));
+  queueNotes(list, { theme: ctx.theme, configPath: statePaths(ctx.home).config }).forEach((line) => ctx.out(line));
   if (!live && list.some((t) => t.state === 'stopped')) ctx.out(notRunningNote(ctx));
 }
 
@@ -370,7 +378,12 @@ ${COMMON_USAGE}
         ctx.out(JSON.stringify(detail, null, 2));
         return EXIT.ok;
       }
-      renderShow(detail, { theme: ctx.theme, width: ctx.io.stdout.isTTY ? width(ctx) : Number.MAX_SAFE_INTEGER, homedir: os.homedir() }).forEach((line) => ctx.out(line));
+      renderShow(detail, {
+        theme: ctx.theme,
+        width: ctx.io.stdout.isTTY ? width(ctx) : Number.MAX_SAFE_INTEGER,
+        homedir: os.homedir(),
+        configPath: statePaths(ctx.home).config,
+      }).forEach((line) => ctx.out(line));
       if (!backend.live && detail.state === 'stopped') {
         ctx.out();
         ctx.out(notRunningNote(ctx));
@@ -442,15 +455,20 @@ const resumeCommand: Command = {
        bittorrent-ts resume --all
 
 Start paused torrents again, or try failed ones again now. The daemon is
-started if it isn't running.
+started if it isn't running. Only so many download at once (see "queue"):
+the rest wait in the queue, and start in turn.
 
 Options:
   --all                Resume every torrent
+  --force              Start now, even if the queue is full; it then runs
+                       until you pause it
   --no-start           Don't start the daemon; fail if it isn't running
 ${COMMON_USAGE}
 `,
-  options: { all: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
+  options: { all: { type: 'boolean' }, force: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
   async run(ctx) {
+    const { theme } = ctx;
+    const force = ctx.values['force'] === true;
     let backend = await openBackend(ctx, true);
     try {
       const list = await backend.list();
@@ -459,14 +477,28 @@ ${COMMON_USAGE}
       const toRun = chosen.filter((t) => t.state !== 'done');
       if (toRun.length > 0) backend = await ensureDaemon(ctx, backend);
       for (const t of chosen) {
-        const running = t.desired === 'running' && t.state !== 'failed' && t.state !== 'stopped';
+        const running = t.desired === 'running' && t.state !== 'failed' && t.state !== 'stopped' && t.state !== 'queued';
         if (t.state === 'done') {
-          ctx.out(`${torrentLabel(t, ctx.theme)} is already complete`);
+          ctx.out(`${torrentLabel(t, theme)} is already complete`);
+        } else if (force) {
+          if (t.forced) {
+            ctx.out(`${torrentLabel(t, theme)} was already forced to start`);
+            continue;
+          }
+          const after = await backend.forceStart(t.infoHash);
+          ctx.out(`${theme.good('Started')} ${torrentLabel(after, theme)}${theme.dim(", whatever the queue's limits, until you pause it")}`);
+        } else if (t.state === 'queued' && t.queue && backend.live) {
+          ctx.out(`${torrentLabel(t, theme)} is waiting in the queue, ${ordinal(t.queue.position)} in line (${queueSlots(t.queue)})`);
+          ctx.out(theme.dim(`To start it now anyway: bittorrent-ts resume --force ${t.number}`));
         } else if (running && backend.live) {
-          ctx.out(`${torrentLabel(t, ctx.theme)} is already running`);
+          ctx.out(`${torrentLabel(t, theme)} is already running`);
         } else {
-          await backend.resume(t.infoHash);
-          ctx.out(`${ctx.theme.good('Resumed')} ${torrentLabel(t, ctx.theme)}`);
+          const after = await backend.resume(t.infoHash);
+          if (after.state === 'queued' && after.queue) {
+            ctx.out(`${theme.good('Resumed')} ${torrentLabel(after, theme)}; it waits in the queue, ${ordinal(after.queue.position)} in line (${queueSlots(after.queue)})`);
+          } else {
+            ctx.out(`${theme.good('Resumed')} ${torrentLabel(after, theme)}`);
+          }
         }
       }
       return EXIT.ok;
@@ -527,4 +559,54 @@ ${COMMON_USAGE}
   },
 };
 
-export const LIBRARY_COMMANDS: Command[] = [addCommand, listCommand, showCommand, pauseCommand, resumeCommand, removeCommand];
+const MOVE_WORDS: Record<QueueMove, string> = { top: 'to the top of the queue', up: 'up the queue', down: 'down the queue', bottom: 'to the bottom of the queue' };
+
+const queueCommand: Command = {
+  name: 'queue',
+  summary: ['queue <torrent> top|up|down|bottom', 'Change the order in which torrents download'],
+  usage: `Usage: bittorrent-ts queue <torrent> top|up|down|bottom
+
+Only a few torrents download at once (3 unless you change it), and a few
+finished ones seed at once (5). The rest are queued, and start in the order of
+"list" when a slot frees up. This moves a torrent in that order: to the top or
+bottom, or one place up or down. Its number in "list" changes with it.
+Nothing that is running is stopped to make room.
+
+A torrent with no peer for 10 minutes doesn't count toward the limit, so dead
+torrents don't hold up the others. To start one now whatever the limit, use
+"bittorrent-ts resume --force <torrent>".
+
+To change the limits, set "maxActiveDownloads" and "maxActiveSeeds" in
+config.json in the state directory (0: no limit). A running daemon applies the
+change within a few seconds.
+
+Options:
+${COMMON_USAGE}
+`,
+  options: {},
+  async run(ctx) {
+    const { theme } = ctx;
+    const [id, move, ...rest] = ctx.positionals;
+    if (id === undefined) throw new CommandUsageError('Say which torrent, and where to: bittorrent-ts queue <torrent> top|up|down|bottom');
+    if (move === undefined || !QUEUE_MOVES.includes(move as QueueMove) || rest.length > 0) {
+      throw new CommandUsageError(`Say where to move it: ${QUEUE_MOVES.join(', ')}`);
+    }
+    return withBackend(ctx, true, async (backend) => {
+      const [target] = resolveIds(ctx, await backend.list(), [id]);
+      const t = target as TorrentSummary;
+      const after = await backend.move(t.infoHash, move as QueueMove);
+      if (after.number === t.number) {
+        ctx.out(`${torrentLabel(after, theme)} is already ${move === 'top' || move === 'up' ? 'at the top' : 'at the bottom'}`);
+      } else {
+        ctx.out(`Moved ${theme.name(displayName(after))} ${MOVE_WORDS[move as QueueMove]}: it's now #${after.number}`);
+      }
+      if (after.state === 'queued' && after.queue) {
+        const place = after.queue.position === 1 ? 'next to start' : `${ordinal(after.queue.position)} in line`;
+        ctx.out(theme.dim(`It's ${place}, when a slot frees up (${queueSlots(after.queue)})`));
+      }
+      return EXIT.ok;
+    });
+  },
+};
+
+export const LIBRARY_COMMANDS: Command[] = [addCommand, listCommand, showCommand, pauseCommand, resumeCommand, queueCommand, removeCommand];

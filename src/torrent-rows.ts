@@ -1,5 +1,5 @@
 import { formatBytes, formatDuration, formatSpeed } from './format';
-import { displayName, fraction, ratio, stateText } from './list-view';
+import { displayName, fraction, queueSlots, ratio, stateText } from './list-view';
 import { TorrentState, TorrentSummary } from './summary';
 import { padEnd, padStart, visibleWidth } from './text-width';
 import { printable, Theme } from './theme';
@@ -25,7 +25,8 @@ export type TorrentRow = Pick<
   | 'uploadedBytes'
   | 'error'
   | 'retryAt'
-> & {
+> &
+  Partial<Pick<TorrentSummary, 'queue'>> & {
   /** Where a stopped download's partial file was kept. */
   keptPath?: string;
 };
@@ -56,6 +57,8 @@ export function statusWord(row: Pick<TorrentRow, 'state'>): string {
       return 'Downloading';
     case 'seeding':
       return 'Seeding';
+    case 'queued':
+      return 'Queued';
     case 'done':
       return 'Done';
     case 'paused':
@@ -87,7 +90,7 @@ function dot(row: TorrentRow, theme: Theme, selected: boolean): string {
         ? theme.good
         : row.state === 'downloading'
           ? theme.download
-          : row.state === 'paused'
+          : row.state === 'paused' || row.state === 'queued'
             ? theme.dim
             : theme.warning;
   return color(STATUS_DOT);
@@ -103,9 +106,15 @@ function eta(row: TorrentRow): string {
   return row.state !== 'downloading' || row.etaSeconds === undefined ? '' : `ETA ${formatDuration(row.etaSeconds * 1000)}`;
 }
 
-/** The status in a few words, colored, with when the next announce is due while no peer is connected. */
-function statusText(row: TorrentRow, theme: Theme, now: number): string {
+/**
+ * The status in a few words, colored, with when the next announce is due
+ * while no peer is connected, and what a queued torrent waits for.
+ */
+function statusText(row: TorrentRow, theme: Theme, now: number, width: number): string {
   const text = stateText(row, theme, now);
+  if (row.state === 'queued' && row.queue && width >= 80) {
+    return `${text}${theme.dim(` · ${queueSlots(row.queue)}`)}`;
+  }
   if (row.state === 'downloading' && row.peers === 0 && row.nextAnnounceInMs !== undefined) {
     return `${text}${theme.warning(` · announce in ${formatDuration(row.nextAnnounceInMs)}`)}`;
   }
@@ -123,7 +132,7 @@ function keptLine(row: TorrentRow, theme: Theme): string {
 
 /** Three lines: name and status, then download, then upload. */
 export function renderFull(row: TorrentRow, { theme, width, now = Date.now(), ratio: showRatio }: RowOptions, selected: boolean): string[] {
-  const status = [statusText(row, theme, now), theme.dim(peers(row))].filter((s) => visibleWidth(s) > 0).join(theme.dim(' · '));
+  const status = [statusText(row, theme, now, width), theme.dim(peers(row))].filter((s) => visibleWidth(s) > 0).join(theme.dim(' · '));
   const nameWidth = Math.max(10, width - visibleWidth(status) - 5);
   const first = ` ${dot(row, theme, selected)} ${padEnd(nameText(row, theme), nameWidth)} ${status}`;
   if (row.state === 'failed') {

@@ -1,7 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { formatBytes, formatDuration, formatSpeed } from './format';
-import { TorrentDetail, TorrentSummary } from './summary';
+import { QueueInfo, TorrentDetail, TorrentSummary } from './summary';
 import { padEnd, padStart, truncate, visibleWidth } from './text-width';
 import { printable, Theme } from './theme';
 
@@ -12,6 +12,8 @@ export interface ViewOptions {
   now?: number;
   /** Shown as `~` in paths. */
   homedir?: string;
+  /** The daemon's `config.json`, where the queue's limits are set. */
+  configPath?: string;
 }
 
 /** A path to show: cleaned, with the home directory as `~`. */
@@ -49,9 +51,16 @@ export function ratio(t: Pick<TorrentSummary, 'size' | 'uploadedBytes'>): string
   return t.size === undefined || t.size === 0 ? '-' : (t.uploadedBytes / t.size).toFixed(2);
 }
 
+/** `1st`, `2nd`, `3rd`, `11th`. */
+export function ordinal(n: number): string {
+  const tens = n % 100;
+  const suffix = tens >= 11 && tens <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th');
+  return `${n}${suffix}`;
+}
+
 /** What the torrent is doing, in a word or three, colored. */
 export function stateText(
-  t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'> & Partial<Pick<TorrentSummary, 'missingFiles'>>,
+  t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'> & Partial<Pick<TorrentSummary, 'missingFiles' | 'queue'>>,
   theme: Theme,
   now = Date.now(),
 ): string {
@@ -66,6 +75,8 @@ export function stateText(
       return t.peers === 0 ? theme.warning('Waiting for peers') : theme.download('Downloading');
     case 'seeding':
       return theme.good('Seeding');
+    case 'queued':
+      return theme.dim(t.queue ? `Queued (${ordinal(t.queue.position)})` : 'Queued');
     case 'done':
       return theme.good('Done');
     case 'paused':
@@ -78,6 +89,39 @@ export function stateText(
     case 'stopped':
       return theme.warning('Stopped');
   }
+}
+
+/** `3 downloading, limit 3`: what a queued torrent waits for. */
+export function queueSlots(queue: QueueInfo): string {
+  return `${queue.active} ${queue.kind === 'download' ? 'downloading' : 'seeding'}, limit ${queue.limit}`;
+}
+
+/** The `config.json` setting that limits a kind of slot. */
+export function queueSetting(kind: QueueInfo['kind']): string {
+  return kind === 'download' ? 'maxActiveDownloads' : 'maxActiveSeeds';
+}
+
+/** Where to change a limit, as a sentence. */
+function changeLimit(kind: QueueInfo['kind'], configPath: string | undefined, homedir: string | undefined): string {
+  const where = configPath !== undefined ? displayPath(configPath, homedir) : 'config.json in the state directory';
+  return `To run more at once, set "${queueSetting(kind)}" in ${where}.`;
+}
+
+/**
+ * Under `list`: why some torrents wait, and how to let more run. One line for
+ * each kind of slot torrents wait for.
+ */
+export function queueNotes(torrents: readonly TorrentSummary[], { theme, configPath, homedir }: Pick<ViewOptions, 'theme' | 'configPath' | 'homedir'>): string[] {
+  const lines: string[] = [];
+  for (const kind of ['download', 'seed'] as const) {
+    const queued = torrents.filter((t) => t.state === 'queued' && t.queue?.kind === kind);
+    const first = queued[0]?.queue;
+    if (!first) continue;
+    const n = queued.length;
+    const what = `${n === 1 ? 'waits its' : 'wait their'} turn to ${kind === 'download' ? 'download' : 'seed'}`;
+    lines.push(`${n} queued ${what} (${queueSlots(first)}). ${theme.dim(changeLimit(kind, configPath, homedir))}`);
+  }
+  return lines;
 }
 
 function eta(t: TorrentSummary): string {
@@ -155,6 +199,28 @@ export function listTotals(torrents: readonly TorrentSummary[], theme: Theme): s
   return theme.dim(parts.join(' · ')) + (down > 0 || up > 0 ? `  ${theme.download(`↓ ${formatSpeed(down)}`)}  ${theme.upload(`↑ ${formatSpeed(up)}`)}` : '');
 }
 
+/** What the queue means for one torrent, for `show`: why it waits, or why it doesn't. */
+function queueRows(
+  t: TorrentDetail,
+  row: (label: string, value: string) => string,
+  theme: Theme,
+  configPath: string | undefined,
+  homedir: string | undefined,
+): string[] {
+  if (t.state === 'queued' && t.queue) {
+    const slot = t.queue.kind === 'download' ? 'a download slot' : 'a seeding slot';
+    const place = t.queue.position === 1 ? 'next in line' : `${ordinal(t.queue.position)} in line`;
+    return [
+      row('Queue', `Waiting for ${slot}, ${place}: ${queueSlots(t.queue)}`),
+      row('', theme.dim(changeLimit(t.queue.kind, configPath, homedir))),
+      row('', theme.dim(`To start it now anyway: bittorrent-ts resume --force ${t.number}`)),
+    ];
+  }
+  if (t.forced) return [row('Queue', 'Forced to start: runs whatever the limits, until paused')];
+  if (t.stalled) return [row('Queue', theme.dim("No peer for a long time, so it doesn't hold up the queue"))];
+  return [];
+}
+
 /** A local date and time, `2026-12-21 14:05`. */
 export function formatTime(iso: string): string {
   const d = new Date(iso);
@@ -163,7 +229,7 @@ export function formatTime(iso: string): string {
 }
 
 /** `show`: everything about one torrent, then its files. */
-export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), homedir }: ViewOptions): string[] {
+export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), homedir, configPath }: ViewOptions): string[] {
   const row = (label: string, value: string): string => `  ${theme.label(label.padEnd(12))}${value}`;
   const f = fraction(t);
   const status = [
@@ -182,6 +248,7 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
   const lines = [theme.heading(displayName(t)), row('Status', status.join(theme.dim(' · '))), row('Progress', progress)];
   if (t.state === 'failed' && t.error !== undefined) lines.push(row('Error', theme.error(printable(t.error))));
   if (t.warning !== undefined && t.state !== 'failed') lines.push(row('Warning', theme.warning(printable(t.warning))));
+  lines.push(...queueRows(t, row, theme, configPath, homedir));
   lines.push(row('Saving to', displayPath(t.outputPath ?? t.outputDir + path.sep, homedir)));
   lines.push(row('Number', `${t.number}`));
   lines.push(row('Info hash', t.infoHash));

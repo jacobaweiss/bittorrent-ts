@@ -1,14 +1,14 @@
 import { spawn } from 'child_process';
-import { openSync, closeSync } from 'fs';
+import { openSync, closeSync, Stats, unwatchFile, watchFile } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { Connection, ControlClient, ControlError, ControlServer, Handler, isDaemonRunning, NotRunningError, socketPath } from './control';
 import { DaemonLog, DaemonVerbosity } from './daemon-log';
 import { parseHostPort } from './dht';
-import { acquireLock, LibraryStore, Lock } from './library';
+import { acquireLock, LibraryStore, Lock, QUEUE_MOVES, QueueMove } from './library';
 import { ensureStateHome, statePaths } from './paths';
 import { TorrentState } from './summary';
-import { DaemonSettings, DEFAULT_SETTINGS, ManagerOptions, TorrentManager } from './torrent-manager';
+import { DaemonSettings, DEFAULT_MAX_DOWNLOADS, DEFAULT_MAX_SEEDS, DEFAULT_SETTINGS, ManagerOptions, TorrentManager } from './torrent-manager';
 import { errorMessage } from './errors';
 
 /** Set in the environment of a daemon started in the background, whose output goes to the log. */
@@ -36,7 +36,7 @@ export async function loadSettings(home: string): Promise<DaemonSettings> {
   return parseSettings(raw as Record<string, unknown>, file);
 }
 
-const SETTING_KEYS = ['port', 'dht', 'udp', 'portMapping', 'uploadLimit', 'peerTimeout', 'downloadDir', 'dhtBootstrap'];
+const SETTING_KEYS = ['port', 'dht', 'udp', 'portMapping', 'uploadLimit', 'peerTimeout', 'downloadDir', 'dhtBootstrap', 'maxActiveDownloads', 'maxActiveSeeds'];
 
 export function parseSettings(raw: Record<string, unknown>, where = 'config.json'): DaemonSettings {
   const bad = (key: string, what: string): Error => new Error(`${where}: "${key}" must be ${what}`);
@@ -45,7 +45,7 @@ export function parseSettings(raw: Record<string, unknown>, where = 'config.json
     throw new Error(`${where}: unknown setting${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => `"${k}"`).join(', ')} (known: ${SETTING_KEYS.join(', ')})`);
   }
   const settings: DaemonSettings = { ...DEFAULT_SETTINGS };
-  const { port, dht, udp, portMapping, uploadLimit, peerTimeout, downloadDir, dhtBootstrap } = raw;
+  const { port, dht, udp, portMapping, uploadLimit, peerTimeout, downloadDir, dhtBootstrap, maxActiveDownloads, maxActiveSeeds } = raw;
   const isInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number =>
     typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
   if (port !== undefined) {
@@ -73,6 +73,11 @@ export function parseSettings(raw: Record<string, unknown>, where = 'config.json
   if (downloadDir !== undefined) {
     if (typeof downloadDir !== 'string' || !path.isAbsolute(downloadDir)) throw bad('downloadDir', 'an absolute path');
     settings.downloadDir = downloadDir;
+  }
+  for (const [key, value] of [['maxActiveDownloads', maxActiveDownloads], ['maxActiveSeeds', maxActiveSeeds]] as const) {
+    if (value === undefined) continue;
+    if (!isInt(value, 0)) throw bad(key, 'a whole number of torrents (0: no limit)');
+    settings[key] = value;
   }
   if (dhtBootstrap !== undefined) {
     if (!Array.isArray(dhtBootstrap) || !dhtBootstrap.every((v) => typeof v === 'string')) throw bad('dhtBootstrap', 'a list of "host:port"');
@@ -107,6 +112,60 @@ export interface DaemonOptions {
   manager?: Partial<ManagerOptions>;
   /** Handle SIGINT/SIGTERM. Default true. */
   handleSignals?: boolean;
+  /** How often to look for changes to `config.json`; default `CONFIG_POLL_MS`. */
+  configPollMs?: number;
+}
+
+/**
+ * How often the daemon looks at `config.json`. It polls the file's size and
+ * time rather than watching it, since editors that save by renaming a new file
+ * into place lose a watch on some systems.
+ */
+export const CONFIG_POLL_MS = 2000;
+
+/** Settings that only a restart applies, by their name in `config.json`. */
+const RESTART_SETTINGS: ReadonlyArray<[keyof DaemonSettings, string]> = [
+  ['port', 'port'],
+  ['dht', 'dht'],
+  ['udp', 'udp'],
+  ['mapPort', 'portMapping'],
+  ['uploadLimit', 'uploadLimit'],
+  ['peerTimeout', 'peerTimeout'],
+  ['dhtBootstrap', 'dhtBootstrap'],
+];
+
+/**
+ * Applies a changed `config.json` to a running daemon: the queue's limits at
+ * once, and the log says which other changes wait for a restart. A file that
+ * doesn't parse changes nothing, and the log says why. Resolves with what the
+ * file now says, to compare the next change with.
+ */
+async function reloadSettings(home: string, manager: TorrentManager, log: DaemonLog, previous: DaemonSettings): Promise<DaemonSettings> {
+  let fresh: DaemonSettings;
+  try {
+    fresh = await loadSettings(home);
+  } catch (err) {
+    log.write('warning', `${errorMessage(err)}; keeping the settings as they were`);
+    return previous;
+  }
+  const limits = {
+    maxActiveDownloads: fresh.maxActiveDownloads ?? DEFAULT_MAX_DOWNLOADS,
+    maxActiveSeeds: fresh.maxActiveSeeds ?? DEFAULT_MAX_SEEDS,
+  };
+  const current = manager.settings;
+  if (
+    limits.maxActiveDownloads !== (current.maxActiveDownloads ?? DEFAULT_MAX_DOWNLOADS) ||
+    limits.maxActiveSeeds !== (current.maxActiveSeeds ?? DEFAULT_MAX_SEEDS)
+  ) {
+    const describe = (n: number): string => (n === 0 ? 'no limit' : String(n));
+    log.write('info', `config.json changed: downloads at once ${describe(limits.maxActiveDownloads)}, seeds at once ${describe(limits.maxActiveSeeds)}`);
+    manager.setLimits(limits);
+  }
+  const later = RESTART_SETTINGS.filter(([key]) => JSON.stringify(fresh[key]) !== JSON.stringify(previous[key])).map(([, name]) => name);
+  if (later.length > 0) {
+    log.write('info', `config.json changed ${later.join(', ')}: restart the daemon for that to take effect (bittorrent-ts daemon stop, then start)`);
+  }
+  return fresh;
 }
 
 export interface RunningDaemon {
@@ -132,8 +191,10 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
   const paths = statePaths(home);
   const lock = await takeDaemonLock(home);
   let server: ControlServer | undefined;
+  let stopWatching = (): void => undefined;
   try {
-    const settings = { ...(await loadSettings(home)), ...options.overrides };
+    let fileSettings = await loadSettings(home);
+    const settings = { ...fileSettings, ...options.overrides };
     const log = new DaemonLog(paths.log, options.verbosity ?? 0);
     const store = new LibraryStore(home);
     const { library, warnings } = await store.load();
@@ -151,11 +212,12 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     const info = (): DaemonInfo => {
       const counts: Partial<Record<TorrentState, number>> = {};
       for (const t of manager.list()) counts[t.state] = (counts[t.state] ?? 0) + 1;
-      return { pid: process.pid, startedAt: startedAt.toISOString(), home, log: paths.log, settings, counts };
+      return { pid: process.pid, startedAt: startedAt.toISOString(), home, log: paths.log, settings: manager.settings, counts };
     };
     const shutdown = (): Promise<void> =>
       (shuttingDown ??= (async () => {
         log.write('info', 'Stopping');
+        stopWatching();
         await manager.stop();
         await server?.close();
         log.write('info', 'Stopped');
@@ -163,6 +225,19 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
         process.off('exit', lock.releaseSync);
         resolveStopped();
       })());
+
+    // A changed config.json applies its queue limits at once (see `reloadSettings`).
+    let reloading = Promise.resolve();
+    const onConfig = (now: Stats, before: Stats): void => {
+      if (now.mtimeMs === before.mtimeMs && now.size === before.size && now.ino === before.ino) return;
+      reloading = reloading
+        .then(async () => {
+          fileSettings = await reloadSettings(home, manager, log, fileSettings);
+        })
+        .catch((err: unknown) => log.write('warning', `Could not apply config.json: ${errorMessage(err)}`));
+    };
+    watchFile(paths.config, { interval: options.configPollMs ?? CONFIG_POLL_MS, persistent: false }, onConfig);
+    stopWatching = () => unwatchFile(paths.config, onConfig);
 
     const id = (params: Record<string, unknown>): string => {
       if (typeof params['id'] !== 'string') throw new ControlError('bad-request', 'Missing "id"');
@@ -176,6 +251,12 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
      * check and then downloads whatever turned out to be missing, a paused one
      * is only checked. It answers at once, and the check shows as state
      * `checking` with `checkPercent`.
+     *
+     * The queue: `queue { id, move }` moves a torrent to the `top` or
+     * `bottom` of the queue (the library's order), or one place `up` or
+     * `down`. Its answer's `number` is the torrent's new place, and `queue`
+     * its place among those waiting, if it waits. `forceStart { id }` starts
+     * a torrent now whatever the limits (`forced: true`) until it's paused.
      */
     const handlers: Record<string, Handler> = {
       status: () => info(),
@@ -191,6 +272,14 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
       pause: (params) => manager.pause(id(params)),
       resume: (params) => manager.resume(id(params)),
       recheck: (params) => manager.recheck(id(params)),
+      queue: (params) => {
+        const move = params['move'];
+        if (typeof move !== 'string' || !QUEUE_MOVES.includes(move as QueueMove)) {
+          throw new ControlError('bad-request', `"move" must be one of: ${QUEUE_MOVES.join(', ')}`);
+        }
+        return manager.move(id(params), move as QueueMove);
+      },
+      forceStart: (params) => manager.forceStart(id(params)),
       get: (params) => manager.detail(id(params)),
       files: (params) => manager.filesOf(id(params)),
       setLogLevel: (params) => {
@@ -212,6 +301,7 @@ export async function startDaemonHere(options: DaemonOptions): Promise<RunningDa
     manager.start();
     return { info, manager, log, stopped, shutdown };
   } catch (err) {
+    stopWatching();
     await server?.close();
     await lock.release();
     throw err;

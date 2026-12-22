@@ -47,6 +47,8 @@ export interface LibraryEntry {
   completedFiles?: RecordedFile[];
   /** The finished files are gone. Nothing runs, and nothing is recreated, until the user resumes it. */
   missingFiles?: true;
+  /** The user forced it to start: it runs whatever the queue's limits, until paused. */
+  forced?: true;
 }
 
 export interface Library {
@@ -108,8 +110,27 @@ export function updateEntry(library: Library, infoHash: string, change: (entry: 
   return { ...library, torrents: library.torrents.map((t) => (t.infoHash === infoHash ? change(t) : t)) };
 }
 
+/** Pausing also ends a forced start: once resumed, it waits its turn like the others. */
 export function setDesired(library: Library, infoHash: string, desired: Desired): Library {
-  return updateEntry(library, infoHash, (t) => ({ ...t, desired }));
+  return updateEntry(library, infoHash, ({ forced, ...t }) => ({ ...t, desired, ...(desired === 'running' && forced && { forced }) }));
+}
+
+export type QueueMove = 'top' | 'up' | 'down' | 'bottom';
+export const QUEUE_MOVES: readonly QueueMove[] = ['top', 'up', 'down', 'bottom'];
+
+/**
+ * Moves a torrent in the library's order, which is the queue's order and the
+ * numbering of `list`: to either end, or one place up or down.
+ */
+export function moveEntry(library: Library, infoHash: string, move: QueueMove): Library {
+  const torrents = [...library.torrents];
+  const from = torrents.findIndex((t) => t.infoHash === infoHash);
+  if (from < 0) return library;
+  const last = torrents.length - 1;
+  const to = move === 'top' ? 0 : move === 'bottom' ? last : Math.min(last, Math.max(0, from + (move === 'up' ? -1 : 1)));
+  const [entry] = torrents.splice(from, 1);
+  torrents.splice(to, 0, entry as LibraryEntry);
+  return { ...library, torrents };
 }
 
 /** Adds one run's numbers to the totals. */
@@ -178,7 +199,7 @@ const isCleanPath = (v: unknown): v is string => typeof v === 'string' && path.i
 export function parseEntry(raw: unknown): LibraryEntry | string {
   if (!isRecord(raw)) return 'not an object';
   const { infoHash, name, addedAt, completedAt, source, outputDir, outputPath, desired, size, doneBytes, totals, lastError, options } = raw;
-  const { completedFiles, missingFiles } = raw;
+  const { completedFiles, missingFiles, forced } = raw;
   if (typeof infoHash !== 'string' || !/^[0-9a-f]{40}$/.test(infoHash)) return 'bad info hash';
   if (typeof name !== 'string') return 'bad name';
   if (!isTime(addedAt)) return 'bad addedAt';
@@ -220,6 +241,7 @@ export function parseEntry(raw: unknown): LibraryEntry | string {
     // Only a shortcut: if it's damaged, the files are checked again.
     ...(isRecordedFiles(completedFiles) && { completedFiles }),
     ...(missingFiles === true && { missingFiles }),
+    ...(forced === true && { forced }),
   };
 }
 

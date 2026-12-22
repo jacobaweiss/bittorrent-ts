@@ -5,13 +5,25 @@ import { TorrentSession } from './session';
 /**
  * What a torrent is doing, in one word:
  * - `starting`, `metadata`, `checking`, `downloading`, `seeding`: running.
+ * - `queued`: wants to run, and waits for a download or seeding slot (`queue` says which).
  * - `done`: complete, and not seeding.
  * - `paused`: the user paused it (a complete torrent only if it seeds).
  * - `failed`: stopped by an error. `retryAt` says when it's tried again.
  *   `missingFiles` says that a finished torrent's files are gone.
  * - `stopped`: not running because the daemon isn't.
  */
-export type TorrentState = 'starting' | 'metadata' | 'checking' | 'downloading' | 'seeding' | 'done' | 'paused' | 'failed' | 'stopped';
+export type TorrentState = 'starting' | 'metadata' | 'checking' | 'downloading' | 'seeding' | 'queued' | 'done' | 'paused' | 'failed' | 'stopped';
+
+/** What a queued torrent waits for. */
+export interface QueueInfo {
+  /** A download slot, or a seeding slot for a finished torrent. */
+  kind: 'download' | 'seed';
+  /** Its place among the torrents waiting for the same kind of slot, from 1. */
+  position: number;
+  /** Torrents holding such a slot now, and how many may: `maxActiveDownloads` or `maxActiveSeeds`. */
+  active: number;
+  limit: number;
+}
 
 /** One torrent, as the daemon reports it to commands. Plain JSON. */
 export interface TorrentSummary {
@@ -55,6 +67,12 @@ export interface TorrentSummary {
   retryAt?: string;
   /** Its finished files are gone (state `failed`): resuming downloads them again. */
   missingFiles?: true;
+  /** While `queued`: what it waits for. */
+  queue?: QueueInfo;
+  /** Forced to start: it runs whatever the queue's limits, until paused. */
+  forced?: true;
+  /** Running, but with no peer for so long (`STALL_MS`) that it no longer holds up the queue. */
+  stalled?: true;
 }
 
 /** One torrent in full, for `get`, `show` and the show view. */
@@ -197,8 +215,17 @@ export interface RunState {
   retryAt?: number;
 }
 
-/** Combines a library entry with what's running, if anything. */
-export function summarize(entry: LibraryEntry, number: number, run?: RunState, daemonRunning = run !== undefined): TorrentSummary {
+/**
+ * Combines a library entry with what's running, if anything. `queue` is given
+ * for a torrent that waits in the queue, and `stalled` for a run that doesn't count toward it.
+ */
+export function summarize(
+  entry: LibraryEntry,
+  number: number,
+  run?: RunState,
+  daemonRunning = run !== undefined,
+  { queue, stalled }: { queue?: QueueInfo; stalled?: boolean } = {},
+): TorrentSummary {
   const base: TorrentSummary = {
     number,
     infoHash: entry.infoHash,
@@ -220,7 +247,11 @@ export function summarize(entry: LibraryEntry, number: number, run?: RunState, d
     ...(entry.completedAt !== undefined && { completedAt: entry.completedAt }),
     ...(entry.lastError !== undefined && { error: entry.lastError.message }),
     ...(entry.missingFiles && { missingFiles: true as const }),
+    ...(entry.forced && { forced: true as const }),
   };
+  if (queue && !run) {
+    return { ...base, state: 'queued', queue };
+  }
   if (!run) {
     return base;
   }
@@ -249,6 +280,7 @@ export function summarize(entry: LibraryEntry, number: number, run?: RunState, d
     ...(state === 'checking' && check && { checkPercent: Math.floor((check.checkedPieces / Math.max(1, check.totalPieces)) * 100) }),
     ...(downloadSpeed > 0 && size !== undefined && { etaSeconds: Math.round((size - doneBytes) / downloadSpeed) }),
     ...(session.lastWarning !== undefined && { warning: session.lastWarning }),
+    ...(stalled && { stalled: true as const }),
   };
 }
 

@@ -8,7 +8,7 @@ import { parseHostPort } from './dht';
 import { formatDuration } from './format';
 import { defaultStateHome } from './paths';
 import { printable, Theme, themeFor } from './theme';
-import { DaemonSettings, describeSettings } from './torrent-manager';
+import { DaemonSettings, describeQueueLimits, describeSettings } from './torrent-manager';
 import { daemonInfo, LIBRARY_COMMANDS } from './library-commands';
 import { dashboardCommand } from './tui/dashboard-command';
 import { errorMessage } from './errors';
@@ -137,6 +137,7 @@ const daemonCommand: Command = {
         ctx.out(`${theme.good('Daemon running')} (PID ${info.pid}) for ${formatDuration(Date.now() - Date.parse(info.startedAt))}`);
         ctx.out(row('Torrents', counts.length > 0 ? counts.join(' · ') : 'none'));
         ctx.out(row('Settings', describeSettings(info.settings).join(' · ')));
+        ctx.out(row('Queue', describeQueueLimits(info.settings)));
         ctx.out(row('State directory', printable(info.home)));
         ctx.out(row('Log', printable(info.log)));
         return EXIT.ok;

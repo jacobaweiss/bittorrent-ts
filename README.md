@@ -328,6 +328,7 @@ bittorrent-ts show 1          # everything about torrent 1: files, trackers, tot
 bittorrent-ts show --recheck 1   # check its files again, and download anything missing
 bittorrent-ts pause 1         # stays paused until resumed, also after a restart
 bittorrent-ts resume 1        # also tries a failed torrent again now
+bittorrent-ts queue 4 top     # download torrent 4 next (see "The queue")
 bittorrent-ts remove 1        # forget it; its files stay
 bittorrent-ts remove 1 --delete-files   # forget it and delete what it downloaded (asks first)
 ```
@@ -337,6 +338,33 @@ A torrent is named by its number in `list`, or by the start of its info hash (at
 Files are saved into the current directory of `add`, or the one given with `-o`. `list` and `show` work while the daemon is stopped: they show the last known state. So do `pause` and `remove`. `add --paused` doesn't start the daemon either.
 
 A failed torrent (no peers, tracker down) is tried again after 1, 5, 15, then every 30 minutes. One that can't succeed until you do something (disk full, permission denied, a file in the way) waits for `resume`.
+
+### The queue
+
+Only 3 torrents download at once, and 5 finished ones seed at once, so that the ones you care about finish first instead of all of them crawling. The rest are `Queued`, and start in the order of `list` when a slot frees up: when a download finishes, fails, or is paused or removed. `list` says what a queued torrent waits for, and `show` says where it is in line:
+
+```
+#  Done  Status        Size      Ratio  Name
+1  100%  Done          1.2 GiB    0.00  debian.iso
+2  45.0% Downloading   5.6 GiB    0.00  ubuntu.iso
+3   0.0% Queued (1st)  700 MiB    0.00  fedora.iso
+
+3 torrents · 1 done · 1 downloading · 1 queued
+1 queued waits its turn to download (1 downloading, limit 1). To run more at once, set "maxActiveDownloads" in ~/.local/state/bittorrent-ts/config.json.
+```
+
+```sh
+bittorrent-ts queue 3 top       # first in line (also: up, down, bottom)
+bittorrent-ts resume --force 3  # start it now, whatever the limit, until you pause it
+```
+
+`queue` moves a torrent in the library's order, so its number in `list` changes with it. Nothing that's running is stopped to make room: a torrent moved to the top starts when the next slot frees up. A paused torrent that you resume joins the queue if every slot is taken, and keeps what it downloaded meanwhile.
+
+A download with no peer for 10 minutes doesn't count toward the limit, so dead torrents don't hold up the rest: the next one starts. If peers turn up later it counts again, but nothing is stopped for it; it just takes a while longer before another torrent starts.
+
+A finished torrent added with `--seed` needs a seeding slot. When every one is taken, it stops as it finishes, and seeds when one frees up.
+
+To change the limits, set `maxActiveDownloads` and `maxActiveSeeds` in `config.json` in the state directory (see [the daemon](#the-daemon)); `0` means no limit. A running daemon notices the change within a few seconds, and applies it at once: queued torrents start if there's room, and if you lowered a limit, the last torrents in the list beyond it stop and wait in the queue again, keeping what they downloaded. `daemon status` shows the limits in use.
 
 ### Finished torrents
 
@@ -449,15 +477,17 @@ Its state lives in one directory: `~/Library/Application Support/bittorrent-ts` 
   "uploadLimit": 500,
   "peerTimeout": 300,
   "downloadDir": "/Users/me/Downloads",
-  "dhtBootstrap": ["router.bittorrent.com:6881"]
+  "dhtBootstrap": ["router.bittorrent.com:6881"],
+  "maxActiveDownloads": 3,
+  "maxActiveSeeds": 5
 }
 ```
 
-`daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Each running torrent listens on its own port, counting up from `port`.
+`maxActiveDownloads` and `maxActiveSeeds` (see [the queue](#the-queue)) take effect as soon as you save the file, and `downloadDir` with the next `add`. The other settings take effect when the daemon starts again (`bittorrent-ts daemon stop`, then `daemon start`); the log says so when it sees them change. `daemon start` and `daemon run` take `--port`, `--no-dht`, `--no-udp`, `--no-port-mapping`, `--upload-limit`, `--peer-timeout` and `--dht-bootstrap` to override it until the daemon stops. Each running torrent listens on its own port, counting up from `port`.
 
 To start the daemon when you log in, have your system run `bittorrent-ts daemon run`: a launchd agent on macOS (`~/Library/LaunchAgents`, with `KeepAlive` off so `daemon stop` sticks), or a systemd user service on Linux. Run it with the same `BITTORRENT_TS_HOME`, if you set one.
 
-Commands and the dashboard talk to the daemon over a Unix socket in the state directory (`control.sock`), readable only by you: one JSON object per line, starting with `hello`. Its methods are `status`, `list`, `get`, `add`, `pause`, `resume`, `recheck`, `remove`, `files`, `setLogLevel`, `subscribe` (topics `torrents`, `torrent` and `log`) and `shutdown`; the ones about one torrent take `{ "id": ... }`, a list number or the start of an info hash. `recheck` answers at once, and the check shows up as state `checking`. The protocol is described in `src/control.ts` and `src/daemon.ts`.
+Commands and the dashboard talk to the daemon over a Unix socket in the state directory (`control.sock`), readable only by you: one JSON object per line, starting with `hello`. Its methods are `status`, `list`, `get`, `add`, `pause`, `resume`, `forceStart`, `queue` (with `"move": "top"`, `"up"`, `"down"` or `"bottom"`), `recheck`, `remove`, `files`, `setLogLevel`, `subscribe` (topics `torrents`, `torrent` and `log`) and `shutdown`; the ones about one torrent take `{ "id": ... }`, a list number or the start of an info hash. `recheck` answers at once, and the check shows up as state `checking`. A queued torrent has state `queued`, and `queue` says what it waits for. The protocol is described in `src/control.ts` and `src/daemon.ts`.
 
 Subcommands exit with 0 on success, 1 on failure, 2 for a mistake in the command (an unknown option, or a torrent that isn't in the library), and 3 when the daemon isn't running and `--no-start` said not to start it (also `daemon status` when it isn't running).
 

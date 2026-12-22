@@ -14,7 +14,9 @@ import {
   Library,
   LibraryEntry,
   LibraryStore,
+  moveEntry,
   newEntry,
+  QueueMove,
   recordTotals,
   removeEntry,
   setDesired,
@@ -26,7 +28,7 @@ import { MISSING_FILES, MissingOutputError, nameSome, outputFiles, recordFiles }
 import { PART_SUFFIX } from './piece-writer';
 import { deleteTorrentFiles, findTorrentFiles } from './remove-files';
 import { TorrentSession } from './session';
-import { FileDetail, isComplete, PiecesDetail, RunState, summarize, TorrentDetail, TorrentSummary } from './summary';
+import { FileDetail, isComplete, PiecesDetail, QueueInfo, RunState, summarize, TorrentDetail, TorrentSummary } from './summary';
 import { printable } from './theme';
 import { parseTorrent, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT } from './tracker';
@@ -48,7 +50,17 @@ export interface DaemonSettings {
   peerTimeout?: number;
   /** Where `add` saves torrents when not told; default: the current directory of `add`. */
   downloadDir?: string;
+  /** Torrents downloading at once; the rest wait in the queue. 0: no limit. Default 3. */
+  maxActiveDownloads?: number;
+  /** Finished torrents seeding at once. 0: no limit. Default 5. */
+  maxActiveSeeds?: number;
 }
+
+/** The settings that take effect at once when `config.json` changes; the rest need a restart. */
+export type QueueLimits = Pick<DaemonSettings, 'maxActiveDownloads' | 'maxActiveSeeds'>;
+
+export const DEFAULT_MAX_DOWNLOADS = 3;
+export const DEFAULT_MAX_SEEDS = 5;
 
 /** The settings in a few words each, for `daemon status` and the dashboard. */
 export function describeSettings(settings: Pick<DaemonSettings, 'port' | 'dht' | 'udp' | 'mapPort' | 'uploadLimit'>): string[] {
@@ -63,6 +75,12 @@ export function describeSettings(settings: Pick<DaemonSettings, 'port' | 'dht' |
   ];
 }
 
+/** `3 downloads and 5 seeds at once`, for `daemon status`. */
+export function describeQueueLimits({ maxActiveDownloads = DEFAULT_MAX_DOWNLOADS, maxActiveSeeds = DEFAULT_MAX_SEEDS }: QueueLimits): string {
+  const part = (n: number, what: string): string => (n === 0 ? `any number of ${what}s` : `${n} ${what}${n === 1 ? '' : 's'}`);
+  return `${part(maxActiveDownloads, 'download')} and ${part(maxActiveSeeds, 'seed')} at once`;
+}
+
 export const DEFAULT_SETTINGS: DaemonSettings = { port: DEFAULT_PORT, dht: true, udp: true, mapPort: true };
 
 /** A failed torrent is tried again after these delays, then after the last one each time. */
@@ -74,6 +92,16 @@ export const SAVE_INTERVAL_MS = 30_000;
  * that starting the daemon with many torrents to check doesn't saturate the disk.
  */
 export const CHECK_RATE = 50 * 1024 * 1024;
+
+/**
+ * A running download with no peer for this long doesn't count toward
+ * `maxActiveDownloads`, so that dead torrents don't block the queue. It counts
+ * again once a peer connects, but nothing is stopped to make room for it, so
+ * torrents never start and stop in turn.
+ */
+export const STALL_MS = 10 * 60_000;
+/** How often the queue looks for downloads that have stalled, to start the next ones. */
+export const QUEUE_CHECK_MS = 5000;
 
 /** Errors that trying again won't fix: the user has to do something first. */
 const PERMANENT_ERROR =
@@ -98,6 +126,9 @@ export interface ManagerOptions {
   clientOptions?: Partial<ClientOptions>;
   /** Bytes per second; default `CHECK_RATE`. */
   checkRate?: number;
+  /** For tests: `STALL_MS` and `QUEUE_CHECK_MS`. */
+  stallMs?: number;
+  queueCheckMs?: number;
 }
 
 export interface AddRequest {
@@ -126,6 +157,18 @@ interface Run extends RunState {
   checkOnly?: boolean;
   /** Saving the finished files' sizes and times, once complete. */
   recording?: Promise<void>;
+  /** When it last had a peer, or wasn't yet looking for any: see `STALL_MS`. */
+  lastPeerAt: number;
+  /** Whether the log has said that it stalled. */
+  stallLogged?: boolean;
+}
+
+type SlotKind = QueueInfo['kind'];
+const SLOT_KINDS: readonly SlotKind[] = ['download', 'seed'];
+
+/** The slot a running torrent takes: a finished one runs only to seed. */
+function slotKind(entry: LibraryEntry): SlotKind {
+  return isComplete(entry) ? 'seed' : 'download';
 }
 
 /** Whether the daemon runs it: wanted, and with something to do. A complete torrent runs only to seed. */
@@ -160,6 +203,12 @@ export class TorrentManager {
   private library: Library;
   private readonly runs = new Map<string, Run>();
   private readonly failures = new Map<string, number>();
+  /** Failed in a way that trying again won't fix: the queue leaves them alone until resumed. */
+  private readonly stuck = new Set<string>();
+  /** Being restarted by an action (a recheck): the queue leaves them alone meanwhile. */
+  private readonly holding = new Set<string>();
+  private queueTimer: NodeJS.Timeout | undefined;
+  private currentSettings: DaemonSettings;
   private readonly limiter: number | RateLimiter | undefined;
   private saveChain: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -175,41 +224,185 @@ export class TorrentManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.library = options.library;
+    this.currentSettings = { ...options.settings };
     const limit = options.settings.uploadLimit;
     this.limiter = limit === undefined || limit === 0 ? limit : new RateLimiter(limit * 1024);
     this.checkLimiter = new RateLimiter(options.checkRate ?? CHECK_RATE);
   }
 
   get settings(): DaemonSettings {
-    return this.options.settings;
+    return this.currentSettings;
   }
 
-  /** Starts every torrent the user wants running. */
+  /** Starts the torrents the user wants running, as many as the queue allows. */
   start(): void {
     if (this.options.offline) return;
     for (const entry of this.library.torrents) {
-      if (shouldRun(entry)) {
-        this.startRun(entry);
-      } else if (entry.completedAt !== undefined && !entry.missingFiles) {
+      if (!shouldRun(entry) && entry.completedAt !== undefined && !entry.missingFiles) {
         void this.noticeMissing(entry);
       }
     }
+    this.schedule();
     this.saveTimer = setInterval(() => {
       this.runs.forEach((run, hash) => this.flushTotals(hash, run));
       void this.save();
     }, this.options.saveIntervalMs ?? SAVE_INTERVAL_MS);
+    this.queueTimer = setInterval(() => {
+      this.noteStalls();
+      if (this.schedule()) this.changed();
+    }, this.options.queueCheckMs ?? QUEUE_CHECK_MS);
   }
 
   /** Every torrent, in library order. */
   list(): TorrentSummary[] {
-    return this.library.torrents.map((entry, i) => summarize(entry, i + 1, this.runs.get(entry.infoHash), !this.options.offline));
+    const queue = this.queueInfo();
+    return this.library.torrents.map((entry, i) => this.summarize(entry, i + 1, queue));
   }
 
   summary(infoHash: string): TorrentSummary {
     const i = this.library.torrents.findIndex((t) => t.infoHash === infoHash);
     const entry = this.library.torrents[i];
     if (!entry) throw new ControlError('not-found', `No torrent ${infoHash} in the library`);
-    return summarize(entry, i + 1, this.runs.get(infoHash), !this.options.offline);
+    return this.summarize(entry, i + 1, this.queueInfo());
+  }
+
+  private summarize(entry: LibraryEntry, number: number, queue: Map<string, QueueInfo>): TorrentSummary {
+    const run = this.runs.get(entry.infoHash);
+    const info = queue.get(entry.infoHash);
+    const stalled = run !== undefined && slotKind(entry) === 'download' && this.isStalled(run);
+    return summarize(entry, number, run, !this.options.offline, { ...(info && { queue: info }), stalled });
+  }
+
+  // -------------------------------------------------------------------------
+  // The queue. It's the library's order: the first torrents waiting get the
+  // next free slots. A torrent that runs keeps its slot, so moving another one
+  // up never stops it; only lowering a limit does.
+
+  /** `maxActiveDownloads` or `maxActiveSeeds`, with no limit as `Infinity`. */
+  private limit(kind: SlotKind): number {
+    const { maxActiveDownloads = DEFAULT_MAX_DOWNLOADS, maxActiveSeeds = DEFAULT_MAX_SEEDS } = this.currentSettings;
+    const n = kind === 'download' ? maxActiveDownloads : maxActiveSeeds;
+    return n === 0 ? Infinity : n;
+  }
+
+  /** Whether a run has looked for peers for `STALL_MS` without one connecting. */
+  private isStalled(run: Run, now = Date.now()): boolean {
+    const { status } = run.session;
+    return (status === 'downloading' || status === 'metadata') && now - run.lastPeerAt >= (this.options.stallMs ?? STALL_MS);
+  }
+
+  /** The torrents holding a slot of `kind`, in library order. Forced ones don't, nor stalled downloads. */
+  private holders(kind: SlotKind): LibraryEntry[] {
+    const now = Date.now();
+    return this.library.torrents.filter((entry) => {
+      const run = this.runs.get(entry.infoHash);
+      if (!run || run.retryTimer !== undefined || run.checkOnly || !run.session.isActive) return false;
+      return !entry.forced && slotKind(entry) === kind && !(kind === 'download' && this.isStalled(run, now));
+    });
+  }
+
+  /** The torrents that want to run but don't: the queue for `kind`, in order. */
+  private waiting(kind: SlotKind): LibraryEntry[] {
+    return this.library.torrents.filter(
+      (e) => shouldRun(e) && slotKind(e) === kind && !this.runs.has(e.infoHash) && !this.stuck.has(e.infoHash) && !this.holding.has(e.infoHash),
+    );
+  }
+
+  /** Starts waiting torrents while there are free slots, and forced ones at once. Says whether it started any. */
+  private schedule(): boolean {
+    if (this.options.offline || this.stopping) return false;
+    let started = false;
+    for (const kind of SLOT_KINDS) {
+      let free = this.limit(kind) - this.holders(kind).length;
+      for (const entry of this.waiting(kind)) {
+        if (!entry.forced && free <= 0) continue;
+        if (!entry.forced) free -= 1;
+        this.startRun(entry);
+        started = true;
+      }
+    }
+    return started;
+  }
+
+  /** What each waiting torrent waits for. */
+  private queueInfo(): Map<string, QueueInfo> {
+    const info = new Map<string, QueueInfo>();
+    if (this.options.offline || this.stopping) return info;
+    for (const kind of SLOT_KINDS) {
+      const active = this.holders(kind).length;
+      const limit = this.limit(kind);
+      if (limit === Infinity) continue;
+      this.waiting(kind)
+        .filter((e) => !e.forced)
+        .forEach((e, i) => info.set(e.infoHash, { kind, position: i + 1, active, limit }));
+    }
+    return info;
+  }
+
+  /** `3 downloading, limit 3`: why a torrent waits. */
+  private describeSlots(kind: SlotKind): string {
+    return `${this.holders(kind).length} ${kind === 'download' ? 'downloading' : 'seeding'}, limit ${this.limit(kind)}`;
+  }
+
+  /** Logs once when a download stalls, since that lets the next one start. */
+  private noteStalls(): void {
+    const now = Date.now();
+    this.runs.forEach((run, hash) => {
+      const forced = this.library.torrents.find((t) => t.infoHash === hash)?.forced === true;
+      const stalled = run.retryTimer === undefined && !forced && this.isStalled(run, now);
+      if (stalled && !run.stallLogged) {
+        const minutes = Math.round((this.options.stallMs ?? STALL_MS) / 60_000);
+        this.options.log.write('info', `No peer for ${minutes} min, so it no longer holds up the queue`, hash.slice(0, 8));
+      }
+      run.stallLogged = stalled;
+    });
+  }
+
+  /**
+   * New limits, from `config.json`, take effect at once: waiting torrents
+   * start if there's room, and if a limit went down, the last torrents
+   * running beyond it stop and wait in the queue again, keeping what they have.
+   */
+  setLimits(limits: { maxActiveDownloads: number; maxActiveSeeds: number }): void {
+    this.currentSettings = { ...this.currentSettings, ...limits };
+    if (this.options.offline) return;
+    let changed = false;
+    for (const kind of SLOT_KINDS) {
+      const holders = this.holders(kind);
+      const excess = holders.length - this.limit(kind);
+      for (const entry of excess > 0 ? holders.slice(-excess) : []) {
+        this.options.log.write('info', `Waiting in the queue again: the limit is now ${this.limit(kind)}`, entry.infoHash.slice(0, 8));
+        this.runs.get(entry.infoHash)?.session.controller.abort();
+        changed = true;
+      }
+    }
+    if (this.schedule() || changed) this.changed();
+  }
+
+  /**
+   * Moves a torrent in the queue, which is the library's order, so its
+   * number in `list` changes too. Nothing that runs is stopped: a torrent
+   * moved to the top starts when the next slot frees up.
+   */
+  async move(infoHash: string, move: QueueMove): Promise<TorrentSummary> {
+    this.entry(infoHash);
+    this.library = moveEntry(this.library, infoHash, move);
+    await this.save();
+    this.changed();
+    return this.summary(infoHash);
+  }
+
+  /**
+   * Starts a torrent now, whatever the queue's limits, and keeps it running
+   * until paused. A paused or failed one is resumed. A finished one that
+   * doesn't seed has nothing to do, and is left as it is.
+   */
+  async forceStart(infoHash: string): Promise<TorrentSummary> {
+    const entry = this.entry(infoHash);
+    if (isComplete(entry) && !entry.options.seed && !entry.missingFiles) return this.summary(infoHash);
+    this.library = updateEntry(this.library, infoHash, (e) => ({ ...e, forced: true }));
+    this.options.log.write('info', 'Forced to start, whatever the limits of the queue', infoHash.slice(0, 8));
+    return this.resume(infoHash);
   }
 
   entries(): readonly LibraryEntry[] {
@@ -302,7 +495,10 @@ export class TorrentManager {
     await this.save();
     this.options.log.write('info', `Added ${printable(name) || infoHash}, saving into ${outputDir}`, infoHash.slice(0, 8));
     if (entry.desired === 'running') {
-      this.startRun(entry);
+      this.schedule();
+      if (!this.runs.has(infoHash) && !this.options.offline) {
+        this.options.log.write('info', `Waiting in the queue: ${this.describeSlots(slotKind(entry))}`, infoHash.slice(0, 8));
+      }
     }
     this.changed('added', infoHash);
     return { summary: this.summary(infoHash), existed: false };
@@ -315,20 +511,25 @@ export class TorrentManager {
     await this.save();
     await this.stopRun(infoHash);
     this.options.log.write('info', 'Paused', infoHash.slice(0, 8));
+    this.schedule();
     this.changed();
     return this.summary(infoHash);
   }
 
   /**
-   * Starts a paused or failed torrent again. A complete one stays as it is,
-   * unless it seeds. One whose finished files are gone is downloaded again.
+   * Starts a paused or failed torrent again, or puts it in the queue if
+   * there's no free slot. A complete one stays as it is, unless it seeds. One
+   * whose finished files are gone is downloaded again.
    */
   async resume(infoHash: string): Promise<TorrentSummary> {
     const { missingFiles } = this.entry(infoHash);
+    const before = this.runs.get(infoHash);
+    const wasRunning = before !== undefined && before.retryTimer === undefined && !before.checkOnly;
     this.library = updateEntry(setDesired(this.library, infoHash, 'running'), infoHash, ({ lastError: _, ...rest }) =>
       missingFiles ? startOver(rest) : rest,
     );
     this.failures.delete(infoHash);
+    this.stuck.delete(infoHash);
     if (missingFiles) await this.forgetPieces(infoHash);
     await this.save();
     const run = this.runs.get(infoHash);
@@ -339,9 +540,14 @@ export class TorrentManager {
       await this.stopRun(infoHash); // checking a paused torrent: download now instead
     }
     const entry = this.entry(infoHash);
-    if (shouldRun(entry) && !this.options.offline) {
-      this.startRun(entry);
-      this.options.log.write('info', missingFiles ? 'Downloading it all again, since its files were missing' : 'Resumed', infoHash.slice(0, 8));
+    this.schedule(); // also: a torrent just forced gives up the slot it held
+    if (shouldRun(entry) && !this.options.offline && !wasRunning) {
+      const tag = infoHash.slice(0, 8);
+      if (!this.runs.has(infoHash)) {
+        this.options.log.write('info', `Resumed; waiting in the queue: ${this.describeSlots(slotKind(entry))}`, tag);
+      } else {
+        this.options.log.write('info', missingFiles ? 'Downloading it all again, since its files were missing' : 'Resumed', tag);
+      }
     }
     this.changed();
     return this.summary(infoHash);
@@ -365,14 +571,21 @@ export class TorrentManager {
       throw new ControlError('invalid', 'Only the daemon checks files'); // commands start it first
     }
     const tag = infoHash.slice(0, 8);
+    // One waiting in the queue is only checked, and goes on waiting; one that runs keeps its slot.
+    const queued = this.queueInfo().has(infoHash);
     const restart = async (): Promise<void> => {
-      await this.stopRun(infoHash);
-      const current = this.library.torrents.find((t) => t.infoHash === infoHash);
-      if (!current) return; // removed meanwhile
-      if (current.desired === 'running') {
-        this.startRun(current, { recheck: true });
-      } else {
-        this.startCheck(current);
+      this.holding.add(infoHash);
+      try {
+        await this.stopRun(infoHash);
+        const current = this.library.torrents.find((t) => t.infoHash === infoHash);
+        if (!current) return; // removed meanwhile
+        if (current.desired === 'running' && !queued) {
+          this.startRun(current, { recheck: true });
+        } else {
+          this.startCheck(current);
+        }
+      } finally {
+        this.holding.delete(infoHash);
       }
       this.changed();
     };
@@ -412,11 +625,13 @@ export class TorrentManager {
   /** Stops a torrent and forgets it. Its files stay, unless `deleteFiles`. */
   async remove(infoHash: string, deleteFiles: boolean): Promise<RemoveResult> {
     const entry = this.entry(infoHash);
-    await this.stopRun(infoHash);
     const metadata = deleteFiles ? await this.metadataOf(entry) : undefined;
+    // Out of the library first, so that the queue doesn't start it again as it stops.
     this.library = removeEntry(this.library, infoHash);
     await this.save();
+    await this.stopRun(infoHash);
     this.failures.delete(infoHash);
+    this.stuck.delete(infoHash);
     await this.options.store.removeTorrentFile(infoHash);
     await this.forgetPieces(infoHash);
     this.metadataCache.delete(infoHash);
@@ -427,6 +642,7 @@ export class TorrentManager {
       result = { deleted: { files: found?.files.length ?? 0, bytes: found?.bytes ?? 0 } };
     }
     this.options.log.write('info', `Removed ${printable(entry.name) || infoHash}${deleteFiles ? ', and deleted its files' : ''}`, infoHash.slice(0, 8));
+    this.schedule();
     this.changed('removed', infoHash);
     return result;
   }
@@ -435,6 +651,7 @@ export class TorrentManager {
   async stop(): Promise<void> {
     this.stopping = true;
     clearInterval(this.saveTimer);
+    clearInterval(this.queueTimer);
     await Promise.all([...this.runs.keys()].map((hash) => this.stopRun(hash)));
     await this.save();
   }
@@ -644,6 +861,7 @@ export class TorrentManager {
       done: Promise.resolve(),
       portOffset: options.checkOnly ? -1 : this.portOffset(),
       lastTick: Date.now(),
+      lastPeerAt: Date.now(),
       ...options,
     };
     this.runs.set(entry.infoHash, run);
@@ -711,6 +929,7 @@ export class TorrentManager {
       session.status = 'stopped';
       if (this.runs.get(infoHash) === run) this.runs.delete(infoHash);
       await this.save();
+      this.schedule();
       this.changed();
     }
   }
@@ -728,8 +947,9 @@ export class TorrentManager {
       this.runs.delete(infoHash);
       const current = this.library.torrents.find((t) => t.infoHash === infoHash);
       if (current?.desired === 'running') {
-        this.options.log.write('info', 'Trying again', tag);
-        this.startRun(current);
+        this.schedule();
+        const queued = !this.runs.has(infoHash);
+        this.options.log.write('info', queued ? `Trying again when its turn comes: ${this.describeSlots(slotKind(current))}` : 'Trying again', tag);
         this.changed();
       }
     }, delay);
@@ -764,12 +984,14 @@ export class TorrentManager {
           })();
           void store.saveTorrentFile(infoHash, torrentFileFor(event.rawInfo, trackers)).catch(() => undefined);
         }
+        run.lastPeerAt = Date.now(); // a peer sent it
         void this.save();
       }
       session.handle(event);
       switch (event.type) {
         case 'progress': {
           const p = event.progress;
+          if (p.activePeers > 0) run.lastPeerAt = Date.now();
           if (lastDownloaded !== undefined && p.downloadedBytes > lastDownloaded) {
             run.pending.downloadedBytes += p.downloadedBytes - lastDownloaded;
           }
@@ -780,6 +1002,7 @@ export class TorrentManager {
           break;
         }
         case 'checking': {
+          run.lastPeerAt = Date.now(); // not looking for peers yet
           const { validPieces, totalPieces } = event.progress;
           if (event.progress.checkedPieces < totalPieces) break;
           if (!inPlace) {
@@ -808,7 +1031,9 @@ export class TorrentManager {
             log.write('info', `Done: saved to ${where}${seeding ? '; seeding' : ''}`, tag);
           }
           run.recording = this.recordCompleted(infoHash, session.torrent, where);
+          if (seeding) this.waitToSeed(infoHash, run);
           void this.save();
+          this.schedule(); // its download slot is free
           this.changed();
           break;
         }
@@ -866,6 +1091,7 @@ export class TorrentManager {
         retry = !this.stopping && current?.desired === 'running' && !PERMANENT_ERROR.test(message);
         log.write('warning', `Failed: ${message}${retry ? '' : ' (not retrying; fix it, then resume)'}`, tag);
         if (retry) this.scheduleRetry(infoHash, run);
+        else this.stuck.add(infoHash);
       }
     } finally {
       peerFailures.flush();
@@ -877,6 +1103,20 @@ export class TorrentManager {
     if (!retry && this.runs.get(infoHash) === run) {
       this.runs.delete(infoHash);
     }
+    this.schedule();
     this.changed();
+  }
+
+  /**
+   * A download that has just finished and goes on to seed: if every seeding
+   * slot is taken, it stops and waits for one, as a queued torrent.
+   */
+  private waitToSeed(infoHash: string, run: Run): void {
+    const entry = this.library.torrents.find((t) => t.infoHash === infoHash);
+    if (!entry || entry.forced) return;
+    const others = this.holders('seed').filter((e) => e.infoHash !== infoHash).length;
+    if (others < this.limit('seed')) return;
+    this.options.log.write('info', `Waiting for a seeding slot: ${others} seeding, limit ${this.limit('seed')}`, infoHash.slice(0, 8));
+    setImmediate(() => run.session.controller.abort()); // once the client has finished handling the event
   }
 }

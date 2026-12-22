@@ -32,9 +32,16 @@ export const FILTERS: readonly Filter[] = [
     name: 'Downloading',
     short: 'Down',
     none: 'are downloading',
-    match: (t) => t.state === 'starting' || t.state === 'metadata' || t.state === 'checking' || t.state === 'downloading' || t.state === 'stopped',
+    match: (t) =>
+      t.state === 'starting' ||
+      t.state === 'metadata' ||
+      t.state === 'checking' ||
+      t.state === 'downloading' ||
+      t.state === 'stopped' ||
+      (t.state === 'queued' && t.queue?.kind !== 'seed'),
   },
-  { name: 'Seeding', short: 'Seed', none: 'are seeding', match: (t) => t.state === 'seeding' },
+  // A finished torrent waiting for a seeding slot is with the seeding ones.
+  { name: 'Seeding', short: 'Seed', none: 'are seeding', match: (t) => t.state === 'seeding' || (t.state === 'queued' && t.queue?.kind === 'seed') },
   { name: 'Paused', short: 'Paused', none: 'are paused', match: (t) => t.state === 'paused' },
   { name: 'Done', short: 'Done', none: 'are done', match: (t) => t.state === 'done' },
   { name: 'Errors', short: 'Err', none: 'have failed', match: (t) => t.state === 'failed' },
