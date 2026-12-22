@@ -111,7 +111,7 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
 
   await until(term, /❯ first\.bin +Paused/);
   expect(term.stdin.setRawMode).toHaveBeenCalledWith(true);
-  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d {3}Port any · DHT off$/);
+  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d {3}Port \d+ · DHT off$/); // the port peers reach, not the setting (0)
   term.type('j');
   expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
   term.type('2'); // Downloading: nothing

@@ -455,7 +455,8 @@ export class DashboardApp implements FeedEvents {
     const counts = theme.dim(this.torrentList.length === 0 ? 'no torrents' : statusCounts(this.torrentList));
     const info = this.info;
     const uptime = info ? theme.dim(`up ${formatDuration(now - Date.parse(info.startedAt))}`) : '';
-    const settings = info ? theme.dim(describeSettings(info.settings).slice(0, 2).join(' · ')) : '';
+    // The port peers really reach, which differs from the setting when that port was busy or 0 (Story 46).
+    const settings = info ? theme.dim(describeSettings({ ...info.settings, ...(info.port !== undefined && { port: info.port }) }).slice(0, 2).join(' · ')) : '';
     const join = (...parts: string[]): string => parts.filter((p) => p !== '').join('   ');
     // From everything down to the speeds alone, which matter most.
     const candidates = [
