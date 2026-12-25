@@ -133,7 +133,7 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
   expect(term.stdin.listenerCount('data')).toBe(0);
   expect(await daemonInfo(home)).toBeDefined();
   const ui = JSON.parse(await fs.readFile(path.join(home, 'ui.json'), 'utf8'));
-  expect(ui).toEqual({ filter: 'All', sort: 'name', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Overview', toldHowToStop: true });
+  expect(ui).toEqual({ filter: 'All', sort: 'name', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Summary', toldHowToStop: true });
 
   // The next time, it opens where it was left.
   const again = fakeTerminal();
@@ -152,19 +152,21 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
   const exit = openIn(term, ['dashboard', '--no-color']);
   await until(term, /❯ . first\.bin/);
   term.type('\r');
-  await until(term, /^ first\.bin +Paused $/);
-  await until(term, /^ Info hash {3}[0-9a-f]{40}$/); // the detail arrived
-  expect(term.screen()[3]).toBe(' [Overview]  Files 1   Peers   Trackers 1   Pieces ');
-  term.type('\t');
+  await until(term, /^ ‖ first\.bin +Paused $/);
+  await until(term, /^ \[Summary\] {2}Files 1 {3}Technical details/); // the detail arrived
+  term.type('\x1b[C\x1b[C'); // → →
+  await until(term, /^ Info hash {3}[0-9a-f]{40}$/);
+  expect(term.screen()[4]).toBe('   [General]  Peers   Trackers 1   Pieces ');
+  term.type('\x1b[D');
   await until(term, /^ ❯ first\.bin +16\.4 KB$/);
   expect(term.screen().join('\n')).toContain('How much of each file is done shows while the torrent runs.');
-  term.type('5');
+  term.type('6');
   await until(term, /The piece map is available while the torrent runs\./);
   term.type('c'); // recheck: Story 44's, if this daemon has it
   await until(term, /^ (Recheck isn't available in this version\.|Checking the files of #1 first\.bin again\.)$/);
   term.type(']');
-  await until(term, /^ second\.bin +Paused $/);
-  expect(term.screen()[3]).toMatch(/\[Pieces\]/); // the tab stays
+  await until(term, /^ ‖ second\.bin +Paused $/);
+  expect(term.screen()[4]).toMatch(/\[Pieces\]/); // the tab stays
   term.type('\x1b');
   await until(term, /❯ . second\.bin/);
   expect(term.screen()[0]).toMatch(/2 paused/);
@@ -172,7 +174,7 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
 
   // Removed while it's open: back to the list, saying so.
   term.type('\r');
-  await until(term, /^ second\.bin +Paused $/);
+  await until(term, /^ ‖ second\.bin +Paused $/);
   expect(await main(['remove', '2', '--home', home], captureIO())).toBe(0);
   await until(term, /^ #2 second\.bin was removed\.$/);
   expect(term.screen()[1]).not.toMatch(/2 paused/);
@@ -310,8 +312,8 @@ const python = (() => {
     const run = await inPty([[4, '\r'], [1, '\t'], [1, ']'], [1, '\x1b'], [1, 'q']], 'dashboard');
     expect(run).toMatchObject({ code: 0, restored: true });
     const out = run.output;
-    // In order: real.bin's overview, its files, other.bin's files (the tab stays), and the list again.
-    const overview = out.indexOf('Info hash');
+    // In order: real.bin's summary, its files, other.bin's files (the tab stays), and the list again.
+    const overview = out.indexOf('[Summary]');
     const files = out.indexOf('[Files 1]', overview);
     const next = out.indexOf('other.bin', files);
     const nextFiles = out.indexOf('[Files 1]', next);

@@ -159,15 +159,15 @@ describe('subscriptions', () => {
     expect(await detail).toMatchObject({ infoHash, files: [{ path: 'one.bin' }] });
 
     const logs = await connect();
-    const lines: unknown[] = [];
-    await logs.subscribe(['log'], (event, data) => event === 'log' && lines.push(data), { level: 'warning' });
-    const info = nextEvent(logs, 'log');
+    const lines: Array<{ level: string; message: string }> = [];
+    await logs.subscribe(['log'], (event, data) => event === 'log' && lines.push(data as never), { level: 'warning' });
     await d.manager.resume(infoHash); // logs "Resumed" (info), which this level leaves out
     await d.manager.pause(infoHash);
     const warning = { level: 'warning' as const, message: 'something is wrong' };
     d.log.write(warning.level, warning.message);
-    expect(await info).toMatchObject(warning);
-    expect(lines).toEqual([expect.objectContaining(warning)]);
+    // The torrent may have warned about its tracker first, if it ran long enough.
+    while (!lines.some((l) => l.message === warning.message)) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(lines.every((l) => l.level === 'warning')).toBe(true);
   });
 
   it('drops a subscriber that stops reading, and keeps serving others', async () => {

@@ -19,7 +19,7 @@ import { LIST_HELP, ListView } from './list-view';
 import { openFolder } from './open-folder';
 import { ProcessLike, restoreOnExit, Screen, TerminalOutput } from './screen';
 import { PEER_FLAGS } from './show-tabs';
-import { MIN_SHOW_SIZE, SHOW_HELP, SHOW_TABS, ShowView, tooSmall } from './show-view';
+import { MIN_SHOW_SIZE, SHOW_HELP, SHOW_TABS, ShowView, tabNamed, tooSmall } from './show-view';
 import { SpeedHistory } from './sparkline';
 import { loadUiState, saveUiState, UiState } from './ui-state';
 
@@ -176,7 +176,7 @@ export class DashboardApp implements FeedEvents {
     readonly list: ListView,
     showTab?: string,
   ) {
-    this.showTab = Math.max(0, SHOW_TABS.findIndex((name) => name === showTab));
+    this.showTab = tabNamed(showTab);
     this.actions = new Actions({
       home: options.home,
       theme: options.theme,
@@ -366,6 +366,9 @@ export class DashboardApp implements FeedEvents {
         }
         break;
       }
+      case 'act':
+        this.actions.handleKey(action.key, show.torrent);
+        break;
       case 'recheck':
         void this.recheck(show.torrent);
         break;

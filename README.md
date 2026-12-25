@@ -158,7 +158,8 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 | Key | Action |
 |---|---|
 | `↑` `↓` | Select a torrent. |
-| `Enter` / `Esc` | Open the torrent (overview, files, peers, trackers, pieces) / go back. |
+| `Enter` / `Esc` | Open the torrent / go back. |
+| `←` `→` | On a torrent's page: its summary, files, then the technical details (general, peers, trackers, pieces). `1` to `6` go straight to one. |
 | `a` | Add a torrent. |
 | `p` | Pause or resume. `P` pauses all, `R` resumes all. |
 | `d` | Remove. Asks first, and keeps the files unless you choose otherwise. |

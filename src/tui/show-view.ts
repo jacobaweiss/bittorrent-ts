@@ -1,43 +1,53 @@
-import { formatRate, formatSize, percentText } from '../format';
+import { formatRate, formatSize, wholePercent } from '../format';
 import { displayName, fraction, stateText } from '../list-view';
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { pauseOrResume } from '../torrent-actions';
-import { isRunning, spread } from '../torrent-rows';
+import { isRunning, spread, stateSymbol } from '../torrent-rows';
 import { people, problemText, problemWords, timeLeft } from '../wording';
 import { Key } from './keys';
 import type { Area } from './list-view';
 import {
   FILE_SORTS,
   filesTab,
+  generalTab,
   linesBody,
   message,
-  overviewTab,
   PEER_SORTS,
   peersTab,
   piecesTab,
-  progressBar,
   shortenPath,
   sortedFiles,
+  summaryTab,
   TabBody,
   trackersTab,
 } from './show-tabs';
 import { SpeedSamples } from './sparkline';
 
-export const SHOW_TABS = ['Overview', 'Files', 'Peers', 'Trackers', 'Pieces'] as const;
+/**
+ * Every page, in the order that ← and → go through. Those from `General` on
+ * are inside the "Technical details" tab, which shows them as a second row.
+ */
+export const SHOW_TABS = ['Summary', 'Files', 'General', 'Peers', 'Trackers', 'Pieces'] as const;
+
+/** The page to open for a name saved in `ui.json`; before Story 53 the first one was `Overview`. */
+export function tabNamed(name: string | undefined): number {
+  return Math.max(0, SHOW_TABS.findIndex((tab) => tab === name));
+}
 
 /** The smallest room the show view draws in: a 40×12 terminal, whose last column `Screen` leaves free. */
 export const MIN_SHOW_SIZE = { width: 39, height: 12 };
 
 /** What a key in the show view asks of the dashboard. */
-export type ShowAction = { type: 'back' } | { type: 'quit' } | { type: 'step'; by: -1 | 1 } | { type: 'recheck' };
+export type ShowAction = { type: 'back' } | { type: 'quit' } | { type: 'step'; by: -1 | 1 } | { type: 'recheck' } | { type: 'act'; key: Key };
 
 /** Every key of the show view, for the `?` overlay. */
 export const SHOW_HELP: ReadonlyArray<[string, string]> = [
-  ['Tab  Shift+Tab  1-5', 'Overview, files, peers, trackers, pieces'],
+  ['← →  Tab  1-6', 'Summary, files, then the technical details: general, peers (seeders too), trackers, pieces'],
+  ['↑ ↓  j k  PgUp PgDn', 'Choose an action, a file or a peer, or scroll'],
+  ['Enter', 'On the summary: do the chosen action'],
   ['[  ]', 'The previous or next torrent in the list'],
-  ['↑ ↓  j k  PgUp PgDn', 'Select a file or a peer, or scroll'],
   ['g G  Home End', 'The first or the last'],
   ['s', 'Sort the files or the peers'],
   ['c', 'Check every piece on disk again'],
@@ -46,12 +56,15 @@ export const SHOW_HELP: ReadonlyArray<[string, string]> = [
   ['Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
 ];
 
+const SUMMARY = 0;
 const FILES = 1;
-const PEERS = 2;
+const TECHNICAL = 2;
+const PEERS = 3;
+const TRACKERS = 4;
 
 /**
- * Everything about one torrent (Story 42): a header that stays, and five
- * tabs. It draws from the list's summary until the first detail arrives, and
+ * Everything about one torrent (Stories 42 and 53): a header that stays, and
+ * the pages in `SHOW_TABS`. It draws from the list's summary until the first detail arrives, and
  * keeps each tab's selection on its file or peer while the rows re-sort.
  */
 export class ShowView {
@@ -107,9 +120,15 @@ export class ShowView {
         return { type: 'step', by: 1 };
       case 'c':
         return { type: 'recheck' };
+      case 'enter': {
+        const action = this.tab === SUMMARY ? this.lastBody?.key?.(this.selectedIndex[SUMMARY]!) : undefined;
+        return action ? { type: 'act', key: action } : undefined;
+      }
+      case 'right':
       case 'tab':
         this.tab = (this.tab + 1) % SHOW_TABS.length;
         break;
+      case 'left':
       case 'shift-tab':
         this.tab = (this.tab + SHOW_TABS.length - 1) % SHOW_TABS.length;
         break;
@@ -140,17 +159,17 @@ export class ShowView {
         this.move(Infinity);
         break;
       default:
-        if (/^[1-5]$/.test(key)) this.tab = Number(key) - 1;
+        if (/^[1-6]$/.test(key)) this.tab = Number(key) - 1;
         break;
     }
     return undefined;
   }
 
   private selectable(): boolean {
-    return this.tab === FILES || this.tab === PEERS;
+    return this.tab === SUMMARY || this.tab === FILES || this.tab === PEERS;
   }
 
-  /** Moves the selection (files, peers) or scrolls (the other tabs). */
+  /** Moves the selection (actions, files, peers) or scrolls (the other tabs). */
   private move(by: number): void {
     const body = this.lastBody;
     if (!body || body.count === 0) return;
@@ -168,9 +187,9 @@ export class ShowView {
   render(area: Area): string[] {
     const { width, height, theme } = area;
     const header = this.header(area);
-    const tabs = this.tabsLine(area);
+    const tabs = this.tabLines(area);
     const gap = height >= 18 ? [''] : [];
-    const bodyHeight = Math.max(0, height - header.length - 1 - gap.length);
+    const bodyHeight = Math.max(0, height - header.length - tabs.length - gap.length);
     const body = this.body({ ...area, height: bodyHeight });
     this.lastBody = body;
     let rows = Math.max(1, bodyHeight - body.head.length - body.foot.length);
@@ -197,7 +216,7 @@ export class ShowView {
     for (let i = first; i < Math.min(body.count, first + rows); i += 1) shown.push(body.row(i, i === selected));
     const more = body.count > rows ? theme.dim(` ${first + 1}–${first + shown.length} of ${body.count}`) : undefined;
     const foot = more !== undefined && body.foot.length === 0 ? [more] : body.foot;
-    const lines = [...header, tabs, ...gap, ...body.head, ...shown];
+    const lines = [...header, ...tabs, ...gap, ...body.head, ...shown];
     // The foot at the bottom of the room, or right under the rows when the rows don't fill it.
     while (lines.length + foot.length < height && body.count > rows) lines.push('');
     return [...lines, ...foot].slice(0, height).map((line) => truncate(line, width));
@@ -207,64 +226,70 @@ export class ShowView {
   private body(area: Area): TabBody {
     const { theme } = area;
     const detail = this.detail;
+    if (this.tab === SUMMARY) return summaryTab(this.torrent, area, this.homedir);
     if (!detail) return linesBody([theme.dim(' Loading…')]);
-    if (this.tab === 0) return overviewTab(detail, this.history(detail.infoHash), area, this.homedir);
+    if (this.tab === TECHNICAL) return generalTab(detail, this.history(detail.infoHash), area, this.homedir);
     if (detail.pieceCount === undefined) {
-      return message(area, `${SHOW_TABS[this.tab]}: available once its details arrive.`, 'Until then, only the overview has something to show.');
+      return message(area, `${SHOW_TABS[this.tab]}: available once its details arrive.`, 'Until then, only the summary and the general details have something to show.');
     }
     switch (this.tab) {
       case FILES:
         return filesTab(detail, this.fileSort, area);
       case PEERS:
         return peersTab(detail, this.peerSort, area);
-      case 3:
+      case TRACKERS:
         return trackersTab(detail, area);
       default:
         return piecesTab(detail, area);
     }
   }
 
-  /** Name and status, progress, then speeds and peers. */
+  /** Name and status, progress, then what's going on now. */
   private header({ theme, width, now }: Area): string[] {
     const t = this.torrent;
     const status = stateText(t, theme, now);
     const name = theme.heading(displayName(t));
-    const first = spread([` ${truncate(name, Math.max(1, width - visibleWidth(status) - 4))}`], `${status} `, width);
+    const first = spread([` ${stateSymbol(t, theme)} ${truncate(name, Math.max(1, width - visibleWidth(status) - 6))}`], `${status} `, width);
     const f = fraction(t);
     let progress: string;
     if (f === undefined || t.size === undefined) {
       progress = theme.dim(' Size not known until its details arrive');
     } else {
       const amounts = `  ${formatSize(t.doneBytes)} of ${formatSize(t.size)}`;
-      const pct = percentText(f).padStart(6);
+      const pct = wholePercent(f).padStart(4);
       const barWidth = Math.max(8, width - 1 - pct.length - 1 - amounts.length);
-      progress = ` ${progressBar(f, barWidth, theme)} ${f >= 1 ? theme.good(pct) : theme.heading(pct)}${amounts}`;
+      progress = ` ${theme.bar(f, barWidth, f >= 1 ? 'good' : 'download')} ${f >= 1 ? theme.good(pct) : theme.heading(pct)}${amounts}`;
     }
     const running = isRunning(t);
     const parts = [
-      running && t.state !== 'seeding' ? theme.download(`↓ ${formatRate(t.downloadSpeed)}`) : '',
-      running ? theme.upload(`↑ ${formatRate(t.uploadSpeed)}`) : '',
       t.etaSeconds !== undefined && t.state === 'downloading' ? timeLeft(t.etaSeconds) : '',
+      running && t.state !== 'seeding' && t.downloadSpeed > 0 ? theme.download(formatRate(t.downloadSpeed)) : '',
       t.peers && t.state === 'downloading' ? `connected to ${people(t.peers)}` : '',
+      running && t.uploadSpeed > 0 ? theme.dim(`sharing ${formatRate(t.uploadSpeed)}`) : '',
     ].filter((p) => p !== '');
-    return [first, progress, ` ${parts.join('  ')}`];
+    return [first, progress, ` ${parts.join(' · ')}`];
   }
 
-  private tabsLine({ theme, width }: Area): string {
+  /** The three tabs, and below them the pages of the technical details while one is open. */
+  private tabLines({ theme, width }: Area): string[] {
     const d = this.detail;
     const trackers = d?.trackerList ? d.trackerList.length + (d.dht ? 1 : 0) + (d.pex ? 1 : 0) : d?.trackers?.length;
-    const counts = [undefined, d?.files?.length, d?.peerList?.length, trackers, undefined];
+    const counts = [undefined, d?.files?.length, undefined, d?.peerList?.length, trackers, undefined];
     // The open tab is in brackets, so that it shows without color too.
-    const tab = (name: string, i: number, count: boolean): string => {
-      const n = count && counts[i] !== undefined ? ` ${counts[i]}` : '';
-      return i === this.tab ? theme.heading(theme.download(`[${name}${n}]`)) : ` ${name}${theme.dim(n)} `;
+    const tab = (name: string, open: boolean, n?: number): string => {
+      const count = n === undefined ? '' : ` ${n}`;
+      return open ? theme.heading(theme.download(`[${name}${count}]`)) : ` ${name}${theme.dim(count)} `;
     };
-    const options = [
-      ` ${SHOW_TABS.map((name, i) => tab(name, i, true)).join(' ')}`,
-      ` ${SHOW_TABS.map((name, i) => tab(name, i, false)).join('')}`,
-      ` ${tab(SHOW_TABS[this.tab] as string, this.tab, true)} ${theme.dim(`${this.tab + 1}/5  tab: next`)}`,
-    ];
-    return options.find((o) => visibleWidth(o) <= width) ?? (options.at(-1) as string);
+    const page = (i: number, count = true): string => tab(SHOW_TABS[i] as string, i === this.tab, count ? counts[i] : undefined);
+    const technical = this.tab >= TECHNICAL;
+    const fit = (options: string[]): string => options.find((o) => visibleWidth(o) <= width) ?? (options.at(-1) as string);
+    const top = fit([
+      ` ${page(SUMMARY)} ${page(FILES)} ${tab('Technical details', technical)}`,
+      ` ${page(SUMMARY, false)}${page(FILES, false)}${tab('Technical', technical)}`,
+    ]);
+    if (!technical) return [top];
+    const inside = SHOW_TABS.map((_, i) => i).slice(TECHNICAL);
+    return [top, fit([`   ${inside.map((i) => page(i)).join(' ')}`, ` ${inside.map((i) => page(i, false)).join('')}`])];
   }
 
   /** What the status line shows when nothing else needs it: the selected file's full path, or the torrent's error. */
@@ -275,7 +300,7 @@ export class ShowView {
       if (file) return ` ${shortenPath(printable(file.path), Math.max(1, width - 1))}`;
     }
     const t = this.torrent;
-    if (t.state === 'failed') return truncate(` ${theme.error(printable(problemText(problemWords(t, 'press p'))))}`, width);
+    if (t.state === 'failed' && this.tab !== SUMMARY) return truncate(` ${theme.error(printable(problemText(problemWords(t, 'press p'))))}`, width);
     return undefined;
   }
 
@@ -283,12 +308,21 @@ export class ShowView {
   keys(): string[][] {
     const sort =
       this.tab === FILES ? [`s sort: ${FILE_SORTS[this.fileSort]?.label}`] : this.tab === PEERS ? [`s sort: ${PEER_SORTS[this.peerSort]?.label}`] : [];
+    const pause = this.torrent.state === 'done' ? [] : [`p ${pauseOrResume(this.torrent)}`];
+    if (this.tab === SUMMARY) {
+      return [
+        ['←→ tabs', '↑↓ choose', 'enter do it', '[ ] other torrents', '? keys', 'esc back'],
+        ['←→ tabs', '↑↓ choose', 'enter do it', '? keys', 'esc back'],
+        ['←→ tabs', '? keys', 'esc back'],
+        ['? keys', 'esc back'],
+      ];
+    }
     const move = this.selectable() ? '↑↓ select' : '↑↓ scroll';
     return [
-      ['tab next tab', '[ ] prev/next', move, ...sort, `p ${pauseOrResume(this.torrent)}`, 'd remove', 'c recheck', '? keys', 'esc back'],
-      ['tab next tab', '[ ] prev/next', move, ...sort, 'c recheck', '? keys', 'esc back'],
-      ['tab next tab', '[ ] prev/next', ...sort, '? keys', 'esc back'],
-      ['tab next tab', '? keys', 'esc back'],
+      ['←→ tabs', move, ...sort, '[ ] other torrents', ...pause, 'd remove', 'c recheck', '? keys', 'esc back'],
+      ['←→ tabs', move, ...sort, '[ ] other torrents', '? keys', 'esc back'],
+      ['←→ tabs', move, ...sort, '? keys', 'esc back'],
+      ['←→ tabs', '? keys', 'esc back'],
       ['? keys', 'esc back'],
     ];
   }

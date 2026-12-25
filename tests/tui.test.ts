@@ -238,7 +238,7 @@ describe('dashboard frames', () => {
     expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  d remove  / find  ? keys  q quit');
     expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  ? keys  q quit');
     dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
-    expect(dash.render(100, 24, NOW)[0]).toMatch(/^ debian\.iso +Downloading $/);
+    expect(dash.render(100, 24, NOW)[0]).toMatch(/^ ↓ debian\.iso +Downloading $/);
   });
 
   it('explains an empty library', () => {

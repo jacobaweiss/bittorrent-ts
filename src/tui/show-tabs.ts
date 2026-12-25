@@ -1,12 +1,14 @@
 import * as path from 'path';
 import { formatBytes, formatDuration, formatRate, formatSize, percentText } from '../format';
 import { displayPath, formatTime, ratio } from '../list-view';
-import { AnnounceStatus, FileDetail, PeerDetail, PeerSource, TorrentDetail } from '../summary';
+import { AnnounceStatus, FileDetail, PeerDetail, PeerSource, TorrentDetail, TorrentSummary } from '../summary';
 import { charWidth, padEnd, padStart, truncate, visibleWidth } from '../text-width';
-import { filledCells, printable, Theme } from '../theme';
+import { printable, Theme } from '../theme';
 import type { Area } from './list-view';
 import { sparkline, SpeedSamples } from './sparkline';
-import { problemRows } from '../wording';
+import { pauseOrResume } from '../torrent-actions';
+import { problemRows, problemWords } from '../wording';
+import { wrapText } from './dialog';
 
 /**
  * The tabs of the show view (Story 42), each a pure function of a
@@ -36,17 +38,6 @@ export interface TabBody {
 /** A tab that's only a few lines. */
 export function linesBody(lines: string[], foot: string[] = []): TabBody {
   return { head: [], count: lines.length, row: (i) => lines[i] ?? '', foot };
-}
-
-/** A progress bar, `[####....]` without color. */
-export function progressBar(fraction: number, width: number, theme: Theme): string {
-  const f = Math.min(1, Math.max(0, fraction));
-  if (plainGlyphs(theme)) {
-    const inner = Math.max(1, width - 2);
-    const filled = filledCells(f, inner);
-    return `[${'#'.repeat(filled)}${'.'.repeat(inner - filled)}]`;
-  }
-  return theme.bar(f, width, f >= 1 ? 'good' : 'download');
 }
 
 /** `4m 12s`, `12s`, `1h 4m` or `2d 3h`: a time span for people, to the nearest second. */
@@ -159,10 +150,59 @@ export function message({ theme, width }: Area, text: string, hint?: string): Ta
   return linesBody([...wrap(text, width), ...(hint !== undefined ? ['', ...wrap(hint, width).map((l) => theme.dim(l))] : [])]);
 }
 
-// Overview
+// Summary
+
+/** What can be done with the torrent now, by the key that does it. */
+export function summaryActions(t: TorrentSummary): Array<{ key: string; label: string }> {
+  const pause = t.missingFiles ? 'Download it again' : t.state === 'failed' ? 'Try again now' : pauseOrResume(t) === 'pause' ? 'Pause' : 'Resume';
+  return [
+    ...(t.state === 'done' ? [] : [{ key: 'p', label: pause }]),
+    ...(t.missingFiles ? [] : [{ key: 'O', label: 'Open folder' }]),
+    { key: 'd', label: 'Remove' },
+  ];
+}
+
+/**
+ * What matters to someone who only wants the file: any problem, where it is,
+ * how big, since when; then what they can do, to choose with the arrows.
+ */
+export function summaryTab(t: TorrentSummary & Pick<Partial<TorrentDetail>, 'files'>, area: Area, homedir?: string): TabBody {
+  const { theme, width, height } = area;
+  const labelWidth = 12;
+  const room = Math.max(1, width - labelWidth - 1);
+  const row = (label: string, value: string): string => ` ${theme.label(label.padEnd(labelWidth))}${value}`;
+  const rows: string[] = [];
+  if (t.state === 'failed') {
+    const { what, todo } = problemWords(t, 'press p');
+    for (const [label, text, color] of [['Problem', what, theme.error], ['What to do', todo, String]] as const) {
+      if (text !== undefined) wrapText(printable(text), room, 3).forEach((line, i) => rows.push(row(i === 0 ? label : '', color(line))));
+    }
+  }
+  const files = t.files?.length ?? 0;
+  rows.push(row(t.state === 'done' || t.state === 'seeding' ? 'Saved in' : 'Saving in', truncatePath(displayPath(t.outputPath ?? t.outputDir + path.sep, homedir), room)));
+  if (t.size !== undefined) rows.push(row('Size', `${formatSize(t.size)}${files > 1 ? ` in ${files} files` : ''}`));
+  if (t.uploadedBytes > 0) rows.push(row('Shared', `${formatSize(t.uploadedBytes)} with others so far`));
+  rows.push(row('Added', formatTime(t.addedAt)));
+  if (t.completedAt !== undefined) rows.push(row('Finished', formatTime(t.completedAt)));
+  const actions = summaryActions(t);
+  // In a small terminal the actions stay, and the last rows go.
+  const head = rows.length + 1 + actions.length <= height ? [...rows, ''] : rows.slice(0, Math.max(0, height - actions.length));
+  return {
+    head,
+    count: actions.length,
+    key: (i) => actions[i]?.key ?? '',
+    row(i, selected) {
+      const action = actions[i];
+      return ` ${marker(selected, theme)} ${padEnd(selected ? theme.heading(action?.label ?? '') : (action?.label ?? ''), 18)} ${theme.dim(action?.key ?? '')}`;
+    },
+    foot: [],
+  };
+}
+
+// General
 
 /** Everything about the torrent, in two columns from 100 wide, with the speed sparklines underneath. */
-export function overviewTab(t: TorrentDetail, history: SpeedSamples, area: Area, homedir?: string): TabBody {
+export function generalTab(t: TorrentDetail, history: SpeedSamples, area: Area, homedir?: string): TabBody {
   const { theme, width } = area;
   const labelWidth = 12;
   const row = (label: string, value: string): string => ` ${theme.label(label.padEnd(labelWidth))}${value}`;
@@ -258,7 +298,7 @@ export function filesTab(t: TorrentDetail, sort: number, { theme, width }: Area)
     if (f.doneBytes === undefined) return '';
     const fraction = fileFraction(f);
     const pct = padStart(fraction >= 1 ? theme.good('100%') : percentText(fraction), 6);
-    return `  ${barWidth > 0 ? `${progressBar(fraction, barWidth, theme)} ` : ''}${pct}`;
+    return `  ${barWidth > 0 ? `${theme.bar(fraction, barWidth, fraction >= 1 ? 'good' : 'download')} ` : ''}${pct}`;
   };
   const head = [theme.dim(`   ${padEnd('Path', pathWidth)}  ${padStart('Size', 9)}${known ? `  ${padStart('Done', progressWidth)}` : ''}`)];
   const foot: string[] = [];

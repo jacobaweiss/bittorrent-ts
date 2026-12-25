@@ -438,7 +438,7 @@ describe('dialogs in the dashboard', () => {
     app.handleKey('j');
     app.handleKey('enter');
     expect(app.shown?.infoHash).toBe(hash(2));
-    expect(app.render(120, 30).at(-1)).toMatch(/p pause {2}d remove/);
+    expect(app.render(120, 30).join('\n')).toMatch(/❯ Pause +p\n[^]*Remove +d/);
     app.handleKey('d');
     expect(app.render(120, 30).join('\n')).toContain('Remove "torrent-2.iso"?');
     app.handleKey('escape');

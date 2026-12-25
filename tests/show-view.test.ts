@@ -1,13 +1,14 @@
 /** The show view of one torrent (Story 42): its tabs, the piece map, sparklines, and moving around in it. */
 import { EventEmitter } from 'events';
 import type { DaemonInfo } from '../src/daemon';
+import { FAILURE_CODES } from '../src/errors';
 import { PeerDetail, TorrentDetail, TorrentSummary } from '../src/summary';
 import { stripColor, visibleWidth } from '../src/text-width';
 import { createTheme, PLAIN_THEME, Theme } from '../src/theme';
 import { DashboardApp } from '../src/tui/dashboard-app';
 import { ListView } from '../src/tui/list-view';
-import { peerAddress, peerFlags, pieceCells, piecesTab, shortDuration, shortenPath, truncateMiddle } from '../src/tui/show-tabs';
-import { ShowView } from '../src/tui/show-view';
+import { peerAddress, peerFlags, pieceCells, piecesTab, shortDuration, shortenPath, summaryActions, truncateMiddle } from '../src/tui/show-tabs';
+import { SHOW_TABS, ShowView, tabNamed } from '../src/tui/show-view';
 import { HISTORY_SECONDS, sparkline, SpeedHistory } from '../src/tui/sparkline';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
@@ -140,19 +141,19 @@ describe('the show view', () => {
   it('has a header on every tab: name, status, progress, speeds, ETA, peers and ratio', () => {
     const v = view(detail());
     const lines = v.render(area(100, 30));
-    expect(lines[0]).toMatch(/^ ubuntu\.iso +Downloading $/);
-    expect(lines[1]).toMatch(/^ \[#+\.+\] {2}45\.0% {2}47\.2 MB of 104\.9 MB$/);
+    expect(lines[0]).toMatch(/^ ↓ ubuntu\.iso +Downloading $/);
+    expect(lines[1]).toMatch(/^ ━+─+ {2}45% {2}47\.2 MB of 104\.9 MB$/);
     expect(visibleWidth(lines[1] as string)).toBe(100);
-    expect(lines[2]).toBe(' ↓ 1.6 MB/s  ↑ 204.8 KB/s  about 4 minutes left  connected to 3 people');
-    expect(lines[3]).toBe(' [Overview]  Files 3   Peers 3   Trackers 4   Pieces ');
-    v.handleKey('5');
-    expect(v.render(area(100, 30))[3]).toBe('  Overview   Files 3   Peers 3   Trackers 4  [Pieces]');
-    expect(v.render(area(40, 12))[3]).toMatch(/^ \[Pieces\] 5\/5 {2}tab: next$/);
+    expect(lines[2]).toBe(' about 4 minutes left · 1.6 MB/s · connected to 3 people · sharing 204.8 KB/s');
+    expect(lines[3]).toBe(' [Summary]  Files 3   Technical details ');
+    v.handleKey('6');
+    expect(v.render(area(100, 30)).slice(3, 5)).toEqual(['  Summary   Files 3  [Technical details]', '    General   Peers 3   Trackers 4  [Pieces]']);
+    expect(v.render(area(39, 12)).slice(3, 5)).toEqual(['  Summary  Files [Technical]', '  General  Peers  Trackers [Pieces]']);
   });
 
-  it('shows the overview in two columns from 100 wide, one below, with the speed sparklines', () => {
+  it('shows the general details in two columns from 100 wide, one below, with the speed sparklines', () => {
     const history = { down: Array.from({ length: 120 }, (_, i) => i * 1000), up: Array.from({ length: 120 }, () => 0) };
-    const wide = view(detail(), 0, history).render(area(100, 40));
+    const wide = view(detail(), 2, history).render(area(100, 40));
     expect(wide).toContain(' Saving to   ~/Downloads/ubuntu');
     expect(wide).toContain(` Info hash   ${hash(1)}`);
     expect(wide.find((l) => l.startsWith(' Size'))).toMatch(/^ Size {8}104\.9 MB +Pieces {6}400 of 256\.0 KiB$/);
@@ -166,22 +167,22 @@ describe('the show view', () => {
     expect(visibleWidth(down)).toBeLessThanOrEqual(100);
     expect(wide.find((l) => l.startsWith(' ↑ last 2 min'))).toMatch(/^ ↑ last 2 min_+ {2}peak 0 B\/s$/);
 
-    const narrow = view(detail(), 0, history).render(area(80, 40));
+    const narrow = view(detail(), 2, history).render(area(80, 40));
     expect(narrow).toContain(' Size        104.9 MB');
     expect(narrow).toContain(' Pieces      400 of 256.0 KiB');
     // With color, the blocks.
-    const colored = view(detail(), 0, history).render(area(80, 40, createTheme(true))).map(stripColor);
+    const colored = view(detail(), 2, history).render(area(80, 40, createTheme(true))).map(stripColor);
     expect(colored.find((l) => l.startsWith(' ↓ last 2 min'))).toMatch(/^ ↓ last 2 min▂+▃+.*█+ {2}peak/);
-    expect(view(detail()).render(area(80, 40))).toContain(' Speeds      shown from the next second');
+    expect(view(detail(), 2).render(area(80, 40))).toContain(' Speeds      shown from the next second');
   });
 
   it('lists the files with sizes and progress, shortens long paths in the middle, sorts, and shows the full path below', () => {
     const v = view(detail(), 1);
     let lines = v.render(area(80, 20));
     expect(lines[5]).toMatch(/^ {3}Path +Size +Done$/);
-    expect(lines[6]).toMatch(/^ ❯ ubuntu\/casper\/filesystem\.squashfs +94\.4 MB {2}\[#{5}\.{6}\] {2}44\.4%$/);
-    expect(lines[7]).toMatch(/^ {3}ubuntu\/…\/linux-image-6\.8\.0-generic_amd64\.deb +10\.5 MB {2}\[\.{11}\] {3}0\.0%$/);
-    expect(lines[8]).toMatch(/^ {3}ubuntu\/README +230 B {2}\[#{11}\] {3}100%$/);
+    expect(lines[6]).toMatch(/^ ❯ ubuntu\/casper\/filesystem\.squashfs +94\.4 MB {2}━{6}─{7} {2}44\.4%$/);
+    expect(lines[7]).toMatch(/^ {3}ubuntu\/…\/linux-image-6\.8\.0-generic_amd64\.deb +10\.5 MB {2}─{13} {3}0\.0%$/);
+    expect(lines[8]).toMatch(/^ {3}ubuntu\/README +230 B {2}━{13} {3}100%$/);
     expect(v.statusText(PLAIN_THEME, 80)).toBe(' ubuntu/casper/filesystem.squashfs');
     v.handleKey('j');
     v.render(area(80, 20));
@@ -196,44 +197,44 @@ describe('the show view', () => {
     v.handleKey('s'); // by progress
     expect(v.render(area(80, 20))[6]).toMatch(/README/);
     // A single-file torrent: one row.
-    expect(text(view(detail({ files: [{ path: 'ubuntu.iso', size: 100, doneBytes: 50, percent: 50 }] }), 1))).toMatch(/❯ ubuntu\.iso +100 B {2}\[#+\.+\] {2}50\.0%/);
+    expect(text(view(detail({ files: [{ path: 'ubuntu.iso', size: 100, doneBytes: 50, percent: 50 }] }), 1))).toMatch(/❯ ubuntu\.iso +100 B {2}━+─+ {2}50\.0%/);
   });
 
   it('lists the peers with their flags, fastest first, IPv6 in brackets, keeping the selection on its peer as they re-sort', () => {
-    const v = view(detail(), 2);
+    const v = view(detail(), 3);
     let lines = v.render(area(100, 20));
-    expect(lines[5]).toMatch(/^ {3}Address +Client +Flags +Has +↓ +↑ +From$/);
-    expect(lines[6]).toMatch(/^ ❯ 10\.0\.0\.3:6881 +qBittorrent 4\.6\.5 +DUOI +50% +3\.0 KB\/s +- +incoming$/);
-    expect(lines[7]).toMatch(/^ {3}\[2001:db8::2\]:6881 +qBittorrent 4\.6\.5 +dX +50% +2\.0 KB\/s +- +PEX$/);
-    expect(lines[8]).toMatch(/^ {3}10\.0\.0\.1:6881 .* D +50% +1\.0 KB\/s +- +tracker$/);
+    expect(lines[6]).toMatch(/^ {3}Address +Client +Flags +Has +↓ +↑ +From$/);
+    expect(lines[7]).toMatch(/^ ❯ 10\.0\.0\.3:6881 +qBittorrent 4\.6\.5 +DUOI +50% +3\.0 KB\/s +- +incoming$/);
+    expect(lines[8]).toMatch(/^ {3}\[2001:db8::2\]:6881 +qBittorrent 4\.6\.5 +dX +50% +2\.0 KB\/s +- +PEX$/);
+    expect(lines[9]).toMatch(/^ {3}10\.0\.0\.1:6881 .* D +50% +1\.0 KB\/s +- +tracker$/);
     v.handleKey('j'); // the IPv6 one
     v.setDetail(detail({ peerList: [peer(1, { downloadSpeed: 9000 }), peer(2, { ip: '2001:db8::2', downloadSpeed: 1 }), peer(3)] }));
     lines = v.render(area(100, 20));
-    expect(lines[8]).toMatch(/^ ❯ \[2001:db8::2\]:6881/); // last now, still selected
+    expect(lines[9]).toMatch(/^ ❯ \[2001:db8::2\]:6881/); // last now, still selected
     v.handleKey('s');
     expect(v.keys()[0]).toContain('s sort: ↑ speed');
     // Narrow: the least useful columns go first.
-    expect(view(detail(), 2).render(area(40, 12))[4]).toMatch(/^ {3}Address +↓$/);
+    expect(view(detail(), 3).render(area(40, 12))[5]).toMatch(/^ {3}Address +↓$/);
   });
 
   it('lists the trackers, then DHT and PEX, with errors underneath', () => {
-    const lines = view(detail(), 3).render(area(100, 20));
-    expect(lines[5]).toMatch(/^ {3}Tier +Status +Peers +Seed\/leech +Last +Next +Tracker$/);
-    expect(lines[6]).toMatch(/^ {6}1 {2}Working +50 +900\/30 {2}2m 0s ago {3}in 4m 12s {4}https:\/\/torrent\.ubuntu\.com\/announce$/);
-    expect(lines[7]).toMatch(/^ {6}2 {2}Error +- +- {2}30s ago +- +udp:\/\/bad\.example:80$/);
-    expect(lines[8]).toMatch(/^ +Connection refused$/);
-    expect(lines[9]).toMatch(/^ +Working +25 +- {2}1m 30s ago +- +DHT \(120 nodes\)$/);
-    expect(lines[10]).toMatch(/^ +Working +7 .*PEX$/);
+    const lines = view(detail(), 4).render(area(100, 20));
+    expect(lines[6]).toMatch(/^ {3}Tier +Status +Peers +Seed\/leech +Last +Next +Tracker$/);
+    expect(lines[7]).toMatch(/^ {6}1 {2}Working +50 +900\/30 {2}2m 0s ago {3}in 4m 12s {4}https:\/\/torrent\.ubuntu\.com\/announce$/);
+    expect(lines[8]).toMatch(/^ {6}2 {2}Error +- +- {2}30s ago +- +udp:\/\/bad\.example:80$/);
+    expect(lines[9]).toMatch(/^ +Connection refused$/);
+    expect(lines[10]).toMatch(/^ +Working +25 +- {2}1m 30s ago +- +DHT \(120 nodes\)$/);
+    expect(lines[11]).toMatch(/^ +Working +7 .*PEX$/);
   });
 
   it('draws the piece map with pieces in progress, its legend and the count', () => {
-    const lines = view(detail(), 4).render(area(60, 20));
-    const map = lines.slice(5, -2);
+    const lines = view(detail(), 5).render(area(60, 20));
+    const map = lines.slice(6, -2);
     expect(map.join('')).toMatch(/^ #{58} #{58} #{58} #{6}\+\+\.+/);
     expect(lines.at(-2)).toBe(' 180 of 400 pieces · 2 downloading');
     expect(lines.at(-1)).toBe(' # have  . missing  + downloading');
     // In a smaller room, groups of pieces.
-    const small = view(detail(), 4).render(area(39, 12));
+    const small = view(detail(), 5).render(area(39, 12));
     expect(small.at(-2)).toMatch(/^ 180 of 400 pieces · 2 downloading · \d…$/);
     expect(small.at(-1)).toBe(' # have : some . missing + downloading');
   });
@@ -275,35 +276,37 @@ describe('the show view', () => {
     let body = text(v, 80, 24);
     expect(body).toMatch(/❯ ubuntu\/casper\/filesystem\.squashfs +94\.4 MB\n/);
     expect(body).toContain('How much of each file is done shows while the torrent runs.');
-    v.handleKey('3');
+    v.handleKey('4');
     body = text(v, 80, 24);
     expect(body).toContain("No peers: the torrent isn't running.");
     expect(body).toContain('Resume it to connect to peers.');
-    v.handleKey('4');
+    v.handleKey('5');
     body = text(v, 80, 24);
     expect(body).toContain(' -  https://torrent.ubuntu.com/announce');
     expect(body).toContain("Not announcing: the torrent isn't running.");
-    v.handleKey('5');
+    v.handleKey('6');
     expect(text(v, 80, 24)).toContain('The piece map is available while the torrent runs.');
     // What Story 44 saves for a stopped torrent is drawn as it is.
-    const saved = view(paused({ pieces: { done: 10, missing: 390, inProgress: [], bitfield: bitfield(10) } }), 4);
+    const saved = view(paused({ pieces: { done: 10, missing: 390, inProgress: [], bitfield: bitfield(10) } }), 5);
     expect(text(saved, 80, 24)).toContain('10 of 400 pieces');
     // A done torrent has every piece.
-    const done = view(paused({ state: 'done', doneBytes: 400 * PIECE, files: detail().files?.map((f) => ({ ...f, doneBytes: f.size, percent: 100 })) }), 4);
+    const done = view(paused({ state: 'done', doneBytes: 400 * PIECE, files: detail().files?.map((f) => ({ ...f, doneBytes: f.size, percent: 100 })) }), 5);
     expect(text(done, 80, 24)).toContain('400 of 400 pieces');
   });
 
-  it('shows a magnet link without metadata on the overview only, and "Loading…" before the first detail', () => {
+  it('shows a magnet link without metadata on the summary and general pages only, and "Loading…" before the first detail', () => {
     const magnet = view(paused({ state: 'metadata', source: 'torrent', size: undefined, pieceCount: undefined, pieceLength: undefined, files: undefined, peerList: [] }));
     expect(magnet.render(area(80, 24))[1]).toBe(' Size not known until its details arrive');
+    expect(text(magnet, 80, 24)).toContain('Saving in');
+    magnet.handleKey('3');
     expect(text(magnet, 80, 24)).toContain(' Size        not known yet');
-    for (const tab of ['2', '3', '4', '5']) {
+    for (const tab of ['2', '4', '5', '6']) {
       magnet.handleKey(tab);
       expect(text(magnet, 80, 24)).toMatch(/(Files|Peers|Trackers|Pieces): available once its details arrive\./);
     }
     const loading = new ShowView(detail(), 1);
     const lines = loading.render(area(80, 24));
-    expect(lines[0]).toMatch(/^ ubuntu\.iso +Downloading $/);
+    expect(lines[0]).toMatch(/^ ↓ ubuntu\.iso +Downloading $/);
     expect(lines[5]).toBe(' Loading…');
     loading.setDetail(detail({ infoHash: hash(2), name: 'another' })); // not this one's
     expect(loading.render(area(80, 24))[5]).toBe(' Loading…');
@@ -311,7 +314,7 @@ describe('the show view', () => {
 
   it('scrolls 500 peers smoothly: a redraw takes under 16 ms', () => {
     const many = detail({ peerList: Array.from({ length: 500 }, (_, i) => peer(i + 1, { client: `Client ${i}`, downloadSpeed: (i * 7919) % 100_000 })) });
-    const v = view(many, 2);
+    const v = view(many, 3);
     const theme = createTheme(true);
     v.render(area(160, 50, theme));
     const runs = 60;
@@ -333,9 +336,18 @@ describe('the show view', () => {
     expect(v.tab).toBe(1);
     v.handleKey('shift-tab');
     v.handleKey('shift-tab');
-    expect(v.tab).toBe(4);
-    v.handleKey('3');
-    expect(v.tab).toBe(2);
+    expect(v.tab).toBe(5);
+    v.handleKey('4');
+    expect(v.tab).toBe(3);
+    // ← and → go through every page, also those inside the technical details, and around.
+    v.handleKey('1');
+    const seen = SHOW_TABS.map(() => {
+      v.handleKey('right');
+      return SHOW_TABS[v.tab];
+    });
+    expect(seen).toEqual(['Files', 'General', 'Peers', 'Trackers', 'Pieces', 'Summary']);
+    v.handleKey('left');
+    expect(SHOW_TABS[v.tab]).toBe('Pieces');
     expect(v.handleKey(']')).toEqual({ type: 'step', by: 1 });
     expect(v.handleKey('[')).toEqual({ type: 'step', by: -1 });
     expect(v.handleKey('c')).toEqual({ type: 'recheck' });
@@ -364,6 +376,53 @@ function hostileDetail(i: number, theme: Theme): TorrentDetail {
   });
 }
 
+describe('the summary (Story 53)', () => {
+  const EVERY: Array<Partial<TorrentDetail>> = [
+    {}, { peers: 0 }, { state: 'starting' }, { state: 'metadata', size: undefined as never, files: undefined as never }, { state: 'checking', checkPercent: 5 }, { state: 'seeding' }, { state: 'done', completedAt: ago(1000) },
+    { state: 'paused', desired: 'paused' }, { state: 'stopped' }, { state: 'queued', queue: { kind: 'download', position: 2, active: 3, limit: 3 } }, { state: 'failed', missingFiles: true },
+    ...FAILURE_CODES.flatMap((errorCode) => [{ state: 'failed' as const, errorCode }, { state: 'failed' as const, errorCode, retryAt: new Date(NOW + 60_000).toISOString() }]),
+  ];
+
+  it('fits 80×24 without scrolling or cutting, for every state, and keeps the technical words out', () => {
+    for (const extra of EVERY) {
+      const page = text(view(detail({ ...extra, error: 'ENOSPC: piece 3' })), 79, 22);
+      expect(page).not.toMatch(/\d+–\d+ of \d+|…\S|\S…|ENOSPC|Info hash|[Pp]eers?\b|Ratio/);
+      expect(page).toMatch(/Sav(ed|ing) in +~\/Downloads\/ubuntu/);
+      expect(page).toMatch(/ ❯ .*[pOd]\n[^]*Remove +d$/);
+    }
+    // Small: the actions are what stays.
+    expect(view(detail({ state: 'failed', errorCode: 'no-permission' })).render(area(39, 10)).at(-1)).toMatch(/Remove +d$/);
+  });
+
+  it('offers only what applies, chosen with the arrows and done with Enter', () => {
+    const offered = (extra: Partial<TorrentDetail>) => summaryActions(detail(extra)).map((a) => a.label);
+    expect(offered({})).toEqual(['Pause', 'Open folder', 'Remove']);
+    expect(offered({ state: 'paused', desired: 'paused' })).toEqual(['Resume', 'Open folder', 'Remove']);
+    expect(offered({ state: 'done' })).toEqual(['Open folder', 'Remove']);
+    expect(offered({ state: 'failed' })).toEqual(['Try again now', 'Open folder', 'Remove']);
+    expect(offered({ state: 'failed', missingFiles: true })).toEqual(['Download it again', 'Remove']);
+    const v = view(detail());
+    text(v);
+    expect(v.handleKey('enter')).toEqual({ type: 'act', key: 'p' });
+    v.handleKey('down');
+    v.handleKey('down');
+    v.handleKey('down'); // no further
+    text(v);
+    expect(v.handleKey('enter')).toEqual({ type: 'act', key: 'd' });
+    // The choice stays on its action when the others change.
+    v.setDetail(detail({ state: 'done' }));
+    expect(text(v)).toMatch(/❯ Remove/);
+    expect(v.handleKey('enter')).toEqual({ type: 'act', key: 'd' });
+    v.handleKey('right');
+    text(v);
+    expect(v.handleKey('enter')).toBeUndefined(); // on the files
+  });
+
+  it('opens the page saved before, under its old name too', () => {
+    expect(['Overview', 'Files', 'Peers', 'Trackers', 'Pieces', undefined, 'nonsense'].map((name) => SHOW_TABS[tabNamed(name)])).toEqual(['Summary', 'Files', 'Peers', 'Trackers', 'Pieces', 'Summary', 'Summary']);
+  });
+});
+
 describe('show view frames', () => {
   it('never draws a line wider than the terminal, or more lines than it has, whatever the names', () => {
     for (const theme of [PLAIN_THEME, createTheme(true)]) {
@@ -371,7 +430,7 @@ describe('show view frames', () => {
         const d = hostileDetail(i, theme);
         const v = view(d);
         for (const [width, height] of [[39, 12], [79, 24], [99, 30], [199, 60]] as const) {
-          for (const key of ['', '2', 'j', 'G', '3', 'G', '4', '5', 's', '1', 'G']) {
+          for (const key of ['', 'j', '2', 'j', 'G', '3', 'G', '4', 'G', '5', '6', 's', '1', 'G']) {
             if (key !== '') v.handleKey(key);
             const lines = v.render(area(width, height, theme));
             const status = v.statusText(theme, width);
@@ -446,17 +505,17 @@ describe('the show view in the dashboard', () => {
     app.handleKey('j');
     app.handleKey('enter');
     let lines = app.render(100, 30, NOW);
-    expect(lines[0]).toMatch(/^ debian\.iso +Downloading $/);
+    expect(lines[0]).toMatch(/^ ↓ debian\.iso +Downloading $/);
     expect(lines[3]).toMatch(/\[Files\]/);
     expect(lines[5]).toBe(' Loading…');
-    expect(lines.at(-1)).toBe(' tab next tab  [ ] prev/next  ↑↓ select  s sort: name  c recheck  ? keys  esc back');
+    expect(lines.at(-1)).toBe(' ←→ tabs  ↑↓ select  s sort: name  [ ] other torrents  ? keys  esc back');
     app.detail(summaries[1] as TorrentDetail);
     expect(app.render(100, 30, NOW).join('\n')).toContain('ubuntu/README');
-    app.handleKey('4'); // Trackers, remembered for the next one
+    app.handleKey('5'); // Trackers, remembered for the next one
     app.handleKey(']');
     lines = app.render(100, 30, NOW);
-    expect(lines[0]).toMatch(/^ arch\.iso/);
-    expect(lines[3]).toMatch(/\[Trackers\]/);
+    expect(lines[0]).toMatch(/^ ↓ arch\.iso/);
+    expect(lines[4]).toMatch(/\[Trackers\]/);
     app.handleKey(']');
     expect(app.render(100, 30, NOW)[28]).toBe(' That was the last torrent in the list.');
     app.handleKey('?');
@@ -466,6 +525,17 @@ describe('the show view in the dashboard', () => {
     expect(app.shown).toBeUndefined();
     expect(app.render(100, 30, NOW).join('\n')).toMatch(/❯ . arch\.iso/); // the one it was on
     expect(app.uiState.showTab).toBe('Trackers');
+  });
+
+  it('asks before removing when Remove is chosen on the summary', () => {
+    const app = dashboard();
+    app.handleKey('enter');
+    app.handleKey('1');
+    app.render(80, 24, NOW);
+    app.handleKey('end');
+    app.handleKey('enter');
+    expect(app.openDialog).toBeDefined();
+    expect(app.render(80, 24, NOW).join('\n')).toContain('Remove');
   });
 
   it('goes back to the list with a message when the open torrent is removed', () => {
