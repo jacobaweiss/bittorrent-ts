@@ -27,12 +27,16 @@ export const USAGE = `Usage: bittorrent-ts <torrent-file>... [options]
        bittorrent-ts '<magnet-link>'... [options]
        bittorrent-ts <command> [arguments]
 
-Download single-file or multi-file torrents, from .torrent files or
-magnet links (in quotes, since they contain &), several at once if you
-like. Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange,
-and peers that connect to you. Run with nothing else to watch your torrents.
+Download files from .torrent files or magnet links. To start:
 
-Commands, for torrents that keep going in the background:
+  bittorrent-ts                     Open the app: see your downloads, add more
+  bittorrent-ts add '<magnet-link>' Download in the background
+  bittorrent-ts file.torrent        Download right here, until it's done
+
+Put magnet links in quotes, since they contain &. You can give several
+torrents at once.
+
+Commands, for downloads that keep going in the background:
 ${commandList()}
 
   <torrent> is the number "list" shows, or the start of the info hash.

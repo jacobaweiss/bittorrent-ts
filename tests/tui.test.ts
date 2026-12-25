@@ -173,7 +173,7 @@ describe('ListView', () => {
     keys(list, '6');
     expect(names(list)).toEqual([3]);
     const area = { width: 80, height: 10, theme: PLAIN_THEME, now: NOW };
-    expect(list.render(area)[0]).toBe('  All 3   Downloading 1   Seeding 1   Paused 0   Done 0  [Errors 1]');
+    expect(list.render(area)[0]).toBe('  All 3   Downloading 1   Sharing 1   Paused 0   Finished 0  [Errors 1]');
     keys(list, '1', '/', 'u', 'B');
     expect(list.editing).toBe(true);
     expect(names(list)).toEqual([1]);
@@ -220,13 +220,12 @@ describe('dashboard frames', () => {
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     dash.torrents([summary(1, { name: 'debian.iso', downloadSpeed: 2048 }), summary(2, { state: 'paused', downloadSpeed: 0, peers: undefined })]);
     dash.warning({ time: new Date(NOW).toISOString(), level: 'warning', torrent: hash(1).slice(0, 8), message: 'Piece 3 failed' });
-    expect(dash.render(120, 24, NOW)[0]).toBe(' bittorrent-ts 1.0.0   ↓ 2.0 KiB/s  ↑ 0 B/s   1 downloading · 1 paused   up 1:02:03   Port 6881 · DHT on');
     const lines = dash.render(100, 24, NOW);
     expect(lines).toHaveLength(24);
-    expect(lines[0]).toBe(' bittorrent-ts 1.0.0   ↓ 2.0 KiB/s  ↑ 0 B/s   1 downloading · 1 paused   up 1:02:03'); // what fits
-    expect(lines[1]).toBe(' [All 2]  Downloading 1   Seeding 0   Paused 1   Done 0   Errors 0');
-    expect(lines[3]).toMatch(/^ ❯ debian\.iso +Downloading · 3 peers$/);
-    expect(lines[5]).toMatch(/↑ .* 5\.0% {2}50 B +0 B\/s {2}ratio 0\.05$/);
+    expect(lines[0]).toBe(' bittorrent-ts 1.0.0   ↓ 2.0 KB/s  ↑ 0 B/s   1 downloading · 1 paused   up 1:02:03');
+    expect(lines[1]).toBe(' [All 2]  Downloading 1   Sharing 0   Paused 1   Finished 0   Errors 0');
+    expect(lines[3]).toMatch(/^ ❯ debian\.iso +Downloading · connected to 3 people$/);
+    expect(lines[5]).toMatch(/↑ .* 5\.0% {2}50 B +0 B\/s$/);
     expect(lines[7]).toMatch(/^ ● torrent-2\.iso +Paused$/);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
     expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  tab filter  s sort: added  / find  ? keys  q quit');
@@ -251,7 +250,7 @@ describe('dashboard frames', () => {
     dash.torrents([summary(1)]);
     dash.disconnected();
     const lines = dash.render(80, 24, NOW);
-    expect(lines[3]).toMatch(/^\x1b\[2m ❯ torrent-1\.iso +Downloading · 3 peers\x1b\[22m$/);
+    expect(lines[3]).toMatch(/^\x1b\[2m ❯ torrent-1\.iso +Downloading · connected to 3 people\x1b\[22m$/);
     expect(stripColor(lines[22] as string)).toBe(' Disconnected — reconnecting…');
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     expect(stripColor(dash.render(80, 24, NOW)[22] as string)).toBe('');
@@ -263,7 +262,7 @@ describe('dashboard frames', () => {
     dash.torrents([summary(1)]);
     dash.handleKey('?');
     let lines = dash.render(80, 30, NOW);
-    expect(lines.join('\n')).toMatch(/q {2}Esc {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Move it up or down the download queue/);
+    expect(lines.join('\n')).toMatch(/q {2}Esc {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Download it sooner or later than the others[\s\S]*Port 6881 · DHT on/);
     expect(lines.at(-1)).toBe(' Press any key to go back');
     dash.handleKey('j');
     expect(dash.render(80, 30, NOW).join('\n')).not.toContain('Ctrl+C');
@@ -295,7 +294,7 @@ describe('dashboard frames', () => {
       expect(lines.slice(row, row + (torrents.length > 2 ? 1 : 3)).join('\n')).toMatch(/ 99\.9%/);
       expect(lines.join('\n')).not.toContain('…');
       dash.handleKey('?');
-      expect(dash.render(79, 24, NOW).join('\n')).not.toMatch(/…|100(\.0)?%/);
+      expect(dash.render(79, 24, NOW).join('\n')).not.toMatch(/…|100(\.0)?%|\d more/);
     }
     for (const key of ['a', 'd']) {
       const dash = app();

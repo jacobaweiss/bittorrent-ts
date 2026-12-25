@@ -1,9 +1,10 @@
 import * as os from 'os';
 import * as path from 'path';
-import { formatBytes, formatDuration, formatSpeed, percentText } from './format';
+import { formatBytes, formatDuration, formatRate, formatSize, percentText } from './format';
 import { QueueInfo, TorrentDetail, TorrentSummary } from './summary';
-import { padEnd, padStart, truncate, visibleWidth } from './text-width';
+import { padEnd, padStart, truncate } from './text-width';
 import { printable, Theme } from './theme';
+import { people, placeInLine, roughTime, shortStateWords, stateCounts, StateOf, stateWords, timeLeft } from './wording';
 
 export interface ViewOptions {
   theme: Theme;
@@ -22,9 +23,9 @@ export function displayPath(p: string, homedir = os.homedir()): string {
   return homedir !== '' && (clean === homedir || clean.startsWith(homedir + path.sep)) ? `~${clean.slice(homedir.length)}` : clean;
 }
 
-/** A torrent's name to show, or its short info hash before the metadata says. */
+/** A torrent's name to show. A magnet link may have none until its details arrive. */
 export function displayName(t: { name: string; infoHash: string }): string {
-  return printable(t.name) || t.infoHash.slice(0, 8);
+  return printable(t.name) || 'New download';
 }
 
 /** `#3 ubuntu.iso`, for messages about one torrent. */
@@ -46,49 +47,34 @@ export function ratio(t: Pick<TorrentSummary, 'size' | 'uploadedBytes'>): string
   return t.size === undefined || t.size === 0 ? '-' : (t.uploadedBytes / t.size).toFixed(2);
 }
 
-/** `1st`, `2nd`, `3rd`, `11th`. */
-export function ordinal(n: number): string {
-  const tens = n % 100;
-  const suffix = tens >= 11 && tens <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th');
-  return `${n}${suffix}`;
-}
-
-/** What the torrent is doing, in a word or three, colored. */
-export function stateText(
-  t: Pick<TorrentSummary, 'state' | 'checkPercent' | 'peers' | 'retryAt'> & Partial<Pick<TorrentSummary, 'missingFiles' | 'queue'>>,
-  theme: Theme,
-  now = Date.now(),
-): string {
+/** The color of a state. */
+export function stateColor(t: StateOf, theme: Theme): (text: string) => string {
   switch (t.state) {
     case 'starting':
-      return theme.dim('Starting');
-    case 'metadata':
-      return theme.warning('Getting metadata');
-    case 'checking':
-      return theme.warning(`Checking ${t.checkPercent ?? 0}%`);
-    case 'downloading':
-      return t.peers === 0 ? theme.warning('Waiting for peers') : theme.download('Downloading');
-    case 'seeding':
-      return theme.good('Seeding');
-    case 'queued':
-      return theme.dim(t.queue ? `Queued (${ordinal(t.queue.position)})` : 'Queued');
-    case 'done':
-      return theme.good('Done');
     case 'paused':
-      return theme.dim('Paused');
+      return theme.dim;
+    case 'queued':
+      return t.queue?.kind === 'seed' ? theme.good : theme.dim;
+    case 'downloading':
+      return t.peers === 0 ? theme.warning : theme.download;
+    case 'seeding':
+    case 'done':
+      return theme.good;
     case 'failed':
-      if (t.missingFiles) return theme.error('Files missing');
-      return t.retryAt !== undefined
-        ? theme.error(`Retry in ${formatDuration(Math.max(0, Date.parse(t.retryAt) - now))}`)
-        : theme.error('Failed');
-    case 'stopped':
-      return theme.warning('Stopped');
+      return theme.error;
+    default:
+      return theme.warning;
   }
+}
+
+/** What the torrent is doing, in a few words, colored. */
+export function stateText(t: StateOf, theme: Theme, now = Date.now()): string {
+  return stateColor(t, theme)(stateWords(t, now));
 }
 
 /** `3 downloading, limit 3`: what a queued torrent waits for. */
 export function queueSlots(queue: QueueInfo): string {
-  return `${queue.active} ${queue.kind === 'download' ? 'downloading' : 'seeding'}, limit ${queue.limit}`;
+  return `${queue.active} ${queue.kind === 'download' ? 'downloading' : 'sharing'}, limit ${queue.limit}`;
 }
 
 /** The `config.json` setting that limits a kind of slot. */
@@ -113,14 +99,14 @@ export function queueNotes(torrents: readonly TorrentSummary[], { theme, configP
     const first = queued[0]?.queue;
     if (!first) continue;
     const n = queued.length;
-    const what = `${n === 1 ? 'waits its' : 'wait their'} turn to ${kind === 'download' ? 'download' : 'seed'}`;
-    lines.push(`${n} queued ${what} (${queueSlots(first)}). ${theme.dim(changeLimit(kind, configPath, homedir))}`);
+    const what = `waiting ${n === 1 ? 'its' : 'their'} turn to ${kind === 'download' ? 'download' : 'share'}`;
+    lines.push(`${n} ${what} (${queueSlots(first)}). ${theme.dim(changeLimit(kind, configPath, homedir))}`);
   }
   return lines;
 }
 
 function eta(t: TorrentSummary): string {
-  return t.etaSeconds === undefined ? '' : formatDuration(t.etaSeconds * 1000);
+  return t.etaSeconds === undefined ? '' : roughTime(t.etaSeconds);
 }
 
 interface Column {
@@ -140,18 +126,18 @@ const MIN_NAME = 16;
  * `list` in a terminal: a table with the name last, so that it can use what
  * room is left. Failed torrents get their error on the line below.
  */
-export function renderList(torrents: readonly TorrentSummary[], { theme, width, now = Date.now() }: ViewOptions): string[] {
+export function renderList(torrents: readonly TorrentSummary[], { theme, width }: ViewOptions): string[] {
   const numberWidth = Math.max(1, ...torrents.map((t) => String(t.number).length));
-  const statusWidth = Math.min(18, Math.max(6, ...torrents.map((t) => visibleWidth(stateText(t, theme, now)))));
+  const statusWidth = Math.max(6, ...torrents.map((t) => shortStateWords(t).length));
   const all: Column[] = [
     { header: '#', width: numberWidth, priority: 9, right: true, text: (t) => theme.dim(String(t.number)) },
     { header: 'Done', width: 6, priority: 8, right: true, text: (t) => (fraction(t) === 1 ? theme.good(percent(t)) : percent(t)) },
-    { header: 'Status', width: statusWidth, priority: 7, text: (t) => stateText(t, theme, now) },
-    { header: 'Size', width: 9, priority: 4, right: true, text: (t) => (t.size === undefined ? '-' : formatBytes(t.size)) },
-    { header: '↓', width: 11, priority: 3, right: true, optional: true, text: (t) => (t.downloadSpeed > 0 ? theme.download(formatSpeed(t.downloadSpeed)) : '') },
-    { header: '↑', width: 11, priority: 2, right: true, optional: true, text: (t) => (t.uploadSpeed > 0 ? theme.upload(formatSpeed(t.uploadSpeed)) : '') },
-    { header: 'ETA', width: 8, priority: 1, right: true, optional: true, text: eta },
-    { header: 'Ratio', width: 5, priority: 0, right: true, text: ratio },
+    { header: 'Status', width: statusWidth, priority: 7, text: (t) => stateColor(t, theme)(shortStateWords(t)) },
+    { header: 'Size', width: 9, priority: 4, right: true, text: (t) => (t.size === undefined ? '-' : formatSize(t.size)) },
+    { header: '↓', width: 10, priority: 3, right: true, optional: true, text: (t) => (t.downloadSpeed > 0 ? theme.download(formatRate(t.downloadSpeed)) : '') },
+    { header: '↑', width: 10, priority: 2, right: true, optional: true, text: (t) => (t.uploadSpeed > 0 ? theme.upload(formatRate(t.uploadSpeed)) : '') },
+    { header: 'Time left', width: 14, priority: 1, right: true, optional: true, text: eta },
+    { header: 'Shared', width: 6, priority: 0, right: true, text: (t) => (t.uploadedBytes > 0 && t.size ? `${Math.floor((t.uploadedBytes / t.size) * 100)}%` : '-') },
   ];
   // Columns with nothing in them only take room.
   let columns = all.filter((c) => !c.optional || torrents.some((t) => c.text(t) !== ''));
@@ -177,7 +163,7 @@ export function renderList(torrents: readonly TorrentSummary[], { theme, width, 
 /** `list` in a pipe: tab-separated, no header, nothing rounded. */
 export function plainList(torrents: readonly TorrentSummary[]): string[] {
   return torrents.map((t) =>
-    [t.number, t.infoHash, t.state, t.doneBytes, t.size ?? '', Math.round(t.downloadSpeed), Math.round(t.uploadSpeed), displayName(t)].join('\t'),
+    [t.number, t.infoHash, t.state, t.doneBytes, t.size ?? '', Math.round(t.downloadSpeed), Math.round(t.uploadSpeed), printable(t.name) || t.infoHash.slice(0, 8)].join('\t'),
   );
 }
 
@@ -185,13 +171,8 @@ export function plainList(torrents: readonly TorrentSummary[]): string[] {
 export function listTotals(torrents: readonly TorrentSummary[], theme: Theme): string {
   const down = torrents.reduce((sum, t) => sum + t.downloadSpeed, 0);
   const up = torrents.reduce((sum, t) => sum + t.uploadSpeed, 0);
-  const counts = new Map<string, number>();
-  for (const t of torrents) {
-    const word = t.state === 'metadata' || t.state === 'checking' || t.state === 'starting' ? 'starting' : t.state;
-    counts.set(word, (counts.get(word) ?? 0) + 1);
-  }
-  const parts = [`${torrents.length} torrent${torrents.length === 1 ? '' : 's'}`, ...[...counts].map(([word, n]) => `${n} ${word}`)];
-  return theme.dim(parts.join(' · ')) + (down > 0 || up > 0 ? `  ${theme.download(`↓ ${formatSpeed(down)}`)}  ${theme.upload(`↑ ${formatSpeed(up)}`)}` : '');
+  const parts = [`${torrents.length} torrent${torrents.length === 1 ? '' : 's'}`, stateCounts(torrents)].filter((p) => p !== '');
+  return theme.dim(parts.join(' · ')) + (down > 0 || up > 0 ? `  ${theme.download(`↓ ${formatRate(down)}`)}  ${theme.upload(`↑ ${formatRate(up)}`)}` : '');
 }
 
 /** What the queue means for one torrent, for `show`: why it waits, or why it doesn't. */
@@ -203,16 +184,14 @@ function queueRows(
   homedir: string | undefined,
 ): string[] {
   if (t.state === 'queued' && t.queue) {
-    const slot = t.queue.kind === 'download' ? 'a download slot' : 'a seeding slot';
-    const place = t.queue.position === 1 ? 'next in line' : `${ordinal(t.queue.position)} in line`;
     return [
-      row('Queue', `Waiting for ${slot}, ${place}: ${queueSlots(t.queue)}`),
+      row('Queue', `Waiting its turn to ${t.queue.kind === 'download' ? 'download' : 'share'}, ${placeInLine(t.queue.position)}: ${queueSlots(t.queue)}`),
       row('', theme.dim(changeLimit(t.queue.kind, configPath, homedir))),
       row('', theme.dim(`To start it now anyway: bittorrent-ts resume --force ${t.number}`)),
     ];
   }
   if (t.forced) return [row('Queue', 'Forced to start: runs whatever the limits, until paused')];
-  if (t.stalled) return [row('Queue', theme.dim("No peer for a long time, so it doesn't hold up the queue"))];
+  if (t.stalled) return [row('Queue', theme.dim("Nobody to download from for a long time, so it doesn't hold up the others"))];
   return [];
 }
 
@@ -229,17 +208,17 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
   const f = fraction(t);
   const status = [
     stateText(t, theme, now),
-    t.peers !== undefined && t.state !== 'done' && t.state !== 'paused' ? `${t.peers} peer${t.peers === 1 ? '' : 's'}` : '',
-    t.downloadSpeed > 0 ? theme.download(`↓ ${formatSpeed(t.downloadSpeed)}`) : '',
-    t.uploadSpeed > 0 ? theme.upload(`↑ ${formatSpeed(t.uploadSpeed)}`) : '',
-    t.etaSeconds !== undefined ? `ETA ${eta(t)}` : '',
+    t.peers && t.state === 'downloading' ? `connected to ${people(t.peers)}` : '',
+    t.downloadSpeed > 0 ? theme.download(`↓ ${formatRate(t.downloadSpeed)}`) : '',
+    t.uploadSpeed > 0 ? theme.upload(`↑ ${formatRate(t.uploadSpeed)}`) : '',
+    t.etaSeconds !== undefined ? timeLeft(t.etaSeconds) : '',
   ].filter((s) => s !== '');
   const barWidth = Math.max(10, Math.min(30, width - 50));
   const progress =
     f === undefined
-      ? theme.dim('not known until the metadata arrives')
+      ? theme.dim('not known until its details arrive')
       : `${!theme.color ? '' : `${theme.bar(f, barWidth, f >= 1 ? 'good' : 'download')} `}${theme.heading(percent(t))}` +
-        `  ${formatBytes(t.doneBytes)} of ${formatBytes(t.size ?? 0)}`;
+        `  ${formatSize(t.doneBytes)} of ${formatSize(t.size ?? 0)}`;
   const lines = [theme.heading(displayName(t)), row('Status', status.join(theme.dim(' · '))), row('Progress', progress)];
   if (t.state === 'failed' && t.error !== undefined) lines.push(row('Error', theme.error(printable(t.error))));
   if (t.warning !== undefined && t.state !== 'failed') lines.push(row('Warning', theme.warning(printable(t.warning))));
@@ -252,14 +231,14 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
   lines.push(
     row(
       'Transferred',
-      `${theme.download(`↓ ${formatBytes(t.downloadedBytes)}`)}  ${theme.upload(`↑ ${formatBytes(t.uploadedBytes)}`)}  ratio ${ratio(t)}` +
+      `${theme.download(`↓ ${formatSize(t.downloadedBytes)}`)}  ${theme.upload(`↑ ${formatSize(t.uploadedBytes)}`)}  ratio ${ratio(t)}` +
         (t.activeSeconds > 0 ? theme.dim(`  over ${formatDuration(t.activeSeconds * 1000)}`) : ''),
     ),
   );
   if (t.pieceCount !== undefined && t.pieceLength !== undefined) {
     lines.push(row('Pieces', `${t.pieceCount} of ${formatBytes(t.pieceLength)}`));
   }
-  lines.push(row('Seed', t.seed ? 'yes: keeps uploading when done' : 'no: stops when done'));
+  lines.push(row('Sharing', t.seed ? 'keeps sharing with others after it finishes' : 'stops when it finishes'));
   if (t.private) lines.push(row('Private', 'yes: peers come only from its trackers'));
   for (const [i, tracker] of (t.trackers ?? []).entries()) {
     lines.push(row(i === 0 ? 'Trackers' : '', printable(tracker)));
@@ -267,9 +246,9 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
   lines.push(row('Source', t.magnet !== undefined ? 'magnet link' : '.torrent file'));
   if (t.files !== undefined) {
     lines.push('', theme.heading(`Files (${t.files.length})`));
-    const sizeWidth = Math.max(...t.files.map((file) => formatBytes(file.size).length));
+    const sizeWidth = Math.max(...t.files.map((file) => formatSize(file.size).length));
     for (const file of t.files) {
-      lines.push(`  ${padStart(formatBytes(file.size), sizeWidth)}  ${printable(file.path)}`);
+      lines.push(`  ${padStart(formatSize(file.size), sizeWidth)}  ${printable(file.path)}`);
     }
   }
   return lines.map((line) => truncate(line, width));

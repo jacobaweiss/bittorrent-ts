@@ -5,10 +5,11 @@ import { Command, CommandContext, COMMON_USAGE, CommandUsageError, confirm, EXIT
 import { DaemonInfo, startDaemon } from './daemon';
 import { DaemonLog } from './daemon-log';
 import { acquireLock, describeLookupError, findEntry, LibraryStore, Lock, QUEUE_MOVES, QueueMove } from './library';
-import { displayName, listTotals, ordinal, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
+import { displayName, listTotals, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
 import { statePaths } from './paths';
 import { TorrentSummary } from './summary';
 import { printable } from './theme';
+import { placeInLine } from './wording';
 import {
   addTorrent,
   Backend,
@@ -116,7 +117,7 @@ async function ensureDaemon(ctx: CommandContext, backend: Backend): Promise<Back
   await backend.close();
   if (ctx.values['no-start'] === true) throw new NotRunningError(ctx.home);
   await startDaemon(ctx.home);
-  if (ctx.values['json'] !== true) ctx.out(ctx.theme.dim('Started the daemon in the background.'));
+  if (ctx.values['json'] !== true) ctx.out(ctx.theme.dim('Downloads now run in the background.'));
   const client = await connect(ctx.home);
   if (!client) throw new NotRunningError(ctx.home);
   return remoteBackend(client);
@@ -158,7 +159,7 @@ const noTorrentsYet = (ctx: CommandContext): string =>
   `No torrents yet. Add one with: ${ctx.theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`;
 
 const notRunningNote = (ctx: CommandContext): string =>
-  ctx.theme.warning("The daemon isn't running, so nothing is downloading. ") + `Start it with: ${ctx.theme.download('bittorrent-ts daemon start')}`;
+  ctx.theme.warning('Nothing is downloading: the background process is stopped. ') + `Start it with: ${ctx.theme.download('bittorrent-ts daemon start')}`;
 
 function width(ctx: CommandContext): number {
   return Math.max(40, ctx.io.stdout.columns ?? 100);
@@ -411,7 +412,6 @@ ${COMMON_USAGE}
 `,
   options: { all: { type: 'boolean' }, force: { type: 'boolean' }, 'no-start': { type: 'boolean' } },
   async run(ctx) {
-    const { theme } = ctx;
     const force = ctx.values['force'] === true;
     let backend = await openBackend(ctx, true);
     try {
@@ -510,8 +510,7 @@ ${COMMON_USAGE}
         ctx.out(`Moved ${theme.name(displayName(after))} ${MOVE_WORDS[move as QueueMove]}: it's now #${after.number}`);
       }
       if (after.state === 'queued' && after.queue) {
-        const place = after.queue.position === 1 ? 'next to start' : `${ordinal(after.queue.position)} in line`;
-        ctx.out(theme.dim(`It's ${place}, when a slot frees up (${queueSlots(after.queue)})`));
+        ctx.out(theme.dim(`It's ${placeInLine(after.queue.position)} (${queueSlots(after.queue)})`));
       }
       return EXIT.ok;
     });

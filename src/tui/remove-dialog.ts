@@ -1,5 +1,5 @@
 import { errorMessage } from '../errors';
-import { formatBytes } from '../format';
+import { formatSize } from '../format';
 import { displayName, displayPath } from '../list-view';
 import { TorrentSummary } from '../summary';
 import { truncate } from '../text-width';
@@ -125,7 +125,7 @@ export class RemoveDialog implements Dialog {
       else if ('error' in files) size = theme.dim('size not known');
       else if (files.files === 0) size = theme.dim('nothing downloaded yet');
       else {
-        size = formatBytes(files.bytes);
+        size = formatSize(files.bytes);
         where = [theme.dim(`    in ${truncatePath(displayPath(files.outputPath ?? torrent.outputDir), Math.max(1, width - 7))}`)];
       }
       lines = [

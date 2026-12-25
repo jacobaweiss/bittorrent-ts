@@ -3,13 +3,14 @@ import { ControlClient } from './control';
 import { loadSettings } from './daemon';
 import { describeFileError } from './errors';
 import { validateFilePaths } from './file-layout';
-import { formatBytes } from './format';
+import { formatSize } from './format';
 import { QueueMove } from './library';
-import { displayPath, ordinal, queueSlots, torrentLabel } from './list-view';
+import { displayPath, queueSlots, torrentLabel } from './list-view';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { TorrentDetail, TorrentSummary } from './summary';
 import { Theme } from './theme';
 import { parseTorrentFile } from './torrent';
+import { placeInLine } from './wording';
 import { AddRequest, DEFAULT_SETTINGS, RemoveResult } from './torrent-manager';
 
 /**
@@ -79,19 +80,19 @@ export async function defaultOutputDir(home: string, cwd: string): Promise<strin
 /** Adds one torrent, and says what happened: added and where it's saved, or already there. */
 export async function addTorrent(backend: Backend, request: AddRequest, theme: Theme): Promise<{ summary: TorrentSummary; existed: boolean; message: string }> {
   const { summary, existed } = await backend.add(request);
-  if (existed) return { summary, existed, message: `Already in the library: ${torrentLabel(summary, theme)}` };
+  if (existed) return { summary, existed, message: `Already in your list: ${torrentLabel(summary, theme)}` };
   const where = summary.outputPath !== undefined ? `saving to ${displayPath(summary.outputPath)}` : `saving into ${displayPath(summary.outputDir + path.sep)}`;
-  const queued = summary.state === 'queued' && summary.queue ? theme.dim(` (queued, ${ordinal(summary.queue.position)} in line)`) : '';
+  const queued = summary.state === 'queued' && summary.queue ? theme.dim(` (waiting its turn, ${placeInLine(summary.queue.position)})`) : '';
   const message = `${theme.good('Added')} ${torrentLabel(summary, theme)}${request.paused === true ? theme.dim(' (paused)') : queued}, ${where}`;
   return { summary, existed, message };
 }
 
 /** Pauses `t` unless there's nothing to pause, and says which. */
 export async function pauseTorrent(backend: Backend, t: TorrentSummary, theme: Theme): Promise<string> {
-  if (t.state === 'done') return `${torrentLabel(t, theme)} is already done`;
+  if (t.state === 'done') return `${torrentLabel(t, theme)} is already finished`;
   if (t.desired === 'paused') return `${torrentLabel(t, theme)} was already paused`;
   await backend.pause(t.infoHash);
-  return `${theme.warning('Paused')} ${torrentLabel(t, theme)}${t.state === 'seeding' ? theme.dim(' (no longer seeding)') : ''}`;
+  return `${theme.warning('Paused')} ${torrentLabel(t, theme)}${t.state === 'seeding' ? theme.dim(' (no longer shared)') : ''}`;
 }
 
 /** Whether resuming `t` would do anything: it's paused, failed, or waiting for a daemon that isn't running. */
@@ -107,41 +108,40 @@ export function pauseOrResume(t: Pick<TorrentSummary, 'desired' | 'state'>): 'pa
   return t.desired === 'paused' || t.state === 'failed' ? 'resume' : 'pause';
 }
 
-/** Resumes `t` unless it's complete or running, and says which. */
 /**
  * Resumes `t`, or with `force` starts it whatever the queue's limits, and
  * says what happened, including where it waits if the queue is full.
  */
 export async function resumeTorrent(backend: Backend, t: TorrentSummary, theme: Theme, { force = false } = {}): Promise<string> {
   const label = torrentLabel(t, theme);
-  if (t.state === 'done') return `${label} is already complete`;
+  if (t.state === 'done') return `${label} is already finished`;
   if (force) {
     if (t.forced) return `${label} was already forced to start`;
     const after = await backend.forceStart(t.infoHash);
     return `${theme.good('Started')} ${torrentLabel(after, theme)}${theme.dim(", whatever the queue's limits, until you pause it")}`;
   }
   if (t.state === 'queued' && t.queue && backend.live) {
-    return `${label} is waiting in the queue, ${ordinal(t.queue.position)} in line (${queueSlots(t.queue)})\n` +
+    return `${label} is waiting its turn, ${placeInLine(t.queue.position)} (${queueSlots(t.queue)})\n` +
       theme.dim(`To start it now anyway: bittorrent-ts resume --force ${t.number}`);
   }
   if (!canResume(t, backend.live)) return `${label} is already running`;
   const after = await backend.resume(t.infoHash);
   if (after.state === 'queued' && after.queue) {
-    return `${theme.good('Resumed')} ${torrentLabel(after, theme)}; it waits in the queue, ${ordinal(after.queue.position)} in line (${queueSlots(after.queue)})`;
+    return `${theme.good('Resumed')} ${torrentLabel(after, theme)}; it waits its turn, ${placeInLine(after.queue.position)} (${queueSlots(after.queue)})`;
   }
   return `${theme.good('Resumed')} ${torrentLabel(after, theme)}`;
 }
 
 /** What deleting `t`'s files would delete, from `files`: `1.2 GiB in ~/Downloads/x`. */
 export function filesToDelete(t: TorrentSummary, files: { files: number; bytes: number; outputPath?: string }, theme: Theme): string {
-  return files.files === 0 ? theme.dim('nothing downloaded yet') : `${formatBytes(files.bytes)} in ${displayPath(files.outputPath ?? t.outputDir)}`;
+  return files.files === 0 ? theme.dim('nothing downloaded yet') : `${formatSize(files.bytes)} in ${displayPath(files.outputPath ?? t.outputDir)}`;
 }
 
 /** Removes `t`, deleting its files only with `deleteFiles`, and says what became of them. */
 export async function removeTorrent(backend: Backend, t: TorrentSummary, deleteFiles: boolean, theme: Theme): Promise<string> {
   const result = await backend.remove(t.infoHash, deleteFiles);
   if (result.deleted) {
-    const what = result.deleted.files === 0 ? 'there were no files to delete' : `deleted its files (${formatBytes(result.deleted.bytes)})`;
+    const what = result.deleted.files === 0 ? 'there were no files to delete' : `deleted its files (${formatSize(result.deleted.bytes)})`;
     return `${theme.warning('Removed')} ${torrentLabel(t, theme)}; ${what}`;
   }
   const kept = t.doneBytes > 0 && t.outputPath !== undefined ? `; its files are still in ${displayPath(t.outputPath)}` : '';

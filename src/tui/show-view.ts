@@ -1,10 +1,11 @@
-import { formatBytes, formatDuration, formatSpeed, percentText } from '../format';
-import { displayName, fraction, ratio, stateText } from '../list-view';
+import { formatRate, formatSize, percentText } from '../format';
+import { displayName, fraction, stateText } from '../list-view';
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { pauseOrResume } from '../torrent-actions';
 import { isRunning, spread } from '../torrent-rows';
+import { people, timeLeft } from '../wording';
 import { Key } from './keys';
 import type { Area } from './list-view';
 import {
@@ -209,7 +210,7 @@ export class ShowView {
     if (!detail) return linesBody([theme.dim(' Loading…')]);
     if (this.tab === 0) return overviewTab(detail, this.history(detail.infoHash), area, this.homedir);
     if (detail.pieceCount === undefined) {
-      return message(area, `${SHOW_TABS[this.tab]}: available once the metadata arrives.`, 'Until then, only the overview has something to show.');
+      return message(area, `${SHOW_TABS[this.tab]}: available once its details arrive.`, 'Until then, only the overview has something to show.');
     }
     switch (this.tab) {
       case FILES:
@@ -226,29 +227,25 @@ export class ShowView {
   /** Name and status, progress, then speeds and peers. */
   private header({ theme, width, now }: Area): string[] {
     const t = this.torrent;
-    const detail = this.detail;
     const status = stateText(t, theme, now);
     const name = theme.heading(displayName(t));
     const first = spread([` ${truncate(name, Math.max(1, width - visibleWidth(status) - 4))}`], `${status} `, width);
     const f = fraction(t);
     let progress: string;
     if (f === undefined || t.size === undefined) {
-      progress = theme.dim(' Size not known until the metadata arrives');
+      progress = theme.dim(' Size not known until its details arrive');
     } else {
-      const amounts = `  ${formatBytes(t.doneBytes)} of ${formatBytes(t.size)}`;
+      const amounts = `  ${formatSize(t.doneBytes)} of ${formatSize(t.size)}`;
       const pct = percentText(f).padStart(6);
       const barWidth = Math.max(8, width - 1 - pct.length - 1 - amounts.length);
       progress = ` ${progressBar(f, barWidth, theme)} ${f >= 1 ? theme.good(pct) : theme.heading(pct)}${amounts}`;
     }
     const running = isRunning(t);
-    const known = detail?.knownPeers;
-    const peers = t.peers !== undefined && running ? `${t.peers}${known !== undefined ? `/${known}` : ''} ${(known ?? t.peers) === 1 ? 'peer' : 'peers'}` : '';
     const parts = [
-      running && t.state !== 'seeding' ? theme.download(`↓ ${formatSpeed(t.downloadSpeed)}`) : '',
-      running ? theme.upload(`↑ ${formatSpeed(t.uploadSpeed)}`) : '',
-      t.etaSeconds !== undefined && t.state === 'downloading' ? `ETA ${formatDuration(t.etaSeconds * 1000)}` : '',
-      peers,
-      `${theme.dim('ratio')} ${ratio(t)}`,
+      running && t.state !== 'seeding' ? theme.download(`↓ ${formatRate(t.downloadSpeed)}`) : '',
+      running ? theme.upload(`↑ ${formatRate(t.uploadSpeed)}`) : '',
+      t.etaSeconds !== undefined && t.state === 'downloading' ? timeLeft(t.etaSeconds) : '',
+      t.peers && t.state === 'downloading' ? `connected to ${people(t.peers)}` : '',
     ].filter((p) => p !== '');
     return [first, progress, ` ${parts.join('  ')}`];
   }

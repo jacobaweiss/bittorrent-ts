@@ -45,8 +45,8 @@ describe('renderDashboard', () => {
   it('shows each torrent with its download and upload percentage, speeds, peers, and time left', () => {
     const lines = renderDashboard({ sessions: [session('debian.iso', 500, 250)], settings: SETTINGS, width: 100, height: 30, theme: PLAIN_THEME });
     expect(lines[0]).toMatch(/^ bittorrent-ts  1 downloading +↓ 500 B\/s {2}↑ 250 B\/s $/);
-    expect(lines[2]).toMatch(/^ ● debian\.iso +Downloading · 3 peers$/);
-    expect(lines[3]).toMatch(/^ {3}↓ ━{15}─{15} +50\.0% {2}500 B \/ 1000 B +500 B\/s {2}ETA 0:01$/);
+    expect(lines[2]).toMatch(/^ ● debian\.iso +Downloading · connected to 3 people$/);
+    expect(lines[3]).toMatch(/^ {3}↓ ━{15}─{15} +50\.0% {2}500 B \/ 1\.0 KB +500 B\/s {2}under a minute left$/);
     expect(lines[4]).toMatch(/^ {3}↑ ━{8}─{22} +25\.0% {2}250 B +250 B\/s$/);
     expect(lines.at(-1)).toBe(' Port 6881 · DHT on · Seed off');
     const narrow = renderDashboard({ sessions: [], settings: SETTINGS, width: 22, height: 30, theme: PLAIN_THEME });
@@ -138,7 +138,7 @@ describe('Dashboard keys', () => {
     press('\x1b[B');
     expect(last()).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
     press('\r');
-    expect(last()).toMatch(/❯ second\.bin[\s\S]*Saving to  \/tmp\/second\.bin\n[\s\S]*Size       1000 B in 10 pieces of 100 B · 0 done/);
+    expect(last()).toMatch(/❯ second\.bin[\s\S]*Saving to  \/tmp\/second\.bin\n[\s\S]*Size       1\.0 KB in 10 pieces of 100 B · 0 done/);
 
     press('x');
     expect(b.controller.signal.aborted).toBe(true);
@@ -207,8 +207,8 @@ describe('Dashboard', () => {
 
     expect(screen).toContain('warning: Piece 3 failed\n');
     const final = strip(screen.slice(screen.lastIndexOf('\x1b[J') + 3));
-    expect(final).toMatch(/^ bittorrent-ts  1 done/);
-    expect(final).toMatch(/● demo\.bin +Done\n {3}↓ ━{15,} +100%/);
+    expect(final).toMatch(/^ bittorrent-ts  1 finished/);
+    expect(final).toMatch(/● demo\.bin +Finished\n {3}↓ ━{10,} +100%/);
     expect(screen.endsWith('\n\x1b[?25h')).toBe(true);
   });
 });

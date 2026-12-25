@@ -19,6 +19,8 @@ export interface Area {
 export type ViewAction = { type: 'quit' } | { type: 'open'; torrent: TorrentSummary };
 
 interface Filter {
+  /** As saved in `ui.json`. */
+  key: string;
   name: string;
   /** For narrow terminals. */
   short: string;
@@ -28,8 +30,9 @@ interface Filter {
 }
 
 export const FILTERS: readonly Filter[] = [
-  { name: 'All', short: 'All', none: '', match: () => true },
+  { key: 'All', name: 'All', short: 'All', none: '', match: () => true },
   {
+    key: 'Downloading',
     name: 'Downloading',
     short: 'Down',
     none: 'are downloading',
@@ -42,10 +45,10 @@ export const FILTERS: readonly Filter[] = [
       (t.state === 'queued' && t.queue?.kind !== 'seed'),
   },
   // A finished torrent waiting for a seeding slot is with the seeding ones.
-  { name: 'Seeding', short: 'Seed', none: 'are seeding', match: (t) => t.state === 'seeding' || (t.state === 'queued' && t.queue?.kind === 'seed') },
-  { name: 'Paused', short: 'Paused', none: 'are paused', match: (t) => t.state === 'paused' },
-  { name: 'Done', short: 'Done', none: 'are done', match: (t) => t.state === 'done' },
-  { name: 'Errors', short: 'Err', none: 'have failed', match: (t) => t.state === 'failed' },
+  { key: 'Seeding', name: 'Sharing', short: 'Share', none: 'are being shared', match: (t) => t.state === 'seeding' || (t.state === 'queued' && t.queue?.kind === 'seed') },
+  { key: 'Paused', name: 'Paused', short: 'Paused', none: 'are paused', match: (t) => t.state === 'paused' },
+  { key: 'Done', name: 'Finished', short: 'Done', none: 'are finished', match: (t) => t.state === 'done' },
+  { key: 'Errors', name: 'Errors', short: 'Err', none: 'have failed', match: (t) => t.state === 'failed' },
 ];
 
 interface Sort {
@@ -64,7 +67,7 @@ export const SORTS: readonly Sort[] = [
   { key: 'progress', label: 'progress', compare: by((t) => -(fraction(t) ?? 0)) },
   { key: 'down', label: '↓ speed', compare: by((t) => -t.downloadSpeed) },
   { key: 'up', label: '↑ speed', compare: by((t) => -t.uploadSpeed) },
-  { key: 'ratio', label: 'ratio', compare: by((t) => -(t.size ? t.uploadedBytes / t.size : 0)) },
+  { key: 'ratio', label: 'amount shared', compare: by((t) => -(t.size ? t.uploadedBytes / t.size : 0)) },
   { key: 'eta', label: 'time left', compare: by((t) => t.etaSeconds ?? Number.MAX_SAFE_INTEGER) },
 ];
 
@@ -73,9 +76,9 @@ export const LIST_HELP: ReadonlyArray<[string, string]> = [
   ['↑ ↓  j k', 'Select a torrent'],
   ['PgUp PgDn', 'Select a page up or down'],
   ['g G  Home End', 'Select the first or the last'],
-  ['Enter  l', 'Everything about it: files, peers, trackers, pieces'],
-  ['Tab  1-6', 'Show all, downloading, seeding, paused, done or failed ones'],
-  ['s  S', 'Sort: added, name, progress, speeds, ratio, time left; S reverses'],
+  ['Enter  l', 'Open it: how it is going, its files, technical details'],
+  ['Tab  1-6', 'Show all, downloading, sharing, paused, finished or failed'],
+  ['s  S', 'Change the order (name, speed, time left); S reverses it'],
   ['/', 'Find torrents by name (Esc clears)'],
   ['?', 'Show these keys'],
   ['q  Esc  Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
@@ -99,7 +102,7 @@ export class ListView {
   private loaded = false;
 
   constructor(state: UiState = {}) {
-    this.filter = Math.max(0, FILTERS.findIndex((f) => f.name === state.filter));
+    this.filter = Math.max(0, FILTERS.findIndex((f) => f.key === state.filter));
     this.sort = Math.max(0, SORTS.findIndex((s) => s.key === state.sort));
     this.reverse = state.reverse === true;
     this.selectedHash = state.selected;
@@ -108,7 +111,7 @@ export class ListView {
   /** What to remember for next time. The name search isn't: torrents hidden by a forgotten search would look lost. */
   get state(): UiState {
     return {
-      filter: (FILTERS[this.filter] as Filter).name,
+      filter: (FILTERS[this.filter] as Filter).key,
       sort: (SORTS[this.sort] as Sort).key,
       reverse: this.reverse,
       ...(this.selectedHash !== undefined && { selected: this.selectedHash }),
@@ -288,7 +291,7 @@ export class ListView {
     const list = this.visible();
     const gap = height >= 16 ? [''] : [];
     const room = Math.max(0, height - 1 - gap.length);
-    const options = { theme, width, now: area.now, ratio: true };
+    const options = { theme, width, now: area.now };
     let body: string[];
     if (!this.loaded) {
       body = [theme.dim(' Loading…')];

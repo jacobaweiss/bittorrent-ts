@@ -158,7 +158,7 @@ export class AddDialog implements Dialog {
     };
     field('Torrent file or magnet link', this.source, SOURCE, 'Paste a magnet link, or type a path (Tab completes it)');
     field('Save in', this.saveIn, SAVE_IN, '');
-    lines.push(`${focusMark(this.focus === SEED, theme)}[${this.seed ? 'x' : ' '}] Keep seeding when it's done`);
+    lines.push(`${focusMark(this.focus === SEED, theme)}[${this.seed ? 'x' : ' '}] Keep sharing with others after it finishes`);
     lines.push('');
     const note = this.note;
     if (note === undefined) lines.push('');

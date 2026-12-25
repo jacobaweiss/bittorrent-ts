@@ -141,9 +141,9 @@ describe('the show view', () => {
     const v = view(detail());
     const lines = v.render(area(100, 30));
     expect(lines[0]).toMatch(/^ ubuntu\.iso +Downloading $/);
-    expect(lines[1]).toMatch(/^ \[#+\.+\] {2}45\.0% {2}45\.0 MiB of 100\.0 MiB$/);
+    expect(lines[1]).toMatch(/^ \[#+\.+\] {2}45\.0% {2}47\.2 MB of 104\.9 MB$/);
     expect(visibleWidth(lines[1] as string)).toBe(100);
-    expect(lines[2]).toBe(' ↓ 1.5 MiB/s  ↑ 200.0 KiB/s  ETA 4:10  3/80 peers  ratio 0.20');
+    expect(lines[2]).toBe(' ↓ 1.6 MB/s  ↑ 204.8 KB/s  about 4 minutes left  connected to 3 people');
     expect(lines[3]).toBe(' [Overview]  Files 3   Peers 3   Trackers 4   Pieces ');
     v.handleKey('5');
     expect(v.render(area(100, 30))[3]).toBe('  Overview   Files 3   Peers 3   Trackers 4  [Pieces]');
@@ -155,19 +155,19 @@ describe('the show view', () => {
     const wide = view(detail(), 0, history).render(area(100, 40));
     expect(wide).toContain(' Saving to   ~/Downloads/ubuntu');
     expect(wide).toContain(` Info hash   ${hash(1)}`);
-    expect(wide.find((l) => l.startsWith(' Size'))).toMatch(/^ Size {8}100\.0 MiB +Pieces {6}400 of 256\.0 KiB$/);
-    expect(wide.find((l) => l.startsWith(' Downloaded'))).toMatch(/45\.0 MiB · 100\.0 MiB this run +Uploaded/);
-    expect(wide.find((l) => l.startsWith(' Ratio'))).toMatch(/0\.20 +Wasted {6}256\.0 KiB · 1 corrupt$/);
-    expect(wide.find((l) => l.includes('Port'))).toMatch(/Port {8}6881 \(router: 51413\)$/);
+    expect(wide.find((l) => l.startsWith(' Size'))).toMatch(/^ Size {8}104\.9 MB +Pieces {6}400 of 256\.0 KiB$/);
+    expect(wide.find((l) => l.startsWith(' Downloaded'))).toMatch(/47\.2 MB · 104\.9 MB this run +Uploaded/);
+    expect(wide.find((l) => l.startsWith(' Ratio'))).toMatch(/0\.20 +Peers {7}3 connected · 80 known$/);
+    expect(wide.find((l) => l.includes('Port'))).toMatch(/Port {8}6881 \(router: 51413\) +Source/);
     expect(wide).toContain(' Comment     Ubuntu CD');
     expect(wide).toContain(' Created by  mktorrent 1.1');
     const down = wide.find((l) => l.startsWith(' ↓ last 2 min')) as string;
-    expect(down).toMatch(/^ ↓ last 2 min_+\.+-+=+ {2}peak 116\.2 KiB\/s$/); // no color: no Unicode either
+    expect(down).toMatch(/^ ↓ last 2 min_+\.+-+=+ {2}peak 119\.0 KB\/s$/); // no color: no Unicode either
     expect(visibleWidth(down)).toBeLessThanOrEqual(100);
     expect(wide.find((l) => l.startsWith(' ↑ last 2 min'))).toMatch(/^ ↑ last 2 min_+ {2}peak 0 B\/s$/);
 
     const narrow = view(detail(), 0, history).render(area(80, 40));
-    expect(narrow).toContain(' Size        100.0 MiB');
+    expect(narrow).toContain(' Size        104.9 MB');
     expect(narrow).toContain(' Pieces      400 of 256.0 KiB');
     // With color, the blocks.
     const colored = view(detail(), 0, history).render(area(80, 40, createTheme(true))).map(stripColor);
@@ -179,8 +179,8 @@ describe('the show view', () => {
     const v = view(detail(), 1);
     let lines = v.render(area(80, 20));
     expect(lines[5]).toMatch(/^ {3}Path +Size +Done$/);
-    expect(lines[6]).toMatch(/^ ❯ ubuntu\/casper\/filesystem\.squashfs +90\.0 MiB {2}\[#{5}\.{6}\] {2}44\.4%$/);
-    expect(lines[7]).toMatch(/^ {3}ubuntu\/…\/linux-image-6\.8\.0-generic_amd64\.deb +10\.0 MiB {2}\[\.{11}\] {3}0\.0%$/);
+    expect(lines[6]).toMatch(/^ ❯ ubuntu\/casper\/filesystem\.squashfs +94\.4 MB {2}\[#{5}\.{6}\] {2}44\.4%$/);
+    expect(lines[7]).toMatch(/^ {3}ubuntu\/…\/linux-image-6\.8\.0-generic_amd64\.deb +10\.5 MB {2}\[\.{11}\] {3}0\.0%$/);
     expect(lines[8]).toMatch(/^ {3}ubuntu\/README +230 B {2}\[#{11}\] {3}100%$/);
     expect(v.statusText(PLAIN_THEME, 80)).toBe(' ubuntu/casper/filesystem.squashfs');
     v.handleKey('j');
@@ -203,9 +203,9 @@ describe('the show view', () => {
     const v = view(detail(), 2);
     let lines = v.render(area(100, 20));
     expect(lines[5]).toMatch(/^ {3}Address +Client +Flags +Has +↓ +↑ +From$/);
-    expect(lines[6]).toMatch(/^ ❯ 10\.0\.0\.3:6881 +qBittorrent 4\.6\.5 +DUOI +50% +2\.9 KiB\/s +- +incoming$/);
-    expect(lines[7]).toMatch(/^ {3}\[2001:db8::2\]:6881 +qBittorrent 4\.6\.5 +dX +50% +2\.0 KiB\/s +- +PEX$/);
-    expect(lines[8]).toMatch(/^ {3}10\.0\.0\.1:6881 .* D +50% +1000 B\/s +- +tracker$/);
+    expect(lines[6]).toMatch(/^ ❯ 10\.0\.0\.3:6881 +qBittorrent 4\.6\.5 +DUOI +50% +3\.0 KB\/s +- +incoming$/);
+    expect(lines[7]).toMatch(/^ {3}\[2001:db8::2\]:6881 +qBittorrent 4\.6\.5 +dX +50% +2\.0 KB\/s +- +PEX$/);
+    expect(lines[8]).toMatch(/^ {3}10\.0\.0\.1:6881 .* D +50% +1\.0 KB\/s +- +tracker$/);
     v.handleKey('j'); // the IPv6 one
     v.setDetail(detail({ peerList: [peer(1, { downloadSpeed: 9000 }), peer(2, { ip: '2001:db8::2', downloadSpeed: 1 }), peer(3)] }));
     lines = v.render(area(100, 20));
@@ -270,10 +270,10 @@ describe('the show view', () => {
 
   it('shows a paused torrent: files without progress, no piece map, no peers, its trackers not announced', () => {
     const v = view(paused());
-    expect(v.render(area(80, 24))[2]).toBe(' ratio 0.20');
+    expect(v.render(area(80, 24))[2]).toBe(' ');
     v.handleKey('2');
     let body = text(v, 80, 24);
-    expect(body).toMatch(/❯ ubuntu\/casper\/filesystem\.squashfs +90\.0 MiB\n/);
+    expect(body).toMatch(/❯ ubuntu\/casper\/filesystem\.squashfs +94\.4 MB\n/);
     expect(body).toContain('How much of each file is done shows while the torrent runs.');
     v.handleKey('3');
     body = text(v, 80, 24);
@@ -295,11 +295,11 @@ describe('the show view', () => {
 
   it('shows a magnet link without metadata on the overview only, and "Loading…" before the first detail', () => {
     const magnet = view(paused({ state: 'metadata', source: 'torrent', size: undefined, pieceCount: undefined, pieceLength: undefined, files: undefined, peerList: [] }));
-    expect(magnet.render(area(80, 24))[1]).toBe(' Size not known until the metadata arrives');
+    expect(magnet.render(area(80, 24))[1]).toBe(' Size not known until its details arrive');
     expect(text(magnet, 80, 24)).toContain(' Size        not known yet');
     for (const tab of ['2', '3', '4', '5']) {
       magnet.handleKey(tab);
-      expect(text(magnet, 80, 24)).toMatch(/(Files|Peers|Trackers|Pieces): available once the metadata arrives\./);
+      expect(text(magnet, 80, 24)).toMatch(/(Files|Peers|Trackers|Pieces): available once its details arrive\./);
     }
     const loading = new ShowView(detail(), 1);
     const lines = loading.render(area(80, 24));
@@ -474,7 +474,7 @@ describe('the show view in the dashboard', () => {
     expect(app.shown?.infoHash).toBe(hash(1));
     app.torrents(summaries.slice(1));
     expect(app.shown).toBeUndefined();
-    expect(app.render(100, 30, NOW)[28]).toBe(' #1 ubuntu.iso was removed from the library.');
+    expect(app.render(100, 30, NOW)[28]).toBe(' #1 ubuntu.iso was removed.');
   });
 
   it('says the terminal is too small below 40×12, and comes back when it grows', () => {

@@ -129,12 +129,12 @@ A download that has had no peer for 10 minutes doesn't count toward the limit, s
 Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and control the library full screen:
 
 ```
- bittorrent-ts 1.0.0   ↓ 1.9 MiB/s  ↑ 3.8 MiB/s   1 downloading · 1 seeding   up 2:14:05   Port 6881 · DHT on
- [All 2]  Downloading 1   Seeding 1   Paused 0   Done 0   Errors 0
+ bittorrent-ts 1.0.0   ↓ 2.0 MB/s  ↑ 268.4 KB/s   1 downloading   up 2:14:05
+ [All 1]  Downloading 1   Sharing 0   Paused 0   Finished 0   Errors 0
 
- ❯ debian-13.8.0-amd64-netinst.iso                                       Downloading · 12 peers
-   ↓ ━━━━━━━━━━━━━━──────────────── 46.9%  337.6 MiB / 720.0 MiB    1.9 MiB/s  ETA 3:21
-   ↑ ━━────────────────────────────  5.3%  38.1 MiB                256.0 KiB/s  ratio 0.05
+ ❯ debian-13.8.0-amd64-netinst.iso                         Downloading · connected to 12 people
+   ↓ ━━━━━━━━━━━━━━────────────────  46.8%  354.0 MB / 755.0 MB    2.0 MB/s  about 3 minutes left
+   ↑ ━━────────────────────────────   5.2%  40.0 MB              268.4 KB/s
 ```
 
 | Key | Action |
@@ -147,7 +147,7 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 | `+` `-` `F` | Move up or down the queue, or start now. |
 | `o` / `O` | Show where it's saved / open that folder. |
 | `Tab`, `s`, `/` | Filter by state, sort, or find by name. |
-| `?` | List every key. |
+| `?` | List every key, and the port in use. |
 | `q` | Leave. The daemon keeps going. |
 
 ### The daemon and its settings

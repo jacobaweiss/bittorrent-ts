@@ -1,7 +1,8 @@
 import { Command, CommandContext, COMMON_USAGE, CommandUsageError, confirm, EXIT } from '../command-types';
 import { isDaemonRunning, NotRunningError } from '../control';
 import { startDaemon } from '../daemon';
-import { statusCounts, isRunning } from '../torrent-rows';
+import { isRunning } from '../torrent-rows';
+import { stateCounts } from '../wording';
 import { runDashboard } from './dashboard-app';
 import { TerminalOutput } from './screen';
 
@@ -37,7 +38,7 @@ export async function showDashboard(ctx: CommandContext): Promise<number> {
   if (signal === 'SIGHUP') return 128 + 1; // the terminal is gone: nobody to tell
   // Queued torrents carry on too: they start in the background as slots free up.
   const running = torrents.filter((t) => isRunning(t) || t.state === 'queued');
-  const what = running.length > 0 ? `Your torrents carry on in the background (${statusCounts(running)}).` : 'The daemon carries on in the background.';
+  const what = running.length > 0 ? `Your torrents carry on in the background (${stateCounts(running)}).` : 'The daemon carries on in the background.';
   ctx.out(`${what} ${theme.dim('To stop the daemon: bittorrent-ts daemon stop')}`);
   return signal ? 128 + (SIGNAL_NUMBERS[signal] ?? 0) : EXIT.ok;
 }

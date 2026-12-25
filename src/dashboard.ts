@@ -1,12 +1,13 @@
 import * as path from 'path';
 import { ClientEvent } from './client';
-import { formatBytes, formatDuration, formatSpeed } from './format';
+import { formatBytes, formatDuration, formatRate, formatSize } from './format';
 import { CliOutput, OutputOptions, PeerFailureSummary } from './line-output';
 import { LogLevel } from './log';
 import { TorrentSession } from './session';
 import { printable, Theme } from './theme';
 import { truncate, visibleWidth } from './text-width';
-import { renderCompact, renderFull, spread, statusCounts, totalSpeeds, TorrentRow } from './torrent-rows';
+import { renderCompact, renderFull, spread, totalSpeeds, TorrentRow } from './torrent-rows';
+import { stateCounts } from './wording';
 
 /** How often the dashboard is drawn again. */
 export const DASHBOARD_REFRESH_MS = 500;
@@ -113,9 +114,9 @@ function wrap(items: readonly string[], separator: string, width: number): strin
 
 function renderHeader(rows: readonly TorrentRow[], theme: Theme, width: number): string {
   const { down, up } = totalSpeeds(rows);
-  const right = `${theme.download(`↓ ${formatSpeed(down)}`)}  ${theme.upload(`↑ ${formatSpeed(up)}`)} `;
+  const right = `${theme.download(`↓ ${formatRate(down)}`)}  ${theme.upload(`↑ ${formatRate(up)}`)} `;
   // The speeds matter more than the counts, which the list shows too.
-  return spread([` ${theme.heading('bittorrent-ts')}  ${theme.dim(statusCounts(rows))}`, ` ${theme.heading('bittorrent-ts')}`], right, width);
+  return spread([` ${theme.heading('bittorrent-ts')}  ${theme.dim(stateCounts(rows))}`, ` ${theme.heading('bittorrent-ts')}`], right, width);
 }
 
 /** Lines about one torrent, for the details view. */
@@ -131,7 +132,7 @@ function describeSession(session: TorrentSession, theme: Theme): string[] {
     lines.push(
       row(
         'Size',
-        `${formatBytes(torrent.length)} in ${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)}` +
+        `${formatSize(torrent.length)} in ${torrent.pieceHashes.length} pieces of ${formatBytes(torrent.pieceLength)}` +
           ` · ${progress?.completedPieces ?? 0} done${files}`,
       ),
     );
@@ -265,7 +266,7 @@ export class Dashboard implements CliOutput {
       case 'metadata': {
         const { torrent } = event;
         this.print(
-          `${theme.name(session.name)}: ${formatBytes(torrent.length)} in ${torrent.pieceHashes.length} pieces, ` +
+          `${theme.name(session.name)}: ${formatSize(torrent.length)} in ${torrent.pieceHashes.length} pieces, ` +
             `saving to ${printable(event.outputPath)}${torrent.isMultiFile ? path.sep : ''}`,
         );
         break;
@@ -279,9 +280,9 @@ export class Dashboard implements CliOutput {
         const { result } = event;
         const seconds = Math.max(result.elapsedMs, 1) / 1000;
         this.print(
-          `${theme.good('Done:')} saved ${printable(result.outputPath)}${result.isMultiFile ? path.sep : ''} (${formatBytes(result.totalBytes)}) ` +
-            `in ${formatDuration(result.elapsedMs)}, average ${formatSpeed((result.totalBytes - result.resumedBytes) / seconds)}` +
-            (this.options.seed ? '. Seeding until Ctrl+C.' : ''),
+          `${theme.good('Done:')} saved ${printable(result.outputPath)}${result.isMultiFile ? path.sep : ''} (${formatSize(result.totalBytes)}) ` +
+            `in ${formatDuration(result.elapsedMs)}, average ${formatRate((result.totalBytes - result.resumedBytes) / seconds)}` +
+            (this.options.seed ? '. Sharing with others until Ctrl+C.' : ''),
         );
         break;
       }
@@ -297,7 +298,7 @@ export class Dashboard implements CliOutput {
     const { errTheme, theme } = this.options;
     if (session.status === 'done') {
       if (this.options.seed) {
-        this.print(`${theme.name(session.name)}: uploaded ${formatBytes(session.result?.uploadedBytes ?? 0)} in total`);
+        this.print(`${theme.name(session.name)}: uploaded ${formatSize(session.result?.uploadedBytes ?? 0)} in total`);
       }
     } else {
       const what = session.status === 'stopped' ? 'download interrupted' : `${errTheme.error('Error:')} ${session.error}`;

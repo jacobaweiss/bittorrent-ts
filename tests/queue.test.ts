@@ -7,7 +7,8 @@ import { main } from '../src/cli';
 import { ControlClient } from '../src/control';
 import { parseSettings, RunningDaemon, startDaemonHere } from '../src/daemon';
 import { emptyLibrary, LibraryStore, moveEntry, newEntry, setDesired } from '../src/library';
-import { ordinal, queueNotes, renderList, renderShow, stateText } from '../src/list-view';
+import { queueNotes, renderList, renderShow, stateText } from '../src/list-view';
+import { ordinal } from '../src/wording';
 import { TorrentDetail, TorrentSummary } from '../src/summary';
 import { PLAIN_THEME } from '../src/theme';
 import { DaemonSettings } from '../src/torrent-manager';
@@ -311,19 +312,19 @@ describe('queue pieces', () => {
       queue: { kind: 'download', position: 2, active: 3, limit: 3 },
     };
     expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].map(ordinal).join(' ')).toBe('1st 2nd 3rd 4th 11th 12th 13th 21st 22nd 101st 111th');
-    expect(stateText(base, theme)).toBe('Queued (2nd)');
+    expect(stateText(base, theme)).toBe('Waiting its turn, 2nd in line');
     const configPath = '/home/me/.local/state/bittorrent-ts/config.json';
-    expect(renderList([base], { theme, width: 80 })[1]).toContain('Queued (2nd)');
+    expect(renderList([base], { theme, width: 80 })[1]).toContain('Waiting 2nd');
     expect(queueNotes([base, { ...base, number: 4, queue: { kind: 'seed', position: 1, active: 5, limit: 5 } }], { theme, configPath, homedir: '/home/me' })).toEqual([
-      '1 queued waits its turn to download (3 downloading, limit 3). To run more at once, set "maxActiveDownloads" in ~/.local/state/bittorrent-ts/config.json.',
-      '1 queued waits its turn to seed (5 seeding, limit 5). To run more at once, set "maxActiveSeeds" in ~/.local/state/bittorrent-ts/config.json.',
+      '1 waiting its turn to download (3 downloading, limit 3). To run more at once, set "maxActiveDownloads" in ~/.local/state/bittorrent-ts/config.json.',
+      '1 waiting its turn to share (5 sharing, limit 5). To run more at once, set "maxActiveSeeds" in ~/.local/state/bittorrent-ts/config.json.',
     ]);
     const detail: TorrentDetail = { ...base, private: false };
     const shown = renderShow(detail, { theme, width: 200, configPath, homedir: '/home/me' });
     expect(shown).toEqual(
       expect.arrayContaining([
-        '  Status      Queued (2nd)',
-        '  Queue       Waiting for a download slot, 2nd in line: 3 downloading, limit 3',
+        '  Status      Waiting its turn, 2nd in line',
+        '  Queue       Waiting its turn to download, 2nd in line: 3 downloading, limit 3',
         '              To run more at once, set "maxActiveDownloads" in ~/.local/state/bittorrent-ts/config.json.',
         '              To start it now anyway: bittorrent-ts resume --force 3',
       ]),

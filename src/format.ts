@@ -14,6 +14,28 @@ export function formatBytes(bytes: number): string {
   return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${UNITS[unit]}`;
 }
 
+/**
+ * A byte count for people, in the units Finder and disk makers use: `1.1 GB`.
+ * `formatBytes` is for technical details, such as piece sizes, and for
+ * progress lines that scripts may read.
+ */
+export function formatSize(bytes: number): string {
+  let value = bytes;
+  let unit = 0;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  // 999.95 KB would be shown as 1000.0 KB.
+  while (value >= (unit === 0 ? 1000 : 999.95) && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** `1.1 MB/s`. */
+export function formatRate(bytesPerSecond: number): string {
+  return `${formatSize(Math.round(bytesPerSecond))}/s`;
+}
+
 /** Formats milliseconds as `m:ss` or `h:mm:ss`. */
 export function formatDuration(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));

@@ -196,7 +196,7 @@ describe('the add dialog', () => {
     const { add, added, said } = dialog();
     await flush(); // the save folder
     let shown = frame(add);
-    expect(shown.text).toMatch(/Add a torrent[\s\S]*Torrent file or magnet link[^\n]*\n[^\n]*❯ {2}Paste a magnet link, or type a path \(Tab completes it\)[\s\S]*Save in[^\n]*\n[^\n]* ~\/Downloads[\s\S]*\[ \] Keep seeding when it's done[\s\S]*enter add · tab complete · ↑↓ move · esc cancel/);
+    expect(shown.text).toMatch(/Add a torrent[\s\S]*Torrent file or magnet link[^\n]*\n[^\n]*❯ {2}Paste a magnet link, or type a path \(Tab completes it\)[\s\S]*Save in[^\n]*\n[^\n]* ~\/Downloads[\s\S]*\[ \] Keep sharing with others after it finishes[\s\S]*enter add · tab complete · ↑↓ move · esc cancel/);
     expect(shown.cursor).toBeDefined();
     expect(shown.lines[shown.cursor!.row]).toContain('Paste a magnet link');
     add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}\n`);
@@ -204,7 +204,7 @@ describe('the add dialog', () => {
     add.handleKey('down');
     add.handleKey(' ');
     shown = frame(add);
-    expect(shown.text).toContain('[x] Keep seeding');
+    expect(shown.text).toContain('[x] Keep sharing');
     expect(shown.cursor).toBeUndefined(); // on the checkbox
     add.handleKey('enter');
     await flush();
@@ -215,7 +215,7 @@ describe('the add dialog', () => {
 
   it('shows mistakes in the dialog, and stays open to fix them', async () => {
     await fs.writeFile(path.join(dir, 'junk.torrent'), 'not a torrent');
-    const { add, added } = dialog({ add: async () => ({ existed: true, message: 'Already in the library: #1 a.bin' }) });
+    const { add, added } = dialog({ add: async () => ({ existed: true, message: 'Already in your list: #1 a.bin' }) });
     await flush(); // the save folder
     add.handleKey('enter');
     expect(frame(add).text).toContain('Type the path of a .torrent file, or paste a magnet link.');
@@ -236,7 +236,7 @@ describe('the add dialog', () => {
     add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}`);
     add.handleKey('enter');
     await flush();
-    expect(frame(add).text).toContain('Already in the library: #1 a.bin');
+    expect(frame(add).text).toContain('Already in your list: #1 a.bin');
     expect(add.closed).toBe(false);
     expect(added).toEqual([]);
 
@@ -321,7 +321,7 @@ describe('the remove dialog', () => {
   it('keeps the files by default', async () => {
     const { remove, removed, said } = dialog();
     await flush();
-    expect(frame(remove).text).toMatch(/Remove "ubuntu\.iso"\?[\s\S]*❯ Remove it, keep its files[\s\S]*Delete its files too: 5\.0 MiB[^\n]*\n[^\n]* {4}in \/data\/ubuntu\.iso[\s\S]*Cancel/);
+    expect(frame(remove).text).toMatch(/Remove "ubuntu\.iso"\?[\s\S]*❯ Remove it, keep its files[\s\S]*Delete its files too: 5\.2 MB[^\n]*\n[^\n]* {4}in \/data\/ubuntu\.iso[\s\S]*Cancel/);
     remove.handleKey('enter');
     await flush();
     expect(removed).toEqual([false]);
@@ -334,7 +334,7 @@ describe('the remove dialog', () => {
     await flush();
     remove.handleKey('down');
     remove.handleKey('enter');
-    expect(frame(remove).text).toMatch(/Delete the files of "ubuntu\.iso"\?[\s\S]*This deletes 5\.0 MiB in \/data\/ubuntu\.iso from disk\.[\s\S]*Type y to delete them/);
+    expect(frame(remove).text).toMatch(/Delete the files of "ubuntu\.iso"\?[\s\S]*This deletes 5\.2 MB in \/data\/ubuntu\.iso from disk\.[\s\S]*Type y to delete them/);
     remove.handleKey('n');
     expect(frame(remove).text).toContain('Remove "ubuntu.iso"?');
     expect(removed).toEqual([]);

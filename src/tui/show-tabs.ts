@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { formatBytes, formatDuration, formatSpeed, percentText } from '../format';
+import { formatBytes, formatDuration, formatRate, formatSize, percentText } from '../format';
 import { displayPath, formatTime, ratio } from '../list-view';
 import { AnnounceStatus, FileDetail, PeerDetail, PeerSource, TorrentDetail } from '../summary';
 import { charWidth, padEnd, padStart, truncate, visibleWidth } from '../text-width';
@@ -170,14 +170,15 @@ export function overviewTab(t: TorrentDetail, history: SpeedSamples, area: Area,
     row('Info hash', t.infoHash),
   ];
   const run = (all: number, thisRun: number | undefined): string =>
-    `${formatBytes(all)}${thisRun !== undefined ? theme.dim(` · ${formatBytes(thisRun)} this run`) : ''}`;
+    `${formatSize(all)}${thisRun !== undefined ? theme.dim(` · ${formatSize(thisRun)} this run`) : ''}`;
   const pairs: Array<[string, string]> = [
-    ['Size', t.size === undefined ? theme.dim('not known yet') : formatBytes(t.size)],
+    ['Size', t.size === undefined ? theme.dim('not known yet') : formatSize(t.size)],
     ['Pieces', t.pieceCount !== undefined && t.pieceLength !== undefined ? `${t.pieceCount} of ${formatBytes(t.pieceLength)}` : '-'],
     ['Downloaded', run(t.downloadedBytes, t.runDownloadedBytes)],
     ['Uploaded', run(t.uploadedBytes, t.runUploadedBytes)],
     ['Ratio', ratio(t)],
-    ['Wasted', t.wastedBytes === undefined ? '-' : `${formatBytes(t.wastedBytes)}${t.corruptPieces ? theme.warning(` · ${t.corruptPieces} corrupt`) : ''}`],
+    ['Peers', t.peers === undefined || t.knownPeers === undefined ? '-' : `${t.peers} connected · ${t.knownPeers} known`],
+    ['Wasted', t.wastedBytes === undefined ? '-' : `${formatSize(t.wastedBytes)}${t.corruptPieces ? theme.warning(` · ${t.corruptPieces} corrupt`) : ''}`],
     ['Added', formatTime(t.addedAt)],
     ['Completed', t.completedAt !== undefined ? formatTime(t.completedAt) : '-'],
     ['Active for', formatDuration(t.activeSeconds * 1000)],
@@ -210,7 +211,7 @@ function speedLines(history: SpeedSamples, { theme, width }: Area, labelWidth: n
   const plain = plainGlyphs(theme);
   const line = (label: string, values: readonly number[], color: (s: string) => string): string => {
     const peak = Math.max(0, ...values);
-    const peakText = `  peak ${formatSpeed(peak)}`;
+    const peakText = `  peak ${formatRate(peak)}`;
     const room = Math.max(0, width - 1 - labelWidth - visibleWidth(peakText));
     return ` ${theme.label(label.padEnd(labelWidth))}${color(sparkline(values, room, plain))}${theme.dim(peakText)}`;
   };
@@ -264,7 +265,7 @@ export function filesTab(t: TorrentDetail, sort: number, { theme, width }: Area)
     row(i, selected) {
       const f = files[i] as FileDetail;
       const name = padEnd(shortenPath(printable(f.path), pathWidth), pathWidth);
-      return ` ${marker(selected, theme)} ${selected ? theme.selected(name) : name}  ${padStart(formatBytes(f.size), 9)}${progress(f)}`;
+      return ` ${marker(selected, theme)} ${selected ? theme.selected(name) : name}  ${padStart(formatSize(f.size), 9)}${progress(f)}`;
     },
     foot,
   };
@@ -323,7 +324,7 @@ export function peersTab(t: TorrentDetail, sort: number, area: Area): TabBody {
   }
   const peers = [...t.peerList].sort((PEER_SORTS[sort] ?? (PEER_SORTS[0] as Sort<PeerDetail>)).compare);
   const addressWidth = Math.min(47, Math.max(15, ...peers.slice(0, 1000).map((p) => peerAddress(p).length)));
-  const speed = (bps: number, color: (s: string) => string): string => (bps > 0 ? color(formatSpeed(bps)) : theme.dim('-'));
+  const speed = (bps: number, color: (s: string) => string): string => (bps > 0 ? color(formatRate(bps)) : theme.dim('-'));
   const columns = fitColumns<PeerDetail>(
     [
       { header: 'Address', width: addressWidth, priority: 9, text: (p) => peerAddress(p) },

@@ -29,8 +29,8 @@ export const ACTION_HELP: ReadonlyArray<[string, string]> = [
   ['a', 'Add a torrent file or a magnet link'],
   ['d  Delete', 'Remove it; its files are kept unless you say otherwise'],
   ['o  O', 'Show where it is saved; O opens the folder'],
-  ['+  -', 'Move it up or down the download queue'],
-  ['F', 'Start it now, whatever the queue'],
+  ['+  -', 'Download it sooner or later than the others'],
+  ['F', 'Start it now, without waiting its turn'],
 ];
 
 /** A status line message: text, or text that fits the width it's shown in. */
@@ -109,11 +109,11 @@ export class Actions {
       case '+':
       case '-': {
         const way = key === '+' ? 'up' : 'down';
-        void this.queue(t, 'queue', { move: way }, `Moved ${torrentLabel(t, this.host.theme)} ${way} the queue.`);
+        void this.queue(t, 'queue', { move: way }, `${torrentLabel(t, this.host.theme)} now comes ${key === '+' ? 'sooner' : 'later'}.`);
         break;
       }
       default: // F
-        void this.queue(t, 'forceStart', {}, `Starting ${torrentLabel(t, this.host.theme)} now, whatever the queue.`);
+        void this.queue(t, 'forceStart', {}, `Starting ${torrentLabel(t, this.host.theme)} now, without waiting its turn.`);
         break;
     }
   }
@@ -145,12 +145,12 @@ export class Actions {
   /** `P` and `R`: every torrent it would change, one at a time. */
   private async pauseAll(): Promise<void> {
     const chosen = this.host.torrents().filter((t) => t.state !== 'done' && t.desired !== 'paused');
-    await this.all(chosen, 'pause', 'Paused', 'Nothing to pause: every torrent is paused or done.', (backend, t) => backend.pause(t.infoHash));
+    await this.all(chosen, 'pause', 'Paused', 'Nothing to pause: every torrent is paused or finished.', (backend, t) => backend.pause(t.infoHash));
   }
 
   private async resumeAll(): Promise<void> {
     const chosen = this.host.torrents().filter((t) => canResume(t, true));
-    await this.all(chosen, 'resume', 'Resumed', 'Nothing to resume: every torrent is running or done.', (backend, t) => backend.resume(t.infoHash));
+    await this.all(chosen, 'resume', 'Resumed', 'Nothing to resume: every torrent is running or finished.', (backend, t) => backend.resume(t.infoHash));
   }
 
   private async all(
@@ -259,7 +259,7 @@ export class Actions {
       this.host.say(success);
     } catch (err) {
       if (err instanceof RemoteError && err.code === 'unknown-method') {
-        this.host.say(theme.warning("The download queue isn't available in this version."));
+        this.host.say(theme.warning("Changing the order isn't available in this version."));
       } else {
         this.host.say(this.couldNot(method === 'queue' ? 'move' : 'start', t, err));
       }

@@ -37,9 +37,9 @@ describe('renderList', () => {
       { theme: PLAIN_THEME, width: 120, now: NOW },
     );
     expect(lines).toEqual([
-      '#    Done  Status              Size            ↓       ETA  Ratio  Name',
-      '1   45.6%  Downloading       1000 B    2.0 KiB/s      1:30   0.10  ubuntu.iso',
-      '2   45.6%  Retry in 1:30     1000 B                          0.10  dead.bin',
+      '#    Done  Status             Size           ↓       Time left  Shared  Name',
+      '1   45.6%  Downloading      1.0 KB    2.0 KB/s       2 minutes     10%  ubuntu.iso',
+      '2   45.6%  Trying again     1.0 KB                                 10%  dead.bin',
       '   No peers found',
     ]);
   });
@@ -47,8 +47,8 @@ describe('renderList', () => {
   it('says when a finished torrent’s files are missing, and what to do', () => {
     const missing = summary({ state: 'failed', missingFiles: true, error: 'Files missing — resume to download them again', doneBytes: 0, downloadSpeed: 0, etaSeconds: undefined as never });
     expect(renderList([missing], { theme: PLAIN_THEME, width: 80, now: NOW })).toEqual([
-      '#    Done  Status              Size  Ratio  Name',
-      '1    0.0%  Files missing     1000 B   0.10  ubuntu.iso',
+      '#    Done  Status              Size  Shared  Name',
+      '1    0.0%  Files missing     1.0 KB     10%  ubuntu.iso',
       '   Files missing — resume to download them again',
     ]);
   });
@@ -74,6 +74,7 @@ describe('renderList', () => {
 describe('plainList', () => {
   it('is tab-separated with the full info hash', () => {
     expect(plainList([summary()])).toEqual([`1\t${'ab'.repeat(20)}\tdownloading\t456\t1000\t2048\t0\tubuntu.iso`]);
+    expect(plainList([summary({ name: '', state: 'metadata', size: undefined as never })])[0]).toMatch(/\tmetadata\t.*\tabababab$/); // a script's words stay exact
   });
 });
 
@@ -82,10 +83,10 @@ describe('renderShow', () => {
     const detail: TorrentDetail = { ...summary(), private: false, pieceLength: 16384, pieceCount: 1, files: [{ path: 'ubuntu.iso', size: 1000 }], trackers: ['http://t/announce'] };
     const lines = renderShow(detail, { theme: PLAIN_THEME, width: 100, now: NOW, homedir: '/home/me' });
     expect(lines[0]).toBe('ubuntu.iso');
-    expect(lines[1]).toBe('  Status      Downloading · 3 peers · ↓ 2.0 KiB/s · ETA 1:30');
+    expect(lines[1]).toBe('  Status      Downloading · connected to 3 people · ↓ 2.0 KB/s · about 2 minutes left');
     expect(lines).toContain('  Saving to   ~/Downloads/ubuntu.iso');
     expect(lines).toContain('  Trackers    http://t/announce');
-    expect(lines.slice(-2)).toEqual(['Files (1)', '  1000 B  ubuntu.iso']);
+    expect(lines.slice(-2)).toEqual(['Files (1)', '  1.0 KB  ubuntu.iso']);
   });
 });
 

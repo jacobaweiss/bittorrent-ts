@@ -111,7 +111,10 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
 
   await until(term, /❯ first\.bin +Paused/);
   expect(term.stdin.setRawMode).toHaveBeenCalledWith(true);
-  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d {3}Port \d+ · DHT off$/); // the port peers reach, not the setting (0)
+  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d$/);
+  term.type('?');
+  await until(term, /Port [1-9]\d* · DHT off$/); // the port peers reach, not the setting (0)
+  term.type('?');
   term.type('j');
   expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
   term.type('2'); // Downloading: nothing
@@ -152,12 +155,12 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
   await until(term, /^ Info hash {3}[0-9a-f]{40}$/); // the detail arrived
   expect(term.screen()[3]).toBe(' [Overview]  Files 1   Peers   Trackers 1   Pieces ');
   term.type('\t');
-  await until(term, /^ ❯ first\.bin +16\.0 KiB$/);
+  await until(term, /^ ❯ first\.bin +16\.4 KB$/);
   expect(term.screen().join('\n')).toContain('How much of each file is done shows while the torrent runs.');
   term.type('5');
   await until(term, /The piece map is available while the torrent runs\./);
   term.type('c'); // recheck: Story 44's, if this daemon has it
-  await until(term, /^ (Recheck isn't available in this version\.|Checking every piece of #1 first\.bin again\.)$/);
+  await until(term, /^ (Recheck isn't available in this version\.|Checking the files of #1 first\.bin again\.)$/);
   term.type(']');
   await until(term, /^ second\.bin +Paused $/);
   expect(term.screen()[3]).toMatch(/\[Pieces\]/); // the tab stays
@@ -169,7 +172,7 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
   term.type('\r');
   await until(term, /^ second\.bin +Paused $/);
   expect(await main(['remove', '2', '--home', home], captureIO())).toBe(0);
-  await until(term, /^ #2 second\.bin was removed from the library\.$/);
+  await until(term, /^ #2 second\.bin was removed\.$/);
   expect(term.screen()[1]).toMatch(/\[All 1\]/);
   term.type('q');
   expect(await exit).toBe(0);
@@ -343,20 +346,20 @@ describe('acting on torrents (Story 43)', () => {
     term.type('\r');
     await until(term, /^ Added #1 stuck\.bin, saving into /);
     expect(term.screen().join('\n')).not.toContain('Add a torrent');
-    await until(term, /stuck\.bin +Getting metadata/);
+    await until(term, /stuck\.bin +Getting details/);
 
     term.type('a');
     await until(term, /Add a torrent/);
     term.type(paste(magnetOf(good, 'good.bin')));
     term.type('\x1b[B\x15' + out + '\r');
     await until(term, /Added #2 good\.bin/);
-    await until(term, /good\.bin +Done/);
+    await until(term, /good\.bin +Finished/);
     expect(await fs.readFile(path.join(out, 'good.bin'))).toEqual(good.payload);
 
     // The same again: said in the dialog, which stays open.
     term.type('a');
     term.type(paste(magnetOf(good, 'good.bin')) + '\r');
-    await until(term, /Already in the library: #2 good\.bin/);
+    await until(term, /Already in your list: #2 good\.bin/);
     expect(term.screen().join('\n')).toContain('Add a torrent');
     term.type('\x1b');
     await waitFor(() => !term.screen().join('\n').includes('Add a torrent'), 5000, term.screen);
@@ -392,7 +395,7 @@ describe('acting on torrents (Story 43)', () => {
     const exit = openIn(term, ['dashboard', '--no-color']);
     await until(term, /slow\.bin +Downloading/);
     await until(term, /slow\.bin +Downloading/);
-    await until(term, /\d+\.\d% +[1-9][\d.]* KiB \/ 640\.0 KiB/); // some of it
+    await until(term, /\d+\.\d% +[1-9][\d.]* KB \/ 655\.4 KB/); // some of it
     term.type('p');
     await until(term, /^ Paused #1 slow\.bin$/);
     await until(term, /slow\.bin +Paused/);
@@ -426,12 +429,12 @@ describe('acting on torrents (Story 43)', () => {
     await fs.writeFile(neighbour, 'not a torrent');
     const term = fakeTerminal();
     const exit = openIn(term, ['dashboard', '--no-color']);
-    await until(term, /a\.bin +Done/);
-    await until(term, /b\.bin +Done/);
+    await until(term, /a\.bin +Finished/);
+    await until(term, /b\.bin +Finished/);
 
     term.type('d');
     await until(term, /Remove "a\.bin"\?/);
-    await until(term, /Delete its files too: 32\.0 KiB/);
+    await until(term, /Delete its files too: 32\.8 KB/);
     await until(term, / {4}in \/.*a\.bin/);
     term.type('\r'); // keep the files
     await until(term, /^ Removed #1 a\.bin; its files are still in /);
@@ -448,7 +451,7 @@ describe('acting on torrents (Story 43)', () => {
     term.type('\r');
     await until(term, /Type y to delete them/);
     term.type('y');
-    await until(term, /^ Removed #1 b\.bin; deleted its files \(32\.0 KiB\)$/); // #1 now that a.bin is gone
+    await until(term, /^ Removed #1 b\.bin; deleted its files \(32\.8 KB\)$/); // #1 now that a.bin is gone
     await expect(fs.access(path.join(dir, 'b.bin'))).rejects.toThrow();
     expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
     expect(await fs.readFile(neighbour, 'utf8')).toBe('not a torrent');
@@ -464,7 +467,7 @@ describe('acting on torrents (Story 43)', () => {
     const exit = openIn(term, ['dashboard', '--no-color']);
     await until(term, /two\.bin/);
     term.type('P');
-    await until(term, /^ Nothing to pause: every torrent is paused or done\.$/);
+    await until(term, /^ Nothing to pause: every torrent is paused or finished\.$/);
     term.type('R');
     await until(term, /^ Resumed 2 torrents\.$/);
     await waitFor(() => !term.screen().some((line) => / Paused$/.test(line)), 10_000, term.screen);
@@ -473,7 +476,7 @@ describe('acting on torrents (Story 43)', () => {
     for (const key of ['+', '-', 'F']) {
       term.type(key);
       // Story 45's queue, or this message where the daemon doesn't have it yet.
-      await until(term, /^ (The download queue isn't available in this version\.|Moved #1 one\.bin (up|down) the queue\.|Starting #1 one\.bin now.*)$/);
+      await until(term, /^ (Changing the order isn't available in this version\.|#1 one\.bin now comes (sooner|later)\.|Starting #1 one\.bin now.*)$/);
     }
     term.type('q');
     expect(await exit).toBe(0);

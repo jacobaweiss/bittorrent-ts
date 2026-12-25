@@ -82,7 +82,7 @@ it('adds a torrent, starting the daemon, and downloads it in the background', as
   expect(added.err).toBe('');
   expect(added.code).toBe(0);
   expect(strip(added.out)).toBe(
-    'Started the daemon in the background.\n' +
+    'Downloads now run in the background.\n' +
       `Added #1 movie.mkv, saving to ${path.join(downloads, 'movie.mkv').replace(os.homedir(), '~')}\n` +
       "See how it's going with: bittorrent-ts list\n",
   );
@@ -90,14 +90,14 @@ it('adds a torrent, starting the daemon, and downloads it in the background', as
   expect(await fs.readFile(path.join(downloads, 'movie.mkv'))).toEqual(payload);
 
   const table = strip((await run(['list'], { tty: true })).out).split('\n');
-  expect(table[0]).toMatch(/^# +Done +Status +Size +Ratio +Name$/); // nothing is moving, so no speeds
-  expect(table[1]).toMatch(/^1 +100% +Done +48\.0 KiB .* movie\.mkv$/);
-  expect(table[3]).toBe('1 torrent · 1 done');
+  expect(table[0]).toMatch(/^# +Done +Status +Size +Shared +Name$/); // nothing is moving, so no speeds
+  expect(table[1]).toMatch(/^1 +100% +Finished +49\.2 KB .* movie\.mkv$/);
+  expect(table[3]).toBe('1 torrent · 1 finished');
 
-  expect(strip((await run(['add', file])).out)).toBe('Already in the library: #1 movie.mkv\n');
+  expect(strip((await run(['add', file])).out)).toBe('Already in your list: #1 movie.mkv\n');
   const shown = strip((await run(['show', '1'])).out);
-  expect(shown).toMatch(/^movie\.mkv\n  Status +Done/);
-  expect(shown).toContain('Files (1)\n  48.0 KiB  movie.mkv');
+  expect(shown).toMatch(/^movie\.mkv\n  Status +Finished/);
+  expect(shown).toContain('Files (1)\n  49.2 KB  movie.mkv');
 }, 40_000);
 
 it('checks a finished torrent again with show --recheck, and says when its files are gone', async () => {
@@ -119,7 +119,7 @@ it('checks a finished torrent again with show --recheck, and says when its files
   await run(['daemon', 'start']);
   await waitFor(async () => (await list())[0]?.missingFiles === true);
   const table = strip((await run(['list'], { tty: true })).out).split('\n');
-  expect(table[1]).toMatch(/^1 +0\.0% +Files missing +48\.0 KiB .* film\.mkv$/);
+  expect(table[1]).toMatch(/^1 +0\.0% +Files missing +49\.2 KB .* film\.mkv$/);
   expect(table[2]).toMatch(/^ +Files missing — resume to download them again$/);
   expect(await fs.readdir(downloads)).toEqual([]);
 
@@ -162,7 +162,7 @@ it('shows the last known state when the daemon is not running', async () => {
   const out = strip((await run(['list'], { tty: true })).out);
   expect(out).toMatch(/^1 +0\.0% +(Stopped|Failed)/m);
   if (out.includes('Stopped')) {
-    expect(out).toContain("The daemon isn't running, so nothing is downloading. Start it with: bittorrent-ts daemon start");
+    expect(out).toContain("Nothing is downloading: the background process is stopped. Start it with: bittorrent-ts daemon start");
   }
 }, 30_000);
 
@@ -188,7 +188,7 @@ it('removes a multi-file torrent, deleting only its own files', async () => {
   expect(refused.err).toMatch(/add -y to delete without asking/);
 
   const removed = await run(['rm', '1', '--delete-files', '-y']);
-  expect(strip(removed.out)).toBe('Removed #1 album; deleted its files (16.1 KiB)\n');
+  expect(strip(removed.out)).toBe('Removed #1 album; deleted its files (16.5 KB)\n');
   expect((await fs.readdir(downloads)).sort()).toEqual(['album', 'other.txt']);
   expect(await fs.readdir(path.join(downloads, 'album'))).toEqual(['a']);
   expect(await fs.readdir(path.join(downloads, 'album', 'a'))).toEqual(['notes.txt']);
@@ -222,7 +222,7 @@ describe('bittorrent-ts with nothing else', () => {
     await run(['add', '--paused', await writeTorrent(fixture, 'kept.torrent')]);
     const { code, out } = await run([], { tty: true });
     expect(code).toBe(0);
-    expect(strip(out)).toMatch(/^# +Done +Status +Size +Ratio +Name\n1 +0\.0% +Paused .* kept\.bin\n\n1 torrent · 1 paused\nDetails: bittorrent-ts show <#>/);
+    expect(strip(out)).toMatch(/^# +Done +Status +Size +Shared +Name\n1 +0\.0% +Paused .* kept\.bin\n\n1 torrent · 1 paused\nDetails: bittorrent-ts show <#>/);
   });
 
   it('still explains the usage outside a terminal, so scripts never wait', async () => {

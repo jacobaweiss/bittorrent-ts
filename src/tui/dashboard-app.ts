@@ -3,13 +3,14 @@ import { ControlClient, NotRunningError, RemoteError } from '../control';
 import type { DaemonInfo } from '../daemon';
 import type { LogLine } from '../daemon-log';
 import { errorMessage } from '../errors';
-import { formatDuration, formatSpeed } from '../format';
+import { formatDuration, formatRate } from '../format';
 import { displayName, torrentLabel } from '../list-view';
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
-import { statusCounts, totalSpeeds } from '../torrent-rows';
+import { totalSpeeds } from '../torrent-rows';
+import { stateCounts } from '../wording';
 import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
 import { CursorAt, Dialog, overlay, wrapText } from './dialog';
@@ -279,7 +280,7 @@ export class DashboardApp implements FeedEvents {
     const show = this.show;
     if (show?.infoHash !== infoHash) return;
     this.closeShow();
-    this.say(`${torrentLabel(show.torrent, this.options.theme)} was removed from the library.`);
+    this.say(`${torrentLabel(show.torrent, this.options.theme)} was removed.`);
     this.screen?.update();
   }
 
@@ -382,7 +383,7 @@ export class DashboardApp implements FeedEvents {
     const label = torrentLabel(t, theme);
     try {
       await this.callDaemon('recheck', { id: t.infoHash });
-      this.say(`Checking every piece of ${label} again.`);
+      this.say(`Checking the files of ${label} again.`);
     } catch (err) {
       if (err instanceof RemoteError && err.code === 'unknown-method') {
         this.say(theme.warning("Recheck isn't available in this version."));
@@ -451,22 +452,27 @@ export class DashboardApp implements FeedEvents {
     const version = this.version.replace(/^bittorrent-ts\s*/, '');
     const title = ` ${theme.heading('bittorrent-ts')}${version !== '' ? theme.dim(` ${printable(version)}`) : ''}`;
     const { down, up } = totalSpeeds(this.torrentList);
-    const speeds = `${theme.download(`↓ ${formatSpeed(down)}`)}  ${theme.upload(`↑ ${formatSpeed(up)}`)}`;
-    const counts = theme.dim(this.torrentList.length === 0 ? 'no torrents' : statusCounts(this.torrentList));
+    const speeds = `${theme.download(`↓ ${formatRate(down)}`)}  ${theme.upload(`↑ ${formatRate(up)}`)}`;
+    const counts = theme.dim(this.torrentList.length === 0 ? 'no torrents' : stateCounts(this.torrentList));
     const info = this.info;
     const uptime = info ? theme.dim(`up ${formatDuration(now - Date.parse(info.startedAt))}`) : '';
-    // The port peers really reach, which differs from the setting when that port was busy or 0 (Story 46).
-    const settings = info ? theme.dim(describeSettings({ ...info.settings, ...(info.port !== undefined && { port: info.port }) }).slice(0, 2).join(' · ')) : '';
     const join = (...parts: string[]): string => parts.filter((p) => p !== '').join('   ');
     // From everything down to the speeds alone, which matter most.
     const candidates = [
-      join(title, speeds, counts, uptime, settings),
       join(title, speeds, counts, uptime),
       join(title, speeds, counts),
       join(title, speeds),
       ` ${speeds}`,
     ];
     return candidates.find((c) => visibleWidth(c) <= width) ?? (candidates.at(-1) as string);
+  }
+
+  /** For the end of `?`: the port peers really reach, which differs from the setting when that port was busy or 0 (Story 46). */
+  private connectionLines(width: number): string[] {
+    const info = this.info;
+    if (!info) return [];
+    const settings = describeSettings({ ...info.settings, ...(info.port !== undefined && { port: info.port }) });
+    return ['', ...wrapText(`Connection: ${settings.slice(0, 2).join(' · ')}`, Math.max(10, width - 3), Infinity).map((line) => this.options.theme.dim(`   ${line}`))];
   }
 
   private statusLine(width: number, now: number): string {
@@ -517,7 +523,8 @@ export class DashboardApp implements FeedEvents {
     const actions = section(this.show ? 'Act on this torrent' : 'Act on the selected torrent', ACTION_HELP);
     let lines = this.show
       ? [...keys, ...actions, ...section('Peer flags', PEER_FLAGS)]
-      : [...keys, ...actions, '', ...wrap('The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop', 3).map((line) => theme.dim(`   ${line}`))];
+      : [...keys, ...actions, '', ...wrap('Downloads continue in the background after you leave.', 3).map((line) => theme.dim(`   ${line}`))];
+    lines.push(...this.connectionLines(width));
     // Without the blank lines when that's what it takes to show every key, and scrolled if even that isn't enough.
     if (lines.length > height) lines = lines.filter((line) => line !== '');
     this.helpOverflows = lines.length > height;
