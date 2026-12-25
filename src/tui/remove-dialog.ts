@@ -122,7 +122,7 @@ export class RemoveDialog implements Dialog {
       let size: string;
       let where: string[] = [];
       if (files === undefined) size = theme.dim('…');
-      else if ('error' in files) size = theme.dim(`size not known: ${files.error}`);
+      else if ('error' in files) size = theme.dim('size not known');
       else if (files.files === 0) size = theme.dim('nothing downloaded yet');
       else {
         size = formatBytes(files.bytes);

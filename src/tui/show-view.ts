@@ -1,5 +1,5 @@
-import { formatBytes, formatDuration, formatSpeed } from '../format';
-import { displayName, fraction, percentText, ratio, stateText } from '../list-view';
+import { formatBytes, formatDuration, formatSpeed, percentText } from '../format';
+import { displayName, fraction, ratio, stateText } from '../list-view';
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';

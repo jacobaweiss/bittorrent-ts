@@ -12,7 +12,7 @@ import { describeSettings } from '../torrent-manager';
 import { statusCounts, totalSpeeds } from '../torrent-rows';
 import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
-import { CursorAt, Dialog, overlay } from './dialog';
+import { CursorAt, Dialog, overlay, wrapText } from './dialog';
 import { Key } from './keys';
 import { LIST_HELP, ListView } from './list-view';
 import { openFolder } from './open-folder';
@@ -430,7 +430,7 @@ export class DashboardApp implements FeedEvents {
     const status = this.statusLine(width, now);
     let lines: string[];
     if (this.showHelp) {
-      lines = [this.header(width, now), ...this.helpLines(Math.max(0, height - 3))];
+      lines = [this.header(width, now), ...this.helpLines(width, Math.max(0, height - 3))];
     } else if (this.show) {
       lines = this.show.render({ width, height: Math.max(0, height - 2), theme, now });
     } else {
@@ -504,17 +504,20 @@ export class DashboardApp implements FeedEvents {
   }
 
   /** Every key, in `height` lines: scrolled with ↑↓ when they don't fit. */
-  private helpLines(height: number): string[] {
+  private helpLines(width: number, height: number): string[] {
     const { theme } = this.options;
     const help = this.show ? [...SHOW_HELP, ...ACTION_HELP, ...PEER_FLAGS] : [...LIST_HELP, ...ACTION_HELP];
     const keyWidth = Math.max(...help.map(([key]) => visibleWidth(key)));
-    const entry = ([key, what]: readonly [string, string]): string => `   ${theme.download(padEnd(key, keyWidth))}  ${what}`;
-    const section = (title: string, entries: ReadonlyArray<readonly [string, string]>): string[] => ['', ` ${theme.heading(title)}`, '', ...entries.map(entry)];
+    // Long ones go on under their own column.
+    const wrap = (text: string, indent: number): string[] => wrapText(text, Math.max(10, width - indent), Infinity);
+    const entry = ([key, what]: readonly [string, string]): string[] =>
+      wrap(what, keyWidth + 5).map((line, i) => `   ${theme.download(padEnd(i === 0 ? key : '', keyWidth))}  ${line}`);
+    const section = (title: string, entries: ReadonlyArray<readonly [string, string]>): string[] => ['', ` ${theme.heading(title)}`, '', ...entries.flatMap(entry)];
     const keys = section('Keys', this.show ? SHOW_HELP : LIST_HELP);
     const actions = section(this.show ? 'Act on this torrent' : 'Act on the selected torrent', ACTION_HELP);
     let lines = this.show
       ? [...keys, ...actions, ...section('Peer flags', PEER_FLAGS)]
-      : [...keys, ...actions, '', theme.dim('   The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop')];
+      : [...keys, ...actions, '', ...wrap('The daemon keeps downloading and seeding after you leave. To stop it: bittorrent-ts daemon stop', 3).map((line) => theme.dim(`   ${line}`))];
     // Without the blank lines when that's what it takes to show every key, and scrolled if even that isn't enough.
     if (lines.length > height) lines = lines.filter((line) => line !== '');
     this.helpOverflows = lines.length > height;

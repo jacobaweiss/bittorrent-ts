@@ -155,6 +155,7 @@ describe('formatting', () => {
     expect(formatProgressLine(progress, 1024 * 1024)).toBe(
       '[#####...............]  25.0%  1.0 MiB / 4.0 MiB  1.0 MiB/s  ETA 0:03  3 peers',
     );
+    expect(formatProgressLine({ ...progress, downloadedBytes: progress.totalBytes - 1 }, 0)).toMatch(/^\[#{19}\.\] +99\.9%/);
     expect(formatProgressLine({ ...progress, activePeers: 1 }, 0)).toContain('ETA --:--  1 peer');
     expect(formatProgressLine({ ...progress, uploadedBytes: 2048 }, 0)).toMatch(/3 peers  uploaded 2\.0 KiB$/);
     expect(formatProgressLine({ ...progress, uploadedBytes: 2048, seeding: true }, 1024)).toBe(

@@ -208,7 +208,7 @@ describe('Dashboard', () => {
     expect(screen).toContain('warning: Piece 3 failed\n');
     const final = strip(screen.slice(screen.lastIndexOf('\x1b[J') + 3));
     expect(final).toMatch(/^ bittorrent-ts  1 done/);
-    expect(final).toMatch(/● demo\.bin +Done\n {3}↓ ━{20,} 100\.0%/);
+    expect(final).toMatch(/● demo\.bin +Done\n {3}↓ ━{15,} +100%/);
     expect(screen.endsWith('\n\x1b[?25h')).toBe(true);
   });
 });

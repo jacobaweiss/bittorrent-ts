@@ -270,14 +270,13 @@ export class ListView {
   /** The key bar, from most to least important; the dashboard shows as many as fit. */
   keys(): string[][] {
     if (this.searching) return [['type a name', 'enter done', 'esc clear']];
-    const full = ['↑↓ select', 'tab filter', `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'];
     const selected = this.selected();
     const act = selected ? ['enter open', `p ${pauseOrResume(selected)}`, 'a add', 'd remove'] : ['a add'];
     return [
       ['↑↓ select', ...act, 'tab filter', `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, 'tab filter', '/ find', '? keys', 'q quit'],
-      ['↑↓ select', ...act.slice(1), 'tab filter', '/ find', '? keys', 'q quit'],
-      full,
+      ['↑↓ select', ...act, '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...act.slice(0, -1), '? keys', 'q quit'],
       ['↑↓ select', 'tab filter', '/ find', '? keys', 'q quit'],
       ['? keys', 'q quit'],
     ];

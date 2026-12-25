@@ -230,8 +230,8 @@ describe('dashboard frames', () => {
     expect(lines[7]).toMatch(/^ ● torrent-2\.iso +Paused$/);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
     expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  tab filter  s sort: added  / find  ? keys  q quit');
-    expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  p pause  a add  d remove  tab filter  / find  ? keys  q quit');
-    expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  tab filter  s sort: added  / find  ? keys  q quit');
+    expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  d remove  / find  ? keys  q quit');
+    expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  ? keys  q quit');
     dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
     expect(dash.render(100, 24, NOW)[0]).toMatch(/^ debian\.iso +Downloading $/);
   });
@@ -280,6 +280,30 @@ describe('dashboard frames', () => {
     expect(lines.join('\n')).toMatch(/F +Start it now[\s\S]*\(end\)/);
     dash.handleKey('x');
     expect(dash.render(80, 16, NOW).join('\n')).not.toContain('Start it now');
+  });
+
+  it('cuts nothing but names in an 80×24 terminal, and never says 100% too early (Story 47)', () => {
+    const almost = summary(1, { size: 4 * 2 ** 30, doneBytes: 4 * 2 ** 30 - 16384, uploadedBytes: 2 ** 29, downloadSpeed: 3 * 2 ** 20, uploadSpeed: 2 ** 18, etaSeconds: 40_000 });
+    const states = [almost, ...STATES.map((state, i) => summary(i + 2, { state, error: 'No peers', checkPercent: 40 })), summary(12, { state: 'failed', error: 'x', missingFiles: true })];
+    const queued = summary(13, { state: 'queued', queue: { kind: 'download', position: 10, active: 3, limit: 3 } });
+    for (const torrents of [[almost], [almost, queued], [...states, queued]]) {
+      const dash = app();
+      dash.connected(INFO, 'bittorrent-ts 1.0.0');
+      dash.torrents(torrents);
+      const lines = dash.render(79, 24, NOW); // `Screen` leaves the last column free
+      const row = lines.findIndex((l) => l.includes('torrent-1.iso'));
+      expect(lines.slice(row, row + (torrents.length > 2 ? 1 : 3)).join('\n')).toMatch(/ 99\.9%/);
+      expect(lines.join('\n')).not.toContain('…');
+      dash.handleKey('?');
+      expect(dash.render(79, 24, NOW).join('\n')).not.toMatch(/…|100(\.0)?%/);
+    }
+    for (const key of ['a', 'd']) {
+      const dash = app();
+      dash.torrents([almost]);
+      dash.handleKey(key);
+      expect(dash.render(79, 24, NOW).slice(5, 20).filter((l) => l.includes('|')).join('\n')).not.toMatch(/[^: ] ?…\s*\|/); // "Delete its files too: …" waits for the size
+      dash.handleKey('escape');
+    }
   });
 
   it('never draws a line wider than the terminal, or more lines than it has, whatever the names', () => {

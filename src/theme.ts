@@ -35,10 +35,15 @@ export function createTheme(level: ColorLevel): Theme {
     dim: c.dim,
     selected: c.inverse,
     bar(fraction, width, kind) {
-      const filled = Math.round(Math.min(1, Math.max(0, fraction)) * width);
+      const filled = filledCells(fraction, width);
       return colors[kind]('━'.repeat(filled)) + c.dim('─'.repeat(width - filled));
     },
   };
+}
+
+/** How much of a bar is filled: all of it only when it's all there. */
+export function filledCells(fraction: number, width: number): number {
+  return fraction >= 1 ? width : Math.min(Math.max(0, width - 1), Math.round(Math.max(0, fraction) * width));
 }
 
 export const PLAIN_THEME = createTheme(0);

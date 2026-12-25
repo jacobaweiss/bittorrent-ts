@@ -1,4 +1,4 @@
-import { formatBytes, formatDuration, formatSpeed } from './format';
+import { formatBytes, formatDuration, formatSpeed, percentText } from './format';
 import { displayName, fraction, queueSlots, ratio, stateText } from './list-view';
 import { TorrentState, TorrentSummary } from './summary';
 import { padEnd, padStart, visibleWidth } from './text-width';
@@ -75,11 +75,13 @@ function uploadFraction(row: TorrentRow): number {
   return row.size === undefined || row.size === 0 ? 0 : row.uploadedBytes / row.size;
 }
 
-function percentText(f: number): string {
-  return `${(f * 100).toFixed(1)}%`;
+/** Like `percentText`, but uploads can pass 100%. */
+function uploadPercentText(f: number): string {
+  return `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
 }
 
 const STATUS_DOT = '●';
+const MIN_BAR_WIDTH = 10;
 
 function dot(row: TorrentRow, theme: Theme, selected: boolean): string {
   if (selected) return theme.heading(theme.download('❯'));
@@ -142,20 +144,27 @@ export function renderFull(row: TorrentRow, { theme, width, now = Date.now(), ra
     const what = row.state === 'metadata' ? "Asking peers for the torrent's metadata" : 'Reading the torrent';
     return [first, theme.dim(`   ${what}`), ''];
   }
-  const barWidth = Math.max(10, Math.min(30, width - 58));
   const running = isRunning(row);
   const downAmount = row.size === undefined ? '' : `${formatBytes(row.doneBytes)} / ${formatBytes(row.size)}`;
   const downFraction = fraction(row) ?? 0;
   const upFraction = uploadFraction(row);
   const downSpeed = running && row.state !== 'seeding' ? formatSpeed(row.downloadSpeed) : '';
   const upSpeed = running ? formatSpeed(row.uploadSpeed) : '';
+  const upAmount = formatBytes(row.uploadedBytes);
+  const upEnd = showRatio ? `${theme.dim('ratio')} ${ratio(row)}` : '';
+  // Both lines share their columns. The bar gives way first, and then the amounts, so that no number is ever cut.
+  const amountWidth = Math.max(21, visibleWidth(downAmount), visibleWidth(upAmount));
+  const endWidth = Math.max(12, visibleWidth(eta(row)), visibleWidth(upEnd));
+  const barRoom = width - 5 - 1 - 6 - 2 - 12 - 2 - endWidth;
+  const showAmounts = barRoom - amountWidth - 1 >= MIN_BAR_WIDTH;
+  const barWidth = Math.max(MIN_BAR_WIDTH, Math.min(30, showAmounts ? barRoom - amountWidth - 1 : barRoom));
+  const amount = (text: string): string => (showAmounts ? `${padEnd(text, amountWidth)} ` : '');
   const down =
     `   ${theme.download('↓')} ${theme.bar(downFraction, barWidth, downFraction >= 1 ? 'good' : 'download')} ` +
-    `${padStart(theme.heading(percentText(downFraction)), 6)}  ${padEnd(downAmount, 21)} ${padStart(theme.download(downSpeed), 12)}  ${eta(row)}`;
+    `${padStart(theme.heading(percentText(downFraction)), 6)}  ${amount(downAmount)}${padStart(theme.download(downSpeed), 12)}  ${eta(row)}`;
   const up =
     `   ${theme.upload('↑')} ${theme.bar(upFraction, barWidth, 'upload')} ` +
-    `${padStart(theme.heading(percentText(upFraction)), 6)}  ${padEnd(formatBytes(row.uploadedBytes), 21)} ${padStart(theme.upload(upSpeed), 12)}` +
-    (showRatio ? `  ${theme.dim('ratio')} ${ratio(row)}` : '');
+    `${padStart(theme.heading(uploadPercentText(upFraction)), 6)}  ${amount(upAmount)}${padStart(theme.upload(upSpeed), 12)}  ${upEnd}`;
   return [first, down.trimEnd(), row.state === 'stopped' && row.keptPath !== undefined ? keptLine(row, theme) : up.trimEnd()];
 }
 
@@ -177,9 +186,9 @@ interface Column {
 }
 
 const COMPACT_COLUMNS: Column[] = [
-  { width: 12, priority: 5, text: shortStatus },
+  { width: 13, priority: 5, text: shortStatus },
   { width: 8, priority: 6, text: (r, t) => t.download(`↓ ${padStart(percentText(fraction(r) ?? 0), 6)}`) },
-  { width: 8, priority: 6, text: (r, t) => t.upload(`↑ ${padStart(percentText(uploadFraction(r)), 6)}`) },
+  { width: 8, priority: 6, text: (r, t) => t.upload(`↑ ${padStart(uploadPercentText(uploadFraction(r)), 6)}`) },
   { width: 11, priority: 3, text: (r, t) => (isRunning(r) && r.state !== 'seeding' ? t.download(padStart(formatSpeed(r.downloadSpeed), 11)) : '') },
   { width: 11, priority: 2, text: (r, t) => (isRunning(r) ? t.upload(padStart(formatSpeed(r.uploadSpeed), 11)) : '') },
   { width: 9, priority: 1, text: (r, t) => t.dim(peers(r)) },

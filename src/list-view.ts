@@ -1,6 +1,6 @@
 import * as os from 'os';
 import * as path from 'path';
-import { formatBytes, formatDuration, formatSpeed } from './format';
+import { formatBytes, formatDuration, formatSpeed, percentText } from './format';
 import { QueueInfo, TorrentDetail, TorrentSummary } from './summary';
 import { padEnd, padStart, truncate, visibleWidth } from './text-width';
 import { printable, Theme } from './theme';
@@ -40,11 +40,6 @@ export function fraction(t: Pick<TorrentSummary, 'size' | 'state' | 'doneBytes'>
 export function percent(t: TorrentSummary): string {
   const f = fraction(t);
   return f === undefined ? '-' : percentText(f);
-}
-
-/** `45.2%`, rounded down so that it says 100% only when it's all there. */
-export function percentText(f: number): string {
-  return f >= 1 ? '100%' : `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
 }
 
 export function ratio(t: Pick<TorrentSummary, 'size' | 'uploadedBytes'>): string {

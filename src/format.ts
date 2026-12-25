@@ -1,5 +1,5 @@
 import { ClientProgress } from './client';
-import { PLAIN_THEME, Theme } from './theme';
+import { filledCells, PLAIN_THEME, Theme } from './theme';
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
 
@@ -27,6 +27,11 @@ export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(Math.round(bytesPerSecond))}/s`;
 }
 
+/** `45.2%`, rounded down so that it says 100% only when it's all there. */
+export function percentText(f: number): string {
+  return f >= 1 ? '100%' : `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
+}
+
 const BAR_WIDTH = 20;
 
 /**
@@ -39,7 +44,7 @@ export function formatProgressLine(progress: ClientProgress, bytesPerSecond: num
     return `${theme.good('Seeding:')} ${uploaded}  ${formatSpeed(bytesPerSecond)}  ${peerCount}`;
   }
   const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
-  const filled = Math.round(fraction * BAR_WIDTH);
+  const filled = filledCells(fraction, BAR_WIDTH);
   const bar =
     theme.level === 0
       ? `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`
@@ -51,7 +56,7 @@ export function formatProgressLine(progress: ClientProgress, bytesPerSecond: num
       ? theme.warning(`waiting for peers (next announce in ${formatDuration(progress.nextAnnounceInMs)})`)
       : peerCount;
   return (
-    `${bar} ${theme.heading(`${(fraction * 100).toFixed(1).padStart(5)}%`)}  ` +
+    `${bar} ${theme.heading(fraction >= 1 ? '100.0%' : percentText(fraction).padStart(6))}  ` +
     `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}  ` +
     `${theme.download(formatSpeed(bytesPerSecond))}  ${theme.label('ETA')} ${eta}  ${peers}` +
     (progress.uploadedBytes > 0 ? `  ${uploaded}` : '')

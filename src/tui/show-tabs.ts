@@ -1,9 +1,9 @@
 import * as path from 'path';
-import { formatBytes, formatDuration, formatSpeed } from '../format';
-import { displayPath, formatTime, percentText, ratio } from '../list-view';
+import { formatBytes, formatDuration, formatSpeed, percentText } from '../format';
+import { displayPath, formatTime, ratio } from '../list-view';
 import { AnnounceStatus, FileDetail, PeerDetail, PeerSource, TorrentDetail } from '../summary';
 import { charWidth, padEnd, padStart, truncate, visibleWidth } from '../text-width';
-import { printable, Theme } from '../theme';
+import { filledCells, printable, Theme } from '../theme';
 import type { Area } from './list-view';
 import { sparkline, SpeedSamples } from './sparkline';
 
@@ -42,7 +42,7 @@ export function progressBar(fraction: number, width: number, theme: Theme): stri
   const f = Math.min(1, Math.max(0, fraction));
   if (plainGlyphs(theme)) {
     const inner = Math.max(1, width - 2);
-    const filled = Math.round(f * inner);
+    const filled = filledCells(f, inner);
     return `[${'#'.repeat(filled)}${'.'.repeat(inner - filled)}]`;
   }
   return theme.bar(f, width, f >= 1 ? 'good' : 'download');
