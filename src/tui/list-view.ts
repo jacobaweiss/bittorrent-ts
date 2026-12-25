@@ -77,7 +77,8 @@ export const LIST_HELP: ReadonlyArray<[string, string]> = [
   ['Tab  1-4', `Show all, active, finished, or needing attention (with ${MIN_TO_FILTER} or more)`],
   ['s  S', 'Change the order (name, speed, time left); S reverses it'],
   ['/', 'Find torrents by name (Esc clears)'],
-  ['?', 'Show these keys'],
+  [',', 'Settings: where files go, limits, and technical ones'],
+  ['?', 'Help'],
   ['q  Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
 ];
 
@@ -303,12 +304,13 @@ export class ListView {
   /** The key bar, from most to least important; the dashboard shows as many as fit. */
   keys(): string[][] {
     if (this.searching) return [['type a name', 'enter done', 'esc clear']];
-    if (this.loaded && this.torrents.length === 0) return [['enter add', '? keys', 'q quit']];
+    if (this.loaded && this.torrents.length === 0) return [['enter add', ', settings', '? keys', 'q quit']];
     const selected = this.selected();
     const pause = selected && selected.state !== 'done' ? [`p ${pauseOrResume(selected)}`] : [];
     const act = selected ? ['enter open', ...pause, 'a add', 'd remove'] : this.onAdd ? ['enter add a torrent'] : ['a add'];
     const filter = this.filtering ? ['tab filter'] : [];
     return [
+      ['↑↓ select', ...act, ...filter, `s sort: ${this.sortLabel}`, '/ find', ', settings', '? keys', 'q quit'],
       ['↑↓ select', ...act, ...filter, `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, ...filter, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, '/ find', '? keys', 'q quit'],

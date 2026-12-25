@@ -520,6 +520,7 @@ describe('the show view in the dashboard', () => {
     app.handleKey(']');
     expect(app.render(100, 30, NOW)[28]).toBe(' That was the last torrent in the list.');
     app.handleKey('?');
+    app.handleKey('right');
     expect(app.render(100, 40, NOW).join('\n')).toMatch(/Peer flags[\s\S]*D d +Downloading from it/);
     app.handleKey('x');
     app.handleKey('escape');

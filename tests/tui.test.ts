@@ -249,7 +249,7 @@ describe('dashboard frames', () => {
     expect(lines[0]).toMatch(/^ Downloads {3}1 downloading · 1 paused +↓ 2\.0 KB\/s $/);
     expect(lines.slice(2, 7)).toEqual([' ❯ ↓ debian.iso', `     ${'━'.repeat(3)}${'─'.repeat(27)}   10%   about 2 minutes left · 2.0 KB/s`, '', '   ‖ torrent-2.iso', '     Paused · 20% done']);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
-    expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  s sort: added  / find  ? keys  q quit');
+    expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  s sort: added  / find  , settings  ? keys  q quit');
     expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  d remove  / find  ? keys  q quit');
     expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  ? keys  q quit');
     dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
@@ -262,7 +262,7 @@ describe('dashboard frames', () => {
     dash.torrents([]);
     const text = dash.render(80, 24, NOW).join('\n');
     expect(text).toContain('Paste a magnet link, or drop a .torrent file on this window.');
-    expect(dash.render(80, 24, NOW).at(-1)).toBe(' enter add  ? keys  q quit');
+    expect(dash.render(80, 24, NOW).at(-1)).toBe(' enter add  , settings  ? keys  q quit');
     dash.handleKey('enter');
     expect(dash.render(80, 24, NOW).join('\n')).toContain('Add a torrent');
   });
@@ -279,24 +279,37 @@ describe('dashboard frames', () => {
     expect(stripColor(dash.render(80, 24, NOW)[22] as string)).toBe('');
   });
 
-  it('lists every key on ?, fitting the screen', () => {
+  it('starts ? with the keys used most and a few words, on one page at 80×24, and has every key behind →', () => {
     const dash = app();
-    dash.connected(INFO, 'bittorrent-ts 1.0.0');
+    dash.connected({ ...INFO, port: 51413 }, 'bittorrent-ts 1.0.0');
     dash.torrents([summary(1)]);
+    for (const open of ['', 'enter']) {
+      if (open !== '') dash.handleKey(open);
+      dash.handleKey('?');
+      const first = dash.render(79, 24, NOW);
+      expect(first.join('\n')).toMatch(/The keys you need[^]*Settings[^]*What do these words mean\?[^]*Peers[^]*Seeding[^]*Magnet link[^]*bittorrent-ts 1\.0\.0 · up [^]*Port 51413 · DHT on[^]*Connected to the background process\./);
+      expect(first.at(-1)).toBe(' → more keys · any other key closes'); // so it all fits
+      dash.handleKey('?');
+      expect(dash.render(79, 24, NOW).join('\n')).not.toContain('What do these words mean?');
+    }
+    dash.handleKey('escape');
+
     dash.handleKey('?');
-    let lines = dash.render(80, 30, NOW);
-    expect(lines.join('\n')).toMatch(/q {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Download it sooner or later than the others[\s\S]*Port 6881 · DHT on/);
-    expect(lines.at(-1)).toBe(' Press any key to go back');
-    dash.handleKey('j');
-    expect(dash.render(80, 30, NOW).join('\n')).not.toContain('Ctrl+C');
+    dash.handleKey('right');
+    let lines = dash.render(80, 34, NOW);
+    expect(lines.join('\n')).toMatch(/q {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Download it sooner or later than the others/);
+    expect(lines.at(-1)).toBe(' ← back to the start · any other key closes');
+    dash.handleKey('left');
+    expect(dash.render(80, 34, NOW).join('\n')).toContain('What do these words mean?');
+    dash.handleKey('x');
 
     // Too many for the screen: ↑↓ scroll to the rest, any other key goes back.
     dash.handleKey('?');
+    dash.handleKey('tab');
     lines = dash.render(80, 16, NOW);
     expect(lines).toHaveLength(16);
-    expect(lines.join('\n')).toContain('q  Ctrl+C');
     expect(lines[13]).toMatch(/^ {3}↓ \d+ more$/);
-    expect(lines.at(-1)).toBe(' ↑↓ scroll · any other key to go back');
+    expect(lines.at(-1)).toBe(' ↑↓ scroll · ← back to the start · any other key closes');
     dash.handleKey('pagedown');
     lines = dash.render(80, 16, NOW);
     expect(lines.join('\n')).toMatch(/F +Start it now[\s\S]*\(end\)/);

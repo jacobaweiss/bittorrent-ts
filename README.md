@@ -166,7 +166,8 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 | `+` `-` `F` | Move up or down the queue, or start now. |
 | `o` / `O` | Show where it's saved / open that folder. |
 | `Tab`, `s`, `/` | Filter (with 5 or more torrents), sort, or find by name. |
-| `?` | List every key, and the version, uptime and port in use. |
+| `,` | Settings: save folder, limits, and technical ones. |
+| `?` | Help: the main keys, a few words explained, and the version and port in use. `→` lists every key. |
 | `q` | Leave. The daemon keeps going. `Esc` only goes back. |
 
 ### The daemon and its settings
@@ -188,7 +189,7 @@ Its library, log and settings are kept in one state directory:
 | Linux | `$XDG_STATE_HOME/bittorrent-ts`, or `~/.local/state/bittorrent-ts` |
 | Windows | `%LOCALAPPDATA%\bittorrent-ts` |
 
-Set `BITTORRENT_TS_HOME`, or pass `--home <dir>`, to use another one. To change settings, create `config.json` there. Every key is optional:
+Set `BITTORRENT_TS_HOME`, or pass `--home <dir>`, to use another one. The dashboard's settings (`,`) are saved in `config.json` there. You can also write it yourself. Every key is optional:
 
 ```json
 {
@@ -205,7 +206,7 @@ Set `BITTORRENT_TS_HOME`, or pass `--home <dir>`, to use another one. To change 
 }
 ```
 
-The queue limits (`0` means no limit) apply within seconds, and `downloadDir` from the next `add`. The rest apply when the daemon restarts.
+The queue limits (`0` means no limit) apply within seconds, and `downloadDir` from the next `add`. The rest apply when the daemon restarts, which the settings offer to do.
 
 ### Troubleshooting
 

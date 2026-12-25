@@ -51,7 +51,8 @@ export const SHOW_HELP: ReadonlyArray<[string, string]> = [
   ['g G  Home End', 'The first or the last'],
   ['s', 'Sort the files or the peers'],
   ['c', 'Check every piece on disk again'],
-  ['?', 'Show these keys'],
+  [',', 'Settings: where files go, limits, and technical ones'],
+  ['?', 'Help'],
   ['Esc  q  h  Backspace', 'Back to the list'],
   ['Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
 ];

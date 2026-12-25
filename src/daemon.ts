@@ -15,14 +15,14 @@ import { errorMessage } from './errors';
 /** Set in the environment of a daemon started in the background, whose output goes to the log. */
 export const DETACHED_ENV = 'BITTORRENT_TS_DETACHED';
 
-/** Reads `config.json`; missing means the defaults. Throws a readable message for bad values. */
-export async function loadSettings(home: string): Promise<DaemonSettings> {
+/** What `config.json` says, unchecked, by the names it uses; a missing file says nothing. Throws if it isn't a JSON object. */
+export async function readSettingsFile(home: string): Promise<Record<string, unknown>> {
   const file = statePaths(home).config;
   let text: string;
   try {
     text = await fs.readFile(file, 'utf8');
   } catch (err) {
-    if ((err as { code?: unknown }).code === 'ENOENT') return { ...DEFAULT_SETTINGS };
+    if ((err as { code?: unknown }).code === 'ENOENT') return {};
     throw err;
   }
   let raw: unknown;
@@ -34,10 +34,16 @@ export async function loadSettings(home: string): Promise<DaemonSettings> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error(`${file} must hold a JSON object`);
   }
-  return parseSettings(raw as Record<string, unknown>, file);
+  return raw as Record<string, unknown>;
 }
 
-const SETTING_KEYS = ['port', 'dht', 'udp', 'portMapping', 'uploadLimit', 'peerTimeout', 'downloadDir', 'dhtBootstrap', 'maxActiveDownloads', 'maxActiveSeeds'];
+/** Reads `config.json`; missing means the defaults. Throws a readable message for bad values. */
+export async function loadSettings(home: string): Promise<DaemonSettings> {
+  return parseSettings(await readSettingsFile(home), statePaths(home).config);
+}
+
+/** Every setting's name in `config.json`. */
+export const SETTING_KEYS: readonly string[] = ['port', 'dht', 'udp', 'portMapping', 'uploadLimit', 'peerTimeout', 'downloadDir', 'dhtBootstrap', 'maxActiveDownloads', 'maxActiveSeeds'];
 
 export function parseSettings(raw: Record<string, unknown>, where = 'config.json'): DaemonSettings {
   const bad = (key: string, what: string): Error => new Error(`${where}: "${key}" must be ${what}`);

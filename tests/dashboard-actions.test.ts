@@ -504,6 +504,7 @@ describe('dialogs in the dashboard', () => {
     app.handleKey('escape');
     expect(app.shown?.infoHash).toBe(hash(2)); // Esc closed the dialog only
     app.handleKey('?');
+    app.handleKey('right');
     expect(app.render(100, 60).join('\n')).toMatch(/Act on this torrent[\s\S]*F +Start it now[\s\S]*Peer flags/);
   });
 

@@ -488,6 +488,37 @@ describe('acting on torrents (Story 43)', () => {
     expect(await exit).toBe(0);
   }, 40_000);
 
+  it('changes the save folder for the next add, and restarts the daemon when a setting needs it (Story 56)', async () => {
+    const DOWN = '\x1b[B';
+    const files = path.join(dir, 'files');
+    const good = await seeded('good.bin', 2);
+    await addPaused('kept.bin');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const before = await daemonInfo(home);
+    const term = fakeTerminal();
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /kept\.bin/);
+    term.type(',');
+    await until(term, /❯ Save folder/);
+    term.type(`\x15\x0b${files}${DOWN}250${DOWN}${DOWN}${DOWN}${DOWN}\r`);
+    await until(term, /A restart is needed for the upload limit\./);
+    expect(JSON.parse(await fs.readFile(path.join(home, 'config.json'), 'utf8'))).toEqual({ port: 0, udp: false, peerTimeout: 5, downloadDir: files, uploadLimit: 250 });
+    term.type('\r');
+    await until(term, /^ Restarted with the new settings\./);
+    const after = await daemonInfo(home);
+    expect(after?.pid).not.toBe(before?.pid);
+    expect(after?.settings.uploadLimit).toBe(250);
+    await until(term, /kept\.bin[^\n]*\n {5}Paused/);
+
+    term.type('a');
+    await until(term, /Save in +\S*files/);
+    term.type(paste(good.file) + '\r');
+    await until(term, /good\.bin[^\n]*\n {5}Finished/);
+    expect(await fs.readFile(path.join(files, 'good.bin'))).toEqual(good.payload);
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 40_000);
+
   it('does everything with arrows, Tab, Enter, Esc and typed text only (Story 54)', async () => {
     const DOWN = '\x1b[B';
     const slow = await seeded('slow.bin', 40, { blockEveryMs: 100 });

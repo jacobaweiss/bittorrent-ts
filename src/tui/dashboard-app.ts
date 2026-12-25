@@ -1,12 +1,13 @@
 import type { KeyInput } from '../dashboard';
 import { ControlClient, NotRunningError, RemoteError } from '../control';
-import type { DaemonInfo } from '../daemon';
+import { DaemonInfo, loadSettings, startDaemon, stopDaemon } from '../daemon';
 import type { LogLine } from '../daemon-log';
 import { errorMessage } from '../errors';
 import { formatDuration, formatRate } from '../format';
 import { displayName, torrentLabel } from '../list-view';
 import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
+import { downloadsFolder } from '../paths';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
 import { spread, totalSpeeds } from '../torrent-rows';
@@ -20,6 +21,7 @@ import { openFolder } from './open-folder';
 import { ProcessLike, restoreOnExit, Screen, TerminalOutput } from './screen';
 import { PEER_FLAGS } from './show-tabs';
 import { MIN_SHOW_SIZE, SHOW_HELP, SHOW_TABS, ShowView, tabNamed, tooSmall } from './show-view';
+import { SettingsDialog } from './settings-dialog';
 import { SpeedHistory } from './sparkline';
 import { loadUiState, saveUiState, UiState } from './ui-state';
 
@@ -118,6 +120,15 @@ export interface DashboardOptions {
   cwd?: string;
   /** Shows a folder in the file manager (`O`); false without a display. Default: `openFolder`. */
   openFolder?(dir: string, onError: (err: Error) => void): boolean;
+  /** Restarts the daemon, for settings that need it. Default: `restartDaemon`. */
+  restart?(home: string): Promise<void>;
+}
+
+/** Stops the daemon and starts it again, unless it couldn't start with the settings as they are. */
+async function restartDaemon(home: string): Promise<void> {
+  await loadSettings(home);
+  await stopDaemon(home);
+  await startDaemon(home);
 }
 
 export interface DashboardResult {
@@ -136,6 +147,7 @@ export async function runDashboard(options: DashboardOptions): Promise<Dashboard
   const state = await loadUiState(options.home);
   const app = new DashboardApp(options, new ListView(state), state.showTab);
   const result = await app.run();
+  await app.restarting; // left meanwhile: not without the daemon it stopped
   await saveUiState(options.home, { ...app.uiState, toldHowToStop: true });
   return { ...result, firstTime: state.toldHowToStop !== true };
 }
@@ -154,6 +166,10 @@ export class DashboardApp implements FeedEvents {
   /** The result of the last action, shown for a few seconds. */
   private message: { text: Message; until: number } | undefined;
   private showHelp = false;
+  /** The `?` overlay's page: the start, or every key. */
+  private allKeys = false;
+  /** Settles when a restart asked for in the settings is over. */
+  restarting: Promise<void> | undefined;
   /** The first line of the `?` overlay shown, when it doesn't fit. */
   private helpScroll = 0;
   private helpOverflows = false;
@@ -315,13 +331,23 @@ export class DashboardApp implements FeedEvents {
         this.helpScroll = Math.max(0, this.helpScroll + scroll);
         return;
       }
+      if (key === 'right' || key === 'left' || key === 'tab') {
+        this.allKeys = key === 'tab' ? !this.allKeys : key === 'right';
+        this.helpScroll = 0;
+        return;
+      }
       this.showHelp = false;
       if (key === 'ctrl-c') this.leave();
       return;
     }
     if (key === '?' && !this.list.editing) {
       this.showHelp = true;
+      this.allKeys = false;
       this.helpScroll = 0;
+      return;
+    }
+    if (key === ',' && !this.list.editing) {
+      this.openSettings();
       return;
     }
     const paste = pasted(key);
@@ -375,6 +401,22 @@ export class DashboardApp implements FeedEvents {
       default:
         break;
     }
+  }
+
+  private openSettings(): void {
+    const { home, env, restart = restartDaemon } = this.options;
+    this.dialog = new SettingsDialog({
+      home,
+      defaultDir: downloadsFolder(env && { env }),
+      running: async () => (await this.callDaemon<DaemonInfo>('status', {})).settings,
+      restart: () => {
+        const done = restart(home);
+        this.restarting = done.catch(() => undefined);
+        return done;
+      },
+      done: (message) => this.say(message),
+      update: () => this.screen?.update(),
+    });
   }
 
   private openShow(torrent: TorrentSummary): void {
@@ -473,12 +515,13 @@ export class DashboardApp implements FeedEvents {
     return width < visibleWidth(speeds) + 3 ? ` ${speeds}` : spread(lefts, `${speeds} `, width);
   }
 
-  /** For the end of `?`: the version, how long it has run, and the port peers really reach, which differs from the setting when that port was busy or 0 (Story 46). */
+  /** For `?`: whether the daemon answers, the version, how long it has run, and the port peers really reach, which differs from the setting when that port was busy or 0 (Story 46). */
   private connectionLines(width: number, now: number): string[] {
     const info = this.info;
-    if (!info) return [];
+    const state = this.isConnected ? 'Connected to the background process.' : 'Not connected to the background process; trying again.';
+    if (!info) return ['', this.options.theme.dim(`   ${state}`)];
     const settings = describeSettings({ ...info.settings, ...(info.port !== undefined && { port: info.port }) });
-    return ['', ...wrapText(`${this.version.trim() === '' ? '' : `${/^bittorrent-ts/.test(this.version) ? '' : 'bittorrent-ts '}${printable(this.version)} · `}up ${formatDuration(now - Date.parse(info.startedAt))} · ${settings.slice(0, 2).join(' · ')}`, Math.max(10, width - 3), Infinity).map((line) => this.options.theme.dim(`   ${line}`))];
+    return ['', ...wrapText(`${this.version.trim() === '' ? '' : `${/^bittorrent-ts/.test(this.version) ? '' : 'bittorrent-ts '}${printable(this.version)} · `}up ${formatDuration(now - Date.parse(info.startedAt))} · ${settings.slice(0, 2).join(' · ')}`, Math.max(10, width - 3), Infinity).map((line) => this.options.theme.dim(`   ${line}`)), this.options.theme.dim(`   ${state}`)];
   }
 
   private statusLine(width: number, now: number): string {
@@ -513,27 +556,32 @@ export class DashboardApp implements FeedEvents {
   /** As many of the keys as fit on one line. */
   private keyBar(width: number): string {
     const { theme } = this.options;
-    if (this.showHelp) return theme.dim(this.helpOverflows ? ' ↑↓ scroll · any other key to go back' : ' Press any key to go back');
+    if (this.showHelp) return theme.dim(` ${this.helpOverflows ? '↑↓ scroll · ' : ''}${this.allKeys ? '← back to the start' : '→ more keys'} · any other key closes`);
     const sets = (this.show ? this.show.keys() : this.list.keys()).map((set) => ` ${set.join('  ')}`);
     return theme.dim(sets.find((s) => visibleWidth(s) <= width) ?? (sets.at(-1) as string));
   }
 
-  /** Every key, in `height` lines: scrolled with ↑↓ when they don't fit. */
+  /** Help, in `height` lines: a first page with the keys used most and a few words explained, then every key; scrolled with ↑↓ when they don't fit. */
   private helpLines(width: number, height: number, now: number): string[] {
     const { theme } = this.options;
-    const help = this.show ? [...SHOW_HELP, ...ACTION_HELP, ...PEER_FLAGS] : [...LIST_HELP, ...ACTION_HELP];
-    const keyWidth = Math.max(...help.map(([key]) => visibleWidth(key)));
+    const start = this.show ? SHOW_FIRST_KEYS : LIST_FIRST_KEYS;
+    const all = this.show ? [...SHOW_HELP, ...ACTION_HELP, ...PEER_FLAGS] : [...LIST_HELP, ...ACTION_HELP];
+    const keyWidth = Math.max(...(this.allKeys ? all : [...start, ...WORDS]).map(([key]) => visibleWidth(key)));
     // Long ones go on under their own column.
     const wrap = (text: string, indent: number): string[] => wrapText(text, Math.max(10, width - indent), Infinity);
     const entry = ([key, what]: readonly [string, string]): string[] =>
       wrap(what, keyWidth + 5).map((line, i) => `   ${theme.download(padEnd(i === 0 ? key : '', keyWidth))}  ${line}`);
-    const section = (title: string, entries: ReadonlyArray<readonly [string, string]>): string[] => ['', ` ${theme.heading(title)}`, '', ...entries.flatMap(entry)];
-    const keys = section('Keys', this.show ? SHOW_HELP : LIST_HELP);
-    const actions = section(this.show ? 'Act on this torrent' : 'Act on the selected torrent', ACTION_HELP);
-    let lines = this.show
-      ? [...keys, ...actions, ...section('Peer flags', PEER_FLAGS)]
-      : [...keys, ...actions, '', ...wrap('Downloads continue in the background after you leave.', 3).map((line) => theme.dim(`   ${line}`))];
-    lines.push(...this.connectionLines(width, now));
+    const section = (title: string, entries: ReadonlyArray<readonly [string, string]>): string[] => ['', ` ${theme.heading(title)}`, ...(this.allKeys ? [''] : []), ...entries.flatMap(entry)];
+    let lines: string[];
+    if (this.allKeys) {
+      lines = [
+        ...section('Keys', this.show ? SHOW_HELP : LIST_HELP),
+        ...section(this.show ? 'Act on this torrent' : 'Act on the selected torrent', ACTION_HELP),
+        ...(this.show ? section('Peer flags', PEER_FLAGS) : []),
+      ];
+    } else {
+      lines = [...section('The keys you need', start), ...section('What do these words mean?', WORDS), ...this.connectionLines(width, now)];
+    }
     // Without the blank lines when that's what it takes to show every key, and scrolled if even that isn't enough.
     if (lines.length > height) lines = lines.filter((line) => line !== '');
     this.helpOverflows = lines.length > height;
@@ -544,6 +592,31 @@ export class DashboardApp implements FeedEvents {
     return [...lines.slice(this.helpScroll, this.helpScroll + room), theme.dim(below > 0 ? `   ↓ ${below} more` : '   (end)')];
   }
 }
+
+/** The first page of `?`. */
+const LIST_FIRST_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['↑ ↓  Enter', 'Choose a torrent, and open it'],
+  ['a', 'Add a torrent; or paste a link, or drop a file here'],
+  ['p', 'Pause or resume it'],
+  ['d', 'Remove it; asks first'],
+  [',', 'Settings, such as where files go'],
+  ['q', 'Leave; downloads carry on in the background'],
+];
+
+const SHOW_FIRST_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['← →', 'Its summary, files and technical details'],
+  ['↑ ↓  Enter', 'On the summary: choose what to do, and do it'],
+  ['p', 'Pause or resume it'],
+  ['O', 'Open its folder'],
+  [',', 'Settings, such as where files go'],
+  ['Esc', 'Back to the list'],
+];
+
+const WORDS: ReadonlyArray<readonly [string, string]> = [
+  ['Peers', 'The other people downloading or sharing the same torrent. Pieces of the files come from them, not from one server.'],
+  ['Seeding', 'Sharing a finished download, so that others can get it too.'],
+  ['Magnet link', 'A link that names a torrent. The rest is found through peers.'],
+];
 
 /** How the keys that scroll the `?` overlay move it, when it doesn't fit. */
 const HELP_SCROLL: Record<string, number> = { up: -1, k: -1, down: 1, j: 1, pageup: -10, pagedown: 10 };
