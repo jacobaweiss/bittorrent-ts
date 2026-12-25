@@ -13,6 +13,8 @@ export interface LogLine {
   /** Short info hash of the torrent it's about, if any. */
   torrent?: string;
   message: string;
+  /** For the log only: the screens say it in other words, or it takes care of itself. */
+  technical?: true;
 }
 
 /** 0: info and warnings, plus peer-failure summaries; 1: the same; 2: also every failed peer. */
@@ -35,11 +37,11 @@ export class DaemonLog {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  write(level: LogLevel, message: string, torrent?: string): void {
+  write(level: LogLevel, message: string, torrent?: string, { technical = false } = {}): void {
     if (level === 'peer-failure' && this.verbosity < 2) {
       return;
     }
-    const line: LogLine = { time: this.now().toISOString(), level, ...(torrent !== undefined && { torrent }), message: printable(message) };
+    const line: LogLine = { time: this.now().toISOString(), level, ...(torrent !== undefined && { torrent }), message: printable(message), ...(technical && { technical: true as const }) };
     const text = `${line.time} ${level.padEnd(7)} ${torrent !== undefined ? `[${torrent}] ` : ''}${line.message}\n`;
     try {
       this.rotateIfNeeded();

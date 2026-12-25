@@ -1,7 +1,6 @@
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { errorMessage } from '../errors';
 import { displayPath } from '../list-view';
 import { isMagnetLink } from '../magnet';
 import { truncate } from '../text-width';
@@ -10,6 +9,7 @@ import { checkSource } from '../torrent-actions';
 import { Dialog, DialogBody, focusMark, wrapText } from './dialog';
 import { Key } from './keys';
 import { completePath, expandHome, TextInput } from './text-input';
+import { errorWords } from '../wording';
 
 export interface AddDialogOptions {
   /** Where relative paths start: the dashboard's own directory, as for `add`. */
@@ -139,7 +139,7 @@ export class AddDialog implements Dialog {
         this.options.done(message);
       }
     } catch (err) {
-      const text = printable(errorMessage(err));
+      const text = printable(errorWords(err).text);
       if (this.closed) this.options.done(text); // Esc while it was being added
       else this.note = { text, error: true };
     } finally {

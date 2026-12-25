@@ -7,7 +7,7 @@ import { TorrentSession } from './session';
 import { printable, Theme } from './theme';
 import { truncate, visibleWidth } from './text-width';
 import { renderCompact, renderFull, spread, totalSpeeds, TorrentRow } from './torrent-rows';
-import { stateCounts } from './wording';
+import { errorLines, stateCounts } from './wording';
 
 /** How often the dashboard is drawn again. */
 export const DASHBOARD_REFRESH_MS = 500;
@@ -27,6 +27,9 @@ export interface DashboardView {
   theme: Theme;
   now?: number;
 }
+
+/** How to try again after the in-process command. */
+export const AGAIN = 'run the same command again';
 
 /** A session as a row for the renderer, which works on `TorrentSummary`-shaped rows. */
 export function sessionRow(session: TorrentSession): TorrentRow {
@@ -51,6 +54,7 @@ export function sessionRow(session: TorrentSession): TorrentRow {
     // This run's uploads only: an in-process download knows nothing of earlier runs.
     uploadedBytes: p?.uploadedBytes ?? 0,
     ...(session.error !== undefined && { error: session.error }),
+    ...(session.failure !== undefined && { errorCode: session.failure }),
     ...(session.keptPath !== undefined && { keptPath: session.keptPath }),
   };
 }
@@ -59,7 +63,7 @@ export function sessionRow(session: TorrentSession): TorrentRow {
 export function renderDashboard(view: DashboardView): string[] {
   const { theme, width } = view;
   const rows = view.sessions.map(sessionRow);
-  const options = { theme, width, ...(view.now !== undefined && { now: view.now }) };
+  const options = { theme, width, again: AGAIN, ...(view.now !== undefined && { now: view.now }) };
   const height = Math.max(1, view.height);
   const header = renderHeader(rows, theme, width);
   const footer = [
@@ -301,7 +305,7 @@ export class Dashboard implements CliOutput {
         this.print(`${theme.name(session.name)}: uploaded ${formatSize(session.result?.uploadedBytes ?? 0)} in total`);
       }
     } else {
-      const what = session.status === 'stopped' ? 'download interrupted' : `${errTheme.error('Error:')} ${session.error}`;
+      const what = session.status === 'stopped' ? 'download interrupted' : errorLines(session.failedWith, errTheme, AGAIN);
       let text = `${errTheme.name(session.name)}: ${what}`;
       if (session.keptPath !== undefined) {
         text += `\nThe partial download is kept in ${printable(session.keptPath)}. Run the same command again to continue it.`;

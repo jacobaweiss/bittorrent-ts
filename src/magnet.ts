@@ -1,3 +1,4 @@
+import { FailureError } from './errors';
 import { parseHostPort } from './dht';
 import { isConnectablePeer, normalizePeerIp, PeerAddress } from './tracker';
 
@@ -55,7 +56,7 @@ function parseExactTopic(topics: string[]): Buffer {
 export function parseMagnetLink(link: string): MagnetLink {
   const match = /^magnet:\?(.*)$/is.exec(link.trim());
   if (!match) {
-    throw new Error('Invalid magnet link: expected "magnet:?xt=urn:btih:..."');
+    throw new FailureError('bad-link', 'Invalid magnet link: expected "magnet:?xt=urn:btih:..."');
   }
   // Several values may be numbered: `tr.1=...&tr.2=...`.
   const values = new Map<string, string[]>();
@@ -67,7 +68,7 @@ export function parseMagnetLink(link: string): MagnetLink {
   try {
     infoHash = parseExactTopic(values.get('xt') ?? []);
   } catch (err) {
-    throw new Error(`Invalid magnet link: ${(err as Error).message}`);
+    throw new FailureError('bad-link', `Invalid magnet link: ${(err as Error).message}`);
   }
   const peers = (values.get('x.pe') ?? []).flatMap((entry): PeerAddress[] => {
     try {

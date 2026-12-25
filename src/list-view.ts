@@ -4,7 +4,7 @@ import { formatBytes, formatDuration, formatRate, formatSize, percentText } from
 import { QueueInfo, TorrentDetail, TorrentSummary } from './summary';
 import { padEnd, padStart, truncate } from './text-width';
 import { printable, Theme } from './theme';
-import { people, placeInLine, roughTime, shortStateWords, stateCounts, StateOf, stateWords, timeLeft } from './wording';
+import { people, placeInLine, problemRows, problemWords, roughTime, shortStateWords, stateCounts, StateOf, stateWords, timeLeft } from './wording';
 
 export interface ViewOptions {
   theme: Theme;
@@ -153,8 +153,10 @@ export function renderList(torrents: readonly TorrentSummary[], { theme, width }
   for (const t of torrents) {
     const row = [...columns.map((c) => cell(c, c.text(t))), theme.name(displayName(t))].join('  ');
     lines.push(row);
-    if (t.state === 'failed' && t.error !== undefined) {
-      lines.push(theme.error(`${indent}${printable(t.error)}`));
+    if (t.state === 'failed') {
+      const { what, todo } = problemWords(t, `run bittorrent-ts resume ${t.number}`);
+      lines.push(theme.error(`${indent}${printable(what)}`));
+      if (todo !== undefined) lines.push(theme.dim(`${indent}${todo}`));
     }
   }
   return lines.map((line) => truncate(line, width));
@@ -220,7 +222,11 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
       : `${!theme.color ? '' : `${theme.bar(f, barWidth, f >= 1 ? 'good' : 'download')} `}${theme.heading(percent(t))}` +
         `  ${formatSize(t.doneBytes)} of ${formatSize(t.size ?? 0)}`;
   const lines = [theme.heading(displayName(t)), row('Status', status.join(theme.dim(' · '))), row('Progress', progress)];
-  if (t.state === 'failed' && t.error !== undefined) lines.push(row('Error', theme.error(printable(t.error))));
+  if (t.state === 'failed') {
+    for (const [label, text] of problemRows(t, `run bittorrent-ts resume ${t.number}`)) {
+      lines.push(row(label, (label === 'Details' ? theme.dim : theme.error)(printable(text))));
+    }
+  }
   if (t.warning !== undefined && t.state !== 'failed') lines.push(row('Warning', theme.warning(printable(t.warning))));
   lines.push(...queueRows(t, row, theme, configPath, homedir));
   lines.push(row('Saving to', displayPath(t.outputPath ?? t.outputDir + path.sep, homedir)));

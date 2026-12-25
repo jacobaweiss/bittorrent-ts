@@ -17,7 +17,7 @@ import { DEFAULT_PIPELINE_DEPTH } from './peer-session';
 import { computeInfoHash } from './torrent';
 import { formatPeer, PeerAddress } from './tracker';
 import { CLIENT_VERSION } from './version';
-import { errorMessage } from './errors';
+import { errorMessage, FailureError } from './errors';
 
 /**
  * Fetches a torrent's `info` dictionary from its peers (BEP 9), for a magnet
@@ -81,7 +81,7 @@ export async function fetchMetadata(options: FetchMetadataOptions): Promise<Buff
   const peerErrors: string[] = [];
   const fail = (reason: string): void => {
     const details = peerErrors.slice(-3).map((e) => `\n  ${e}`).join('');
-    failure ??= new Error(`Could not get the torrent's metadata from any peer (${reason})${details}`);
+    failure ??= new FailureError('nobody-found', `Could not get the torrent's metadata from any peer (${reason})${details}`);
     internal.abort();
   };
   const timer = setTimeout(() => fail(`none arrived for ${formatMs(options.timeoutMs)}`), options.timeoutMs);

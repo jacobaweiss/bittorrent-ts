@@ -4,7 +4,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { CLIENT_VERSION } from './version';
-import { errorMessage } from './errors';
+import { errorMessage, FAILURE_CODES, failureCode, FailureCode } from './errors';
 
 /**
  * The control socket: commands and the dashboard talk to the daemon over it.
@@ -56,6 +56,8 @@ export class ControlError extends Error {
   constructor(
     readonly code: ErrorCode,
     message: string,
+    /** What kind of failure it is, for the client to explain (`errorWords`). */
+    readonly failure?: FailureCode,
   ) {
     super(message);
   }
@@ -209,7 +211,8 @@ export class ControlServer {
             write({ id, result: result ?? null });
           } catch (err) {
             const code: ErrorCode = err instanceof ControlError ? err.code : 'failed';
-            write({ id, error: { code, message: errorMessage(err) } });
+            const failure = failureCode(err);
+            write({ id, error: { code, message: errorMessage(err), ...(failure !== undefined && { failure }) } });
           }
         })();
       },
@@ -243,6 +246,7 @@ export class RemoteError extends Error {
   constructor(
     readonly code: ErrorCode,
     message: string,
+    readonly failure?: FailureCode,
   ) {
     super(message);
   }
@@ -327,7 +331,7 @@ export class ControlClient {
     clearTimeout(pending.timer);
     const error = message['error'];
     if (isRecord(error)) {
-      pending.reject(new RemoteError((error['code'] as ErrorCode) ?? 'failed', String(error['message'])));
+      pending.reject(new RemoteError((error['code'] as ErrorCode) ?? 'failed', String(error['message']), FAILURE_CODES.find((f) => f === error['failure'])));
     } else {
       pending.resolve(message['result']);
     }

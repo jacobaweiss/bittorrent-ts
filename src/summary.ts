@@ -1,3 +1,4 @@
+import { FailureCode } from './errors';
 import { Desired, LibraryEntry } from './library';
 import type { PeerSource } from './peer-pool';
 import { TorrentSession } from './session';
@@ -61,6 +62,8 @@ export interface TorrentSummary {
   completedAt?: string;
   /** Why it last failed. Untrusted. */
   error?: string;
+  /** What kind of failure `error` is, if known. */
+  errorCode?: FailureCode;
   /** The last warning while running. Untrusted. */
   warning?: string;
   /** When a failed torrent is tried again. */
@@ -246,6 +249,7 @@ export function summarize(
     addedAt: entry.addedAt,
     ...(entry.completedAt !== undefined && { completedAt: entry.completedAt }),
     ...(entry.lastError !== undefined && { error: entry.lastError.message }),
+    ...(entry.lastError?.code !== undefined && { errorCode: entry.lastError.code }),
     ...(entry.missingFiles && { missingFiles: true as const }),
     ...(entry.forced && { forced: true as const }),
   };

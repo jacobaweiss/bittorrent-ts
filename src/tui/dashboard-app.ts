@@ -10,7 +10,7 @@ import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
 import { totalSpeeds } from '../torrent-rows';
-import { stateCounts } from '../wording';
+import { problemText, problemWords, stateCounts } from '../wording';
 import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
 import { CursorAt, Dialog, overlay, wrapText } from './dialog';
@@ -288,6 +288,7 @@ export class DashboardApp implements FeedEvents {
   }
 
   warning(line: LogLine): void {
+    if (line.technical) return;
     this.lastWarning = line;
     this.screen?.update();
   }
@@ -499,8 +500,11 @@ export class DashboardApp implements FeedEvents {
     const about = this.show?.statusText(theme, width);
     if (about !== undefined) return about;
     const selected = this.show ? undefined : this.list.selected();
-    if (selected?.state === 'failed' && selected.error !== undefined) {
-      return ` ${theme.error(`${displayName(selected)}: ${printable(selected.error)}`)}`;
+    if (selected?.state === 'failed') {
+      // What to do matters more than the name, which is on its row.
+      const text = printable(problemText(problemWords(selected, 'press p')));
+      const named = `${displayName(selected)}: ${text}`;
+      return ` ${theme.error(visibleWidth(named) < width ? named : text)}`;
     }
     const warning = this.lastWarning;
     if (warning) {

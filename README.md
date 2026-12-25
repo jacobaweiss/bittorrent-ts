@@ -202,8 +202,9 @@ The queue limits (`0` means no limit) apply within seconds, and `downloadDir` fr
 
 - **Slow, or few peers.** Peers behind a router can only reach you if your port is open. The client asks your router to forward it; `-v`, or `daemon.log` in the state directory, says whether that worked. If not, forward the TCP port by hand and allow it in your firewall. `daemon status` shows the port in use.
 - **No peers at all.** Run with `-v`. `no DHT node answered` suggests that your network blocks UDP.
-- **`... .part" already exists and was not created by this client`.** Something else has the name the client needs. Move it, or choose another `--out`.
-- **`Invalid magnet link`.** The link was probably not in quotes, so the shell cut it off at the first `&`.
+- **What exactly went wrong?** Messages say what happened and what to do. `bittorrent-ts show <number>`, the `Details:` line under an error in the shell, `list --json` and `daemon.log` have the original message.
+- **`Something with the same name is already in its folder`.** Often a `.part` file that this client didn't create. Move it, or choose another `--out`.
+- **`That magnet link isn't complete`.** In the shell, the link was probably not in quotes, so the shell cut it off at the first `&`.
 - **Private torrents.** The DHT and peer exchange are never used for them. A magnet link only reveals that it's private once its metadata arrives, so add `--no-dht` if you know it is.
 
 ## Architecture

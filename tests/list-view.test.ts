@@ -40,7 +40,7 @@ describe('renderList', () => {
       '#    Done  Status             Size           ↓       Time left  Shared  Name',
       '1   45.6%  Downloading      1.0 KB    2.0 KB/s       2 minutes     10%  ubuntu.iso',
       '2   45.6%  Trying again     1.0 KB                                 10%  dead.bin',
-      '   No peers found',
+      '   Something went wrong: No peers found',
     ]);
   });
 
@@ -49,7 +49,8 @@ describe('renderList', () => {
     expect(renderList([missing], { theme: PLAIN_THEME, width: 80, now: NOW })).toEqual([
       '#    Done  Status              Size  Shared  Name',
       '1    0.0%  Files missing     1.0 KB     10%  ubuntu.iso',
-      '   Files missing — resume to download them again',
+      '   The downloaded files are gone.',
+      '   To download them again, run bittorrent-ts resume 1.',
     ]);
   });
 

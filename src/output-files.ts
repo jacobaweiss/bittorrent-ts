@@ -83,6 +83,8 @@ export const MISSING_FILES = 'Files missing — resume to download them again';
 
 /** A finished torrent's output is gone entirely. Nothing is recreated until the user resumes it. */
 export class MissingOutputError extends Error {
+  readonly failure = 'files-missing';
+
   constructor(readonly outputPath: string) {
     super(`Files missing from ${outputPath} — resume to download them again`);
     this.name = 'MissingOutputError';

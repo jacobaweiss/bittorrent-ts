@@ -34,7 +34,7 @@ import { printable } from './theme';
 import { parseTorrent, TorrentMetadata } from './torrent';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
-import { describeFileError, errorMessage } from './errors';
+import { errorMessage, failureCode, FailureError, needsUser, torrentFileError } from './errors';
 import { pathKey } from './paths';
 
 /** How the daemon runs torrents: `config.json`, overridden by `daemon` flags. */
@@ -114,10 +114,6 @@ export const CHECK_RATE = 50 * 1024 * 1024;
 export const STALL_MS = 10 * 60_000;
 /** How often the queue looks for downloads that have stalled, to start the next ones. */
 export const QUEUE_CHECK_MS = 5000;
-
-/** Errors that trying again won't fix: the user has to do something first. */
-const PERMANENT_ERROR =
-  /ENOSPC|EACCES|EPERM|EROFS|no space|permission denied|read-only|already exists|not created by this client|partial download of another torrent|Could not load torrent file|Could not use the torrent's metadata|is saved to .* too/i;
 
 /** Something a subscriber may want to hear about at once. */
 export interface ManagerEvent {
@@ -457,7 +453,7 @@ export class TorrentManager {
       try {
         magnet = parseMagnetLink(source);
       } catch (err) {
-        throw new ControlError('invalid', errorMessage(err));
+        throw new ControlError('invalid', errorMessage(err), failureCode(err));
       }
       infoHash = magnet.infoHashHex;
       name = magnet.displayName ?? '';
@@ -467,7 +463,8 @@ export class TorrentManager {
         metadata = parseTorrent(torrentFile);
         if (metadata.isMultiFile) validateFilePaths(metadata.files);
       } catch (err) {
-        throw new ControlError('invalid', `Could not load torrent file "${source}": ${describeFileError(err)}`);
+        const { message, failure } = torrentFileError(source, err);
+        throw new ControlError('invalid', message, failure);
       }
       infoHash = metadata.infoHashHex;
       name = metadata.name;
@@ -489,6 +486,7 @@ export class TorrentManager {
         throw new ControlError(
           'exists',
           `"${printable(other.name)}" in the library is saved to ${printable(outputPath)} too. Save this one elsewhere with -o <directory>`,
+          'same-place',
         );
       }
     }
@@ -801,7 +799,7 @@ export class TorrentManager {
       ...withoutCompletedFiles(e),
       missingFiles: true,
       doneBytes: 0,
-      lastError: { message: MISSING_FILES, at: new Date().toISOString() },
+      lastError: { message: MISSING_FILES, code: 'files-missing', at: new Date().toISOString() },
     }));
     await this.forgetPieces(infoHash);
     this.options.log.write('warning', `${new MissingOutputError(outputPath).message}. Nothing was recreated`, infoHash.slice(0, 8));
@@ -978,7 +976,7 @@ export class TorrentManager {
       if (event.type === 'metadata') {
         const other = this.clash(event.outputPath, infoHash);
         if (other) {
-          throw new Error(`"${printable(other.name)}" in the library is saved to ${printable(event.outputPath)} too. Remove this one and add it again with -o <directory>`);
+          throw new FailureError('same-place', `"${printable(other.name)}" in the library is saved to ${printable(event.outputPath)} too. Remove this one and add it again with -o <directory>`);
         }
         this.library = updateEntry(this.library, infoHash, (e) => ({ ...e, name: event.torrent.name, size: event.torrent.length, outputPath: event.outputPath }));
         if (event.rawInfo && magnetUri !== undefined) {
@@ -1052,7 +1050,7 @@ export class TorrentManager {
             peerFailures.add();
             log.write('peer-failure', event.message, tag);
           } else {
-            log.write(event.level, event.message, tag);
+            log.write(event.level, event.message, tag, { technical: true });
           }
           break;
       }
@@ -1090,10 +1088,10 @@ export class TorrentManager {
         await this.markMissing(infoHash, err.outputPath);
       } else if (session.status === 'failed') {
         const message = session.error ?? 'failed';
-        this.library = updateEntry(this.library, infoHash, (e) => ({ ...e, lastError: { message, at: new Date().toISOString() } }));
+        this.library = updateEntry(this.library, infoHash, (e) => ({ ...e, lastError: { message, ...(session.failure && { code: session.failure }), at: new Date().toISOString() } }));
         const current = this.library.torrents.find((t) => t.infoHash === infoHash);
-        retry = !this.stopping && current?.desired === 'running' && !PERMANENT_ERROR.test(message);
-        log.write('warning', `Failed: ${message}${retry ? '' : ' (not retrying; fix it, then resume)'}`, tag);
+        retry = !this.stopping && current?.desired === 'running' && !needsUser(session.failure);
+        log.write('warning', `Failed: ${message}${retry ? '' : ' (not retrying; fix it, then resume)'}`, tag, { technical: true });
         if (retry) this.scheduleRetry(infoHash, run);
         else this.stuck.add(infoHash);
       }

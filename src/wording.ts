@@ -1,3 +1,5 @@
+import { errorMessage, failureCode } from './errors';
+import { printable, Theme } from './theme';
 import type { TorrentSummary } from './summary';
 
 /**
@@ -120,4 +122,78 @@ export function stateCounts(rows: readonly Pick<TorrentSummary, 'state'>[]): str
   const counts = new Map<string, number>();
   for (const { state } of rows) counts.set(countWord(state), (counts.get(countWord(state)) ?? 0) + 1);
   return [...counts].map(([word, n]) => `${n} ${word}`).join(' · ');
+}
+
+/** A problem in words: what happened, and what to do about it, if there's anything to do. */
+export interface Problem {
+  what: string;
+  todo?: string;
+}
+
+/** What `problemWords` needs to know about a torrent that failed. */
+export type FailureOf = Partial<Pick<TorrentSummary, 'error' | 'errorCode' | 'missingFiles' | 'retryAt'>>;
+
+/**
+ * Explains a failure (Story 55). `again` is how to try again from where it's
+ * shown, such as `press p`; leave it out for something that isn't in the list
+ * yet. The error's own message is for the details, and shown here only when
+ * there's nothing better.
+ */
+export function problemWords(t: FailureOf, again?: string): Problem {
+  const thenAgain = again === undefined ? '.' : `, then ${again}${again.endsWith('again') ? '' : ' to try again'}.`;
+  switch (t.missingFiles ? 'files-missing' : t.errorCode) {
+    case 'disk-full':
+      return { what: 'Your disk is full.', todo: `Free up some space${thenAgain}` };
+    case 'no-permission':
+      return { what: 'Its files could not be saved in the chosen folder.', todo: `Check its disk is connected and lets you save${thenAgain}` };
+    case 'folder-missing':
+      return { what: 'The folder it was being saved in is gone.', todo: `Put it back, or reconnect its disk${thenAgain}` };
+    case 'files-missing':
+      return { what: 'The downloaded files are gone.', ...(again !== undefined && { todo: `To download them again, ${again}.` }) };
+    case 'nobody-found':
+      return {
+        what: 'Nobody is sharing this right now.',
+        todo: t.retryAt !== undefined ? 'Nothing to do: it tries again by itself.' : `Check your internet connection${thenAgain}`,
+      };
+    case 'name-taken':
+      return { what: 'Something with the same name is already in its folder.', todo: `Move or rename that${thenAgain}` };
+    case 'same-place':
+      return { what: 'Another download is saved in the same place.', todo: again === undefined ? 'Choose another folder.' : 'Remove this one, and add it again with another folder.' };
+    case 'bad-torrent':
+      return { what: "This torrent is damaged, or of a kind this app can't use.", todo: 'Try to get it from somewhere else.' };
+    case 'torrent-file':
+      return { what: "The .torrent file can't be opened.", todo: 'Check its name and folder.' };
+    case 'bad-link':
+      return { what: "That magnet link isn't complete.", todo: 'Copy the whole link again.' };
+    default:
+      return { what: t.error ? `Something went wrong: ${t.error.split('\n')[0]}` : 'Something went wrong.' };
+  }
+}
+
+/** A problem as one piece of text. */
+export function problemText({ what, todo }: Problem): string {
+  return todo === undefined ? what : `${what} ${todo}`;
+}
+
+/** A failed torrent's problem, for a list of labels and values: with the original message, if it says more. */
+export function problemRows(t: FailureOf, again: string): Array<[label: string, text: string]> {
+  const { what, todo } = problemWords(t, again);
+  return [
+    ['Problem', what],
+    ...(todo !== undefined ? [['What to do', todo] as [string, string]] : []),
+    ...(t.error !== undefined && !what.endsWith(t.error) ? [['Details', t.error] as [string, string]] : []),
+  ];
+}
+
+/** An error in words, if its kind is known; otherwise its own message, which is then for the user. */
+export function errorWords(err: unknown, again?: string): { text: string; details?: string } {
+  const errorCode = failureCode(err);
+  const message = errorMessage(err);
+  return errorCode === undefined ? { text: message } : { text: problemText(problemWords({ errorCode }, again)), details: message };
+}
+
+/** An error for the shell: `Error:`, the words, and the original message below them. */
+export function errorLines(err: unknown, errTheme: Theme, again?: string): string {
+  const { text, details } = errorWords(err, again);
+  return `${errTheme.error('Error:')} ${printable(text)}${details === undefined ? '' : `\n${errTheme.dim(`  Details: ${printable(details)}`)}`}`;
 }

@@ -18,7 +18,9 @@ import { PeerNetwork } from './peer-network';
 import { describeSettings as describeDaemonSettings } from './torrent-manager';
 import { DEFAULT_PORT } from './tracker';
 import { RateLimiter } from './uploader';
-import { errorMessage } from './errors';
+import { errorMessage, FailureError } from './errors';
+import { errorLines } from './wording';
+import { checkSource } from './torrent-actions';
 
 export { formatBytes, formatDuration, formatProgressLine, formatSpeed } from './format';
 export { PEER_FAILURE_SUMMARY_MS, PeerFailureSummary, ProgressDisplay } from './line-output';
@@ -304,7 +306,18 @@ export async function main(argv: string[], io: CliIO = process): Promise<number>
  * dashboard or line-by-line output, until they're done or Ctrl+C.
  */
 async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Theme): Promise<number> {
-  const sessions = args.sources.map((source) => new TorrentSession(source));
+  // Before anything is drawn or connected: a mistyped name is said at once.
+  const sources: string[] = [];
+  for (const source of args.sources) {
+    try {
+      await checkSource(source, process.cwd());
+      sources.push(source);
+    } catch (err) {
+      io.stderr.write(`${errorLines(err, errTheme)}\n`);
+    }
+  }
+  if (sources.length === 0) return 1;
+  const sessions = sources.map((source) => new TorrentSession(source));
   let interrupted: NodeJS.Signals | undefined;
   let output: CliOutput;
   const onSignal = (signal: NodeJS.Signals): void => {
@@ -345,7 +358,7 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
   process.once('exit', restoreCursor);
 
   // With several torrents, --out is a directory.
-  const out = args.out !== undefined && sessions.length > 1 && !/[\\/]$/.test(args.out) ? args.out + path.sep : args.out;
+  const out = args.out !== undefined && args.sources.length > 1 && !/[\\/]$/.test(args.out) ? args.out + path.sep : args.out;
   const uploadLimit = args.uploadLimit === undefined || args.uploadLimit === 0 ? args.uploadLimit : new RateLimiter(args.uploadLimit * 1024);
   /** Where each torrent is saved, so that no two torrents use the same place. */
   const claimed = new Map<string, TorrentSession>();
@@ -365,7 +378,7 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
       if (event.type === 'metadata') {
         const key = pathKey(event.outputPath);
         if ((claimed.get(key) ?? session) !== session) {
-          throw new Error(`Another torrent on the command line is saved to ${printable(event.outputPath)} too. Use --out to save them apart.`);
+          throw new FailureError('same-place', `Another torrent on the command line is saved to ${printable(event.outputPath)} too. Use --out to save them apart.`);
         }
         claimed.set(key, session);
       }
@@ -394,7 +407,7 @@ async function downloadHere(args: CliArgs, io: CliIO, theme: Theme, errTheme: Th
 
   try {
     await Promise.all(sessions.map(run));
-    if (sessions.some((session) => session.status === 'failed')) {
+    if (sources.length < args.sources.length || sessions.some((session) => session.status === 'failed')) {
       return 1;
     }
     if (interrupted && !sessions.every((session) => session.status === 'done')) {

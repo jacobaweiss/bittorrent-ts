@@ -4,7 +4,7 @@ import { CheckProgress } from './downloader';
 import { isMagnetLink, parseMagnetLink } from './magnet';
 import { printable } from './theme';
 import { TorrentMetadata } from './torrent';
-import { errorMessage } from './errors';
+import { errorMessage, FailureCode, failureCode } from './errors';
 import type { LiveDetail, PiecesDetail } from './summary';
 
 /** Speeds are averaged over this long. */
@@ -63,6 +63,10 @@ export class TorrentSession {
   trackerPeers: number | undefined;
   result: ClientResult | undefined;
   error: string | undefined;
+  /** What kind of failure it was, if known. */
+  failure: FailureCode | undefined;
+  /** The error itself. */
+  failedWith: unknown;
   /** Where the partial download was kept. */
   keptPath: string | undefined;
   /** The last warning, safe to print. */
@@ -171,6 +175,8 @@ export class TorrentSession {
     } else {
       this.status = 'failed';
       this.error = errorMessage(err);
+      this.failure = failureCode(err);
+      this.failedWith = err;
     }
   }
 }

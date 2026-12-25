@@ -5,7 +5,7 @@ import { padEnd, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { pauseOrResume } from '../torrent-actions';
 import { isRunning, spread } from '../torrent-rows';
-import { people, timeLeft } from '../wording';
+import { people, problemText, problemWords, timeLeft } from '../wording';
 import { Key } from './keys';
 import type { Area } from './list-view';
 import {
@@ -275,7 +275,7 @@ export class ShowView {
       if (file) return ` ${shortenPath(printable(file.path), Math.max(1, width - 1))}`;
     }
     const t = this.torrent;
-    if (t.state === 'failed' && t.error !== undefined) return truncate(` ${theme.error(printable(t.error))}`, width);
+    if (t.state === 'failed') return truncate(` ${theme.error(printable(problemText(problemWords(t, 'press p'))))}`, width);
     return undefined;
   }
 

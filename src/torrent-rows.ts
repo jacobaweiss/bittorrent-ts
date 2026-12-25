@@ -3,7 +3,7 @@ import { displayName, fraction, stateColor, stateText } from './list-view';
 import { TorrentState, TorrentSummary } from './summary';
 import { padEnd, padStart, visibleWidth } from './text-width';
 import { printable, Theme } from './theme';
-import { people, shortStateWords, timeLeft } from './wording';
+import { people, problemWords, shortStateWords, timeLeft } from './wording';
 
 /**
  * The torrent rows of both dashboards: the in-process one of a download
@@ -27,7 +27,7 @@ export type TorrentRow = Pick<
   | 'error'
   | 'retryAt'
 > &
-  Partial<Pick<TorrentSummary, 'queue'>> & {
+  Partial<Pick<TorrentSummary, 'queue' | 'errorCode' | 'missingFiles'>> & {
   /** Where a stopped download's partial file was kept. */
   keptPath?: string;
 };
@@ -36,6 +36,8 @@ export interface RowOptions {
   theme: Theme;
   width: number;
   now?: number;
+  /** How to try a failed one again from here. Default: `press p`. */
+  again?: string;
 }
 
 const RUNNING: ReadonlySet<TorrentState> = new Set(['starting', 'metadata', 'checking', 'downloading', 'seeding']);
@@ -93,12 +95,13 @@ function keptLine(row: TorrentRow, theme: Theme): string {
 }
 
 /** Three lines: name and status, then download, then upload. */
-export function renderFull(row: TorrentRow, { theme, width, now = Date.now() }: RowOptions, selected: boolean): string[] {
+export function renderFull(row: TorrentRow, { theme, width, now = Date.now(), again = 'press p' }: RowOptions, selected: boolean): string[] {
   const status = statusText(row, theme, now);
   const nameWidth = Math.max(10, width - visibleWidth(status) - 5);
   const first = ` ${dot(row, theme, selected)} ${padEnd(nameText(row, theme), nameWidth)} ${status}`;
   if (row.state === 'failed') {
-    return [first, `   ${theme.error(printable(row.error ?? ''))}`, keptLine(row, theme)];
+    const { what, todo } = problemWords(row, again);
+    return [first, `   ${theme.error(printable(what))}`, todo === undefined ? keptLine(row, theme) : `   ${todo}`];
   }
   if (row.state === 'starting' || row.state === 'metadata') {
     const what = row.state === 'metadata' ? 'Asking others for its name and files' : 'Reading the torrent';

@@ -6,6 +6,7 @@ import { charWidth, padEnd, padStart, truncate, visibleWidth } from '../text-wid
 import { filledCells, printable, Theme } from '../theme';
 import type { Area } from './list-view';
 import { sparkline, SpeedSamples } from './sparkline';
+import { problemRows } from '../wording';
 
 /**
  * The tabs of the show view (Story 42), each a pure function of a
@@ -200,7 +201,11 @@ export function overviewTab(t: TorrentDetail, history: SpeedSamples, area: Area,
   }
   if (t.comment !== undefined && t.comment !== '') lines.push(row('Comment', printable(t.comment)));
   if (t.createdBy !== undefined && t.createdBy !== '') lines.push(row('Created by', printable(t.createdBy)));
-  if (t.error !== undefined) lines.push(row(t.state === 'failed' ? 'Error' : 'Last error', theme.error(printable(t.error))));
+  if (t.state === 'failed') {
+    for (const [label, text] of problemRows(t, 'press p')) lines.push(row(label, (label === 'Details' ? theme.dim : theme.error)(printable(text))));
+  } else if (t.error !== undefined) {
+    lines.push(row('Last error', theme.error(printable(t.error))));
+  }
   if (t.warning !== undefined) lines.push(row('Warning', theme.warning(printable(t.warning))));
   lines.push('', ...speedLines(history, area, labelWidth));
   return linesBody(lines);

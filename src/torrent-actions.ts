@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { ControlClient } from './control';
 import { loadSettings } from './daemon';
-import { describeFileError } from './errors';
+import { torrentFileError } from './errors';
 import { validateFilePaths } from './file-layout';
 import { formatSize } from './format';
 import { QueueMove } from './library';
@@ -66,9 +66,13 @@ export async function checkSource(source: string, cwd: string): Promise<string> 
   }
   const file = path.resolve(cwd, source);
   const torrent = await parseTorrentFile(file).catch((err: unknown) => {
-    throw new Error(`Could not load torrent file "${source}": ${describeFileError(err)}`);
+    throw torrentFileError(source, err);
   });
-  if (torrent.isMultiFile) validateFilePaths(torrent.files);
+  try {
+    if (torrent.isMultiFile) validateFilePaths(torrent.files);
+  } catch (err) {
+    throw torrentFileError(source, err);
+  }
   return file;
 }
 

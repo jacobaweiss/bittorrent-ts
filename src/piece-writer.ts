@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { FileLayout, LayoutFile, resolveInside, validateFilePaths } from './file-layout';
-import { errorMessage } from './errors';
+import { errorMessage, FailureError } from './errors';
 
 export interface PieceWriterOptions {
   /** Stored with the partial output, so that only the same torrent ever resumes it. */
@@ -50,14 +50,14 @@ async function checkOwnPart(writePath: string, markerPath: string, infoHash: Buf
   const advice = 'remove it or choose another --out';
   const marker = (await lstatOrUndefined(markerPath))?.isFile() ? await fs.readFile(markerPath, 'utf8') : undefined;
   if (marker === undefined) {
-    throw new Error(`"${writePath}" already exists and was not created by this client; ${advice}`);
+    throw new FailureError('name-taken', `"${writePath}" already exists and was not created by this client; ${advice}`);
   }
   const owner = marker.trim();
   if (!/^[0-9a-f]{40}$/.test(owner)) {
-    throw new Error(`"${writePath}" already exists, but does not say which torrent it is from; ${advice}`);
+    throw new FailureError('name-taken', `"${writePath}" already exists, but does not say which torrent it is from; ${advice}`);
   }
   if (owner !== infoHash.toString('hex')) {
-    throw new Error(`"${writePath}" is a partial download of another torrent (info hash ${owner}); ${advice}`);
+    throw new FailureError('name-taken', `"${writePath}" is a partial download of another torrent (info hash ${owner}); ${advice}`);
   }
 }
 
@@ -74,10 +74,10 @@ async function checkOutputDirectoryFree(outputPath: string): Promise<void> {
     return;
   }
   if (!stat.isDirectory()) {
-    throw new Error(`Output path "${outputPath}" already exists and is not a directory`);
+    throw new FailureError('name-taken', `Output path "${outputPath}" already exists and is not a directory`);
   }
   if ((await fs.readdir(outputPath)).length > 0) {
-    throw new Error(`Output directory "${outputPath}" already exists and is not empty`);
+    throw new FailureError('name-taken', `Output directory "${outputPath}" already exists and is not empty`);
   }
 }
 
@@ -158,7 +158,7 @@ export class PieceWriter {
       if (markerPath !== undefined && leftover !== undefined) {
         await checkOwnPart(writePath, markerPath, infoHash);
         if (!leftover.isFile()) {
-          throw new Error(`"${writePath}" already exists and is not a file; remove it or choose another --out`);
+          throw new FailureError('name-taken', `"${writePath}" already exists and is not a file; remove it or choose another --out`);
         }
       }
       const resumed = leftover !== undefined;
@@ -385,7 +385,7 @@ export class PieceWriter {
         await fs.rename(this.writePath, this.outputPath);
       } catch (err) {
         const reason = errorMessage(err);
-        throw new Error(`Download complete, but it could not be moved to "${this.outputPath}" (${reason}); the files are in "${this.writePath}"`);
+        throw new Error(`Download complete, but it could not be moved to "${this.outputPath}" (${reason}); the files are in "${this.writePath}"`, { cause: err });
       }
       await fs.rm(this.multiFile ? path.join(this.outputPath, PART_MARKER) : (this.markerPath as string), { force: true });
       this.finished = true;

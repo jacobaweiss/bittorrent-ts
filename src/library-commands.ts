@@ -8,8 +8,7 @@ import { acquireLock, describeLookupError, findEntry, LibraryStore, Lock, QUEUE_
 import { displayName, listTotals, plainList, queueNotes, queueSlots, renderList, renderShow, torrentLabel } from './list-view';
 import { statePaths } from './paths';
 import { TorrentSummary } from './summary';
-import { printable } from './theme';
-import { placeInLine } from './wording';
+import { errorLines, placeInLine } from './wording';
 import {
   addTorrent,
   Backend,
@@ -22,7 +21,6 @@ import {
   resumeTorrent,
 } from './torrent-actions';
 import { DEFAULT_SETTINGS, TorrentManager } from './torrent-manager';
-import { errorMessage } from './errors';
 import { canShowDashboard, showDashboard } from './tui/dashboard-command';
 
 /** What the running daemon says about itself, or undefined if none is running. */
@@ -197,7 +195,7 @@ ${COMMON_USAGE}
         sources.push(await checkSource(source, cwd));
       } catch (err) {
         failed = true;
-        ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
+        ctx.err(errorLines(err, ctx.errTheme));
       }
     }
     if (sources.length === 0) return EXIT.failed;
@@ -213,7 +211,7 @@ ${COMMON_USAGE}
           ctx.out(message);
         } catch (err) {
           failed = true;
-          ctx.err(`${ctx.errTheme.error('Error:')} ${printable(errorMessage(err))}`);
+          ctx.err(errorLines(err, ctx.errTheme));
         }
       }
       if (added > 0 && ctx.io.stdout.isTTY) {

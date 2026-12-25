@@ -26,7 +26,7 @@ import { PART_SUFFIX } from './piece-writer';
 import { parseInfo, parseTorrentFile, TorrentMetadata } from './torrent';
 import { generatePeerId, isLoopbackIp, PeerAddress } from './tracker';
 import { RateLimiter } from './uploader';
-import { describeFileError, errorMessage } from './errors';
+import { asFailure, errorMessage, FailureError, torrentFileError } from './errors';
 import type { LiveDetail } from './summary';
 
 /** Download progress, plus what the client knows. */
@@ -210,7 +210,7 @@ export async function downloadFromTorrentFile(
       validateFilePaths(torrent.files);
     }
   } catch (err) {
-    throw new Error(`Could not load torrent file "${torrentPath}": ${describeFileError(err)}`);
+    throw torrentFileError(torrentPath, err);
   }
   return download({ ...torrent, peers: [], torrent }, options);
 }
@@ -434,7 +434,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
           const peers = found.filter(notSelf);
           emit({ type: 'peers', count: peers.length });
           if (peers.length === 0) {
-            trackerError = new Error('Tracker returned no peers');
+            trackerError = new FailureError('nobody-found', 'Tracker returned no peers');
           }
         },
         (err: Error) => {
@@ -456,7 +456,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     // still reach us if a tracker answered, since it now lists us.
     const canWait = dht !== undefined || (listener !== undefined && trackerAnswered);
     if (trackerError && !canWait && pool.size === 0 && !isComplete()) {
-      throw trackerError as Error;
+      throw asFailure(trackerError as Error, 'nobody-found');
     }
 
     if (!torrent || outputPath === undefined) {
@@ -475,7 +475,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
         ...(options.maxConnections !== undefined && { maxConnections: options.maxConnections }),
       }).catch((err: Error) => {
         throw trackerError && pool.size === 0 && !options.signal?.aborted
-          ? new Error(`${err.message}. ${trackerError.message}`)
+          ? new FailureError('nobody-found', `${err.message}. ${trackerError.message}`)
           : err;
       });
       torrent = parseMetadata(rawInfo);
@@ -553,7 +553,7 @@ async function download(source: DownloadSource, options: ClientOptions): Promise
     }).catch((err: Error) => {
       // Nobody ever gave us a peer: say what went wrong with the trackers instead.
       if (err instanceof PeersExhaustedError && trackerError && pool.size === 0 && newBytes() === 0) {
-        throw new Error(`No peers found${dht ? ' (the DHT found none either)' : ''}. ${trackerError.message}`);
+        throw new FailureError('nobody-found', `No peers found${dht ? ' (the DHT found none either)' : ''}. ${trackerError.message}`);
       }
       throw err;
     });
@@ -581,6 +581,6 @@ function parseMetadata(rawInfo: Buffer): TorrentMetadata {
     }
     return torrent;
   } catch (err) {
-    throw new Error(`Could not use the torrent's metadata: ${errorMessage(err)}`);
+    throw new FailureError('bad-torrent', `Could not use the torrent's metadata: ${errorMessage(err)}`);
   }
 }

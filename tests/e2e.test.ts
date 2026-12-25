@@ -281,7 +281,7 @@ describe('end-to-end', () => {
     const code = await runInProcess(['--no-dht', torrentPath], io);
 
     expect(code).toBe(1);
-    expect(io.err()).toMatch(/^Error: Could not load torrent file .*Unsafe file path "\.\.\/\.\.\/evil\.sh"/);
+    expect(io.err()).toMatch(/^Error: This torrent is damaged[^\n]*\n  Details: Could not load torrent file .*Unsafe file path "\.\.\/\.\.\/evil\.sh"/);
     expect(tracker.requests).toHaveLength(0);
     expect(await fs.readdir(dir)).toEqual(['evil.torrent']);
   });
@@ -449,7 +449,7 @@ describe('end-to-end', () => {
     const code = await runInProcess(['--no-dht', torrentPath], io);
 
     expect(code).toBe(1);
-    expect(io.err()).toMatch(/^Error: All trackers failed:[\s\S]*torrent not registered/);
+    expect(io.err()).toMatch(/^Error: Nobody is sharing this right now\.[^\n]*\n  Details: All trackers failed:[\s\S]*torrent not registered/);
     expect(await fs.readdir(dir)).toEqual(['test.torrent']);
   });
 
@@ -541,7 +541,7 @@ describe('end-to-end', () => {
       const io = captureIO();
       const code = await runInProcess(['--no-dht', '-p', '0', failing.torrentPath, good.torrentPath, '-o', dir], io);
       expect(code).toBe(1);
-      expect(io.err()).toMatch(/^\[failing\.bin\] Error: All trackers failed:[\s\S]*unregistered torrent/m);
+      expect(io.err()).toMatch(/^\[failing\.bin\] Error: Nobody is sharing this[^\n]*\n  Details: All trackers failed:[\s\S]*unregistered torrent/m);
       expect((await fs.readFile(path.join(dir, 'good.bin'))).equals(good.payload)).toBe(true);
     }, 20_000);
 
@@ -560,7 +560,7 @@ describe('end-to-end', () => {
     const io = captureIO();
     const code = await runInProcess(['--no-dht', '--no-keep', torrentPath, '-o', path.join(dir, 'out.bin'), '--peer-timeout', '1'], io);
     expect(code).toBe(1);
-    expect(io.err()).toMatch(/Error: All peers disconnected with \d of 4 pieces remaining \(no peer connected for 1 s\)/);
+    expect(io.err()).toMatch(/Error: Nobody is sharing this[^\n]*\n  Details: All peers disconnected with \d of 4 pieces remaining \(no peer connected for 1 s\)/);
     expect(await exists(path.join(dir, 'out.bin' + PART_SUFFIX))).toBe(false);
   });
 });

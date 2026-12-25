@@ -120,7 +120,7 @@ it('checks a finished torrent again with show --recheck, and says when its files
   await waitFor(async () => (await list())[0]?.missingFiles === true);
   const table = strip((await run(['list'], { tty: true })).out).split('\n');
   expect(table[1]).toMatch(/^1 +0\.0% +Files missing +49\.2 KB .* film\.mkv$/);
-  expect(table[2]).toMatch(/^ +Files missing — resume to download them again$/);
+  expect(table[2]).toMatch(/^ +The downloaded files are gone\.$/);
   expect(await fs.readdir(downloads)).toEqual([]);
 
   const refused = await run(['show', '--recheck', '1']);
@@ -197,7 +197,7 @@ it('removes a multi-file torrent, deleting only its own files', async () => {
 it('explains what is wrong with a command', async () => {
   expect((await run(['add'])).err).toMatch(/Say what to add/);
   const missing = await run(['add', 'nope.torrent']);
-  expect(missing).toMatchObject({ code: 1, err: 'Error: Could not load torrent file "nope.torrent": file not found\n' });
+  expect(missing).toMatchObject({ code: 1, err: 'Error: The .torrent file can\'t be opened. Check its name and folder.\n  Details: Could not load torrent file "nope.torrent": file not found\n' });
   expect((await run(['daemon', 'status'])).code).toBe(3); // a bad source doesn't start the daemon
   expect((await run(['pause'])).err).toMatch(/Say which torrents/);
   expect((await run(['show', '3'])).err).toMatch(/No torrent "3" in the library/);

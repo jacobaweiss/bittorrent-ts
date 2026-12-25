@@ -223,14 +223,14 @@ describe('the add dialog', () => {
     type(add, 'missing.torrent');
     add.handleKey('enter');
     await flush();
-    expect(frame(add).text.replace(/ *\|\n \| /g, ' ')).toMatch(/Could not load torrent file ".*missing\.torrent": .*(no such file|not found)/i); // wrapped
+    expect(frame(add).text.replace(/ *\|\n \| /g, ' ')).toContain("The .torrent file can't be opened. Check its name and folder.");
     expect(add.closed).toBe(false);
 
     add.handleKey('ctrl-u');
     type(add, 'junk.torrent');
     add.handleKey('enter');
     await flush();
-    expect(frame(add).text.replace(/ *\|\n \| /g, '')).toMatch(/Could not load torrent file ?".*junk\.torrent": Invalid bencode/);
+    expect(frame(add).text.replace(/ *\|\n \| /g, ' ')).toContain("This torrent is damaged, or of a kind this app can't use.");
 
     add.handleKey('ctrl-u');
     add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}`);

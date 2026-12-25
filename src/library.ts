@@ -2,7 +2,7 @@ import { rmSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { ensureStateHome, statePaths } from './paths';
-import { errorMessage } from './errors';
+import { errorMessage, FAILURE_CODES, FailureCode } from './errors';
 import type { RecordedFile } from './output-files';
 
 /** The library format this build writes. A newer one is refused, never overwritten. */
@@ -41,7 +41,8 @@ export interface LibraryEntry {
   /** Verified bytes on disk when last seen. */
   doneBytes: number;
   totals: LibraryTotals;
-  lastError?: { message: string; at: string };
+  /** `code` is missing when the kind isn't known, and from before Story 55. */
+  lastError?: { message: string; code?: FailureCode; at: string };
   options: { seed: boolean };
   /** Each file's size and modification time when it was completed: unchanged files aren't checked again. */
   completedFiles?: RecordedFile[];
@@ -236,7 +237,11 @@ export function parseEntry(raw: unknown): LibraryEntry | string {
     ...(size !== undefined && { size }),
     doneBytes,
     totals: { downloadedBytes: totals['downloadedBytes'], uploadedBytes: totals['uploadedBytes'], activeSeconds: totals['activeSeconds'] },
-    ...(lastError !== undefined && { lastError: { message: lastError['message'] as string, at: lastError['at'] as string } }),
+    ...(lastError !== undefined && { lastError: {
+        message: lastError['message'] as string,
+        ...(FAILURE_CODES.includes(lastError['code'] as FailureCode) && { code: lastError['code'] as FailureCode }),
+        at: lastError['at'] as string,
+      } }),
     options: { seed: options['seed'] },
     // Only a shortcut: if it's damaged, the files are checked again.
     ...(isRecordedFiles(completedFiles) && { completedFiles }),

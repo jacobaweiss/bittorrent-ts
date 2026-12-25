@@ -313,7 +313,7 @@ describe('main', () => {
   it('reports an unreadable torrent file and exits 1', async () => {
     const io = captureIO();
     await expect(main(['does-not-exist.torrent'], io)).resolves.toBe(1);
-    expect(io.err()).toBe('Error: Could not load torrent file "does-not-exist.torrent": file not found\n');
+    expect(io.err()).toBe('Error: The .torrent file can\'t be opened. Check its name and folder.\n  Details: Could not load torrent file "does-not-exist.torrent": file not found\n');
   });
 
   it('removes its signal handlers when done', async () => {

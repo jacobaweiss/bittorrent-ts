@@ -66,7 +66,7 @@ describe('renderDashboard', () => {
     failed.failed(new Error('All trackers failed'));
     const lines = renderDashboard({ sessions: [failed], settings: SETTINGS, width: 80, height: 20, theme: PLAIN_THEME });
     expect(lines[2]).toMatch(/^ ● x +Failed$/);
-    expect(lines[3]).toBe('   All trackers failed');
+    expect(lines[3]).toBe('   Something went wrong: All trackers failed');
   });
 
   it('never draws a line wider than the terminal, or more lines than it has', () => {

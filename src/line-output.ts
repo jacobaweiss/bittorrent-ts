@@ -5,6 +5,7 @@ import { formatBytes, formatDuration, formatProgressLine, formatSpeed } from './
 import { LogLevel } from './log';
 import { SpeedMeter, TorrentSession } from './session';
 import { printable, Theme } from './theme';
+import { errorLines } from './wording';
 
 export interface ProgressDisplayOptions {
   write: (text: string) => void;
@@ -233,7 +234,7 @@ export class LineOutput implements CliOutput {
       return;
     }
     stderr.write(
-      session.status === 'stopped' ? `${p}Download interrupted.\n` : `${p}${errTheme.error('Error:')} ${session.error}\n`,
+      session.status === 'stopped' ? `${p}Download interrupted.\n` : `${p}${errorLines(session.failedWith, errTheme, 'run the same command again')}\n`,
     );
     if (session.keptPath !== undefined) {
       stderr.write(`${p}The partial download is kept in ${printable(session.keptPath)}. Run the same command again to continue it.\n`);

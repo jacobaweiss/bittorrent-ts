@@ -254,6 +254,7 @@ export interface DownloadResult {
 
 /** Every peer is gone with pieces still missing. */
 export class PeersExhaustedError extends Error {
+  readonly failure = 'nobody-found';
   constructor(message: string) {
     super(message);
     this.name = 'PeersExhaustedError';
@@ -352,7 +353,7 @@ export async function downloadTorrent(
     writeChain = write.catch(() => undefined);
     return write.catch((err: unknown) => {
       if (!fatalError) {
-        fatalError = new Error(`Failed to write piece ${task.index}: ${errorMessage(err)}`);
+        fatalError = new Error(`Failed to write piece ${task.index}: ${errorMessage(err)}`, { cause: err });
         internal.abort();
       }
       throw fatalError;
