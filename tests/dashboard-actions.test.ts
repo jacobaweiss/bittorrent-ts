@@ -287,7 +287,7 @@ describe('the add dialog', () => {
     add.handleKey(`paste:${MAGNET_2K}`);
     const screen = Array.from({ length: 30 }, (_, i) => `${'日本語'.repeat(30)} line ${i}`);
     for (const [width, height] of [[200, 60], [80, 24], [40, 12], [20, 8], [5, 3]] as const) {
-      for (const theme of [PLAIN_THEME, createTheme(3)]) {
+      for (const theme of [PLAIN_THEME, createTheme(true)]) {
         const { lines, cursor } = overlay(screen, add, width, height, theme);
         expect(lines.length).toBeLessThanOrEqual(height);
         for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);

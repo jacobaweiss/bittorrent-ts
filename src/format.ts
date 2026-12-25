@@ -46,7 +46,7 @@ export function formatProgressLine(progress: ClientProgress, bytesPerSecond: num
   const fraction = progress.totalBytes === 0 ? 1 : progress.downloadedBytes / progress.totalBytes;
   const filled = filledCells(fraction, BAR_WIDTH);
   const bar =
-    theme.level === 0
+    !theme.color
       ? `[${'#'.repeat(filled)}${'.'.repeat(BAR_WIDTH - filled)}]`
       : theme.bar(fraction, BAR_WIDTH, fraction === 1 ? 'good' : 'download');
   const remaining = progress.totalBytes - progress.downloadedBytes;

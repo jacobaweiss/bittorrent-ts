@@ -246,7 +246,7 @@ describe('dashboard frames', () => {
   });
 
   it('dims the last frame while the daemon is away', () => {
-    const dash = app(new ListView(), createTheme(1));
+    const dash = app(new ListView(), createTheme(true));
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     dash.torrents([summary(1)]);
     dash.disconnected();
@@ -307,7 +307,7 @@ describe('dashboard frames', () => {
   });
 
   it('never draws a line wider than the terminal, or more lines than it has, whatever the names', () => {
-    const theme = createTheme(3);
+    const theme = createTheme(true);
     for (const count of [0, 1, 3, 8, 50]) {
       const dash = app(new ListView(), theme);
       dash.connected(INFO, 'bittorrent-ts 1.0.0');

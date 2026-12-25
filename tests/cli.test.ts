@@ -165,7 +165,7 @@ describe('formatting', () => {
 
   it('uses a colored bar on a terminal', () => {
     const progress = { completedPieces: 1, totalPieces: 4, downloadedBytes: 1024, totalBytes: 4096, activePeers: 3, uploadedBytes: 0 };
-    const line = formatProgressLine(progress, 1024, createTheme(1));
+    const line = formatProgressLine(progress, 1024, createTheme(true));
     expect(line).toContain(`\x1b[36m${'━'.repeat(5)}\x1b[39m\x1b[2m${'─'.repeat(15)}`);
     expect(line.replace(/\x1b\[\d+m/g, '')).toContain(' 25.0%  1.0 KiB / 4.0 KiB  1.0 KiB/s  ETA 0:03  3 peers');
   });
@@ -288,7 +288,7 @@ describe('main', () => {
 
   it('colors the output only on a terminal, and not with --no-color', async () => {
     const help = async (args: string[], isTTY: boolean) => {
-      const io = { ...captureIO(isTTY), colorLevel: 1 as const, env: { TERM: 'xterm-256color' } };
+      const io = { ...captureIO(isTTY), forceColor: true, env: { TERM: 'xterm-256color' } };
       await main(args, io);
       return io.out();
     };
@@ -298,7 +298,7 @@ describe('main', () => {
     expect(colored.replace(/\x1b\[\d+m/g, '')).toBe(USAGE);
     expect(await help(['--help', '--no-color'], true)).toBe(USAGE);
     expect(await help(['--help'], false)).toBe(USAGE);
-    const dumb = { ...captureIO(true), colorLevel: 1 as const, env: { TERM: 'dumb' } };
+    const dumb = { ...captureIO(true), forceColor: true, env: { TERM: 'dumb' } };
     await main(['--help'], dumb);
     expect(dumb.out()).toBe(USAGE); // TERM=dumb wins even over a forced level
   });

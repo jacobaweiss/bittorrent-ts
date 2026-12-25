@@ -1,6 +1,6 @@
 import { ParseArgsOptionsConfig } from 'util';
 import type { KeyInput } from './dashboard';
-import { ColorLevel, Theme } from './theme';
+import { Theme } from './theme';
 
 /** Exit codes of the subcommands. */
 export const EXIT = { ok: 0, failed: 1, usage: 2, notRunning: 3 } as const;
@@ -38,7 +38,7 @@ export interface CommandIO {
   stderr: NodeJS.WritableStream & { isTTY?: boolean };
   /** For confirmations. */
   stdin?: KeyInput;
-  colorLevel?: ColorLevel;
+  forceColor?: boolean;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }

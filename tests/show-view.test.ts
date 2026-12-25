@@ -170,7 +170,7 @@ describe('the show view', () => {
     expect(narrow).toContain(' Size        100.0 MiB');
     expect(narrow).toContain(' Pieces      400 of 256.0 KiB');
     // With color, the blocks.
-    const colored = view(detail(), 0, history).render(area(80, 40, createTheme(1))).map(stripColor);
+    const colored = view(detail(), 0, history).render(area(80, 40, createTheme(true))).map(stripColor);
     expect(colored.find((l) => l.startsWith(' ↓ last 2 min'))).toMatch(/^ ↓ last 2 min▂+▃+.*█+ {2}peak/);
     expect(view(detail()).render(area(80, 40))).toContain(' Speeds      shown from the next second');
   });
@@ -262,7 +262,7 @@ describe('the show view', () => {
 
     const big = detail({ pieceCount: count, pieces: { done: 1501, missing: count - 1501, inProgress: [5000], bitfield: bits.toString('hex') } });
     for (const [width, height] of [[79, 24], [39, 12], [200, 60]] as const) {
-      const lines = piecesTab(big, area(width, height - 6, createTheme(1)));
+      const lines = piecesTab(big, area(width, height - 6, createTheme(true)));
       expect(lines.count + lines.foot.length).toBeLessThanOrEqual(height - 6);
       for (let i = 0; i < lines.count; i += 1) expect(visibleWidth(lines.row(i, false))).toBeLessThanOrEqual(width);
     }
@@ -312,7 +312,7 @@ describe('the show view', () => {
   it('scrolls 500 peers smoothly: a redraw takes under 16 ms', () => {
     const many = detail({ peerList: Array.from({ length: 500 }, (_, i) => peer(i + 1, { client: `Client ${i}`, downloadSpeed: (i * 7919) % 100_000 })) });
     const v = view(many, 2);
-    const theme = createTheme(3);
+    const theme = createTheme(true);
     v.render(area(160, 50, theme));
     const runs = 60;
     const started = process.hrtime.bigint();
@@ -360,13 +360,13 @@ function hostileDetail(i: number, theme: Theme): TorrentDetail {
     peerList: HOSTILE.map((client, n) => peer(n, { client, ip: n % 2 ? 'fe80::1:2:3:4:5:6:7' : '1.2.3.4' })),
     trackerList: HOSTILE.map((url, n) => ({ url: `http://${url}`, tier: n, status: 'error', error: `\x1b[2J${url}` })),
     dht: { status: 'error', nodes: 0, peers: 0, error: '\x1b[31m' + 'x'.repeat(300) },
-    ...(theme.level === 0 && { pieceCount: 100_000, pieces: { done: 1, missing: 99_999, inProgress: [1, 2, 3], bitfield: 'ff'.repeat(12_500) } }),
+    ...(!theme.color && { pieceCount: 100_000, pieces: { done: 1, missing: 99_999, inProgress: [1, 2, 3], bitfield: 'ff'.repeat(12_500) } }),
   });
 }
 
 describe('show view frames', () => {
   it('never draws a line wider than the terminal, or more lines than it has, whatever the names', () => {
-    for (const theme of [PLAIN_THEME, createTheme(3)]) {
+    for (const theme of [PLAIN_THEME, createTheme(true)]) {
       for (let i = 0; i < HOSTILE.length; i += 1) {
         const d = hostileDetail(i, theme);
         const v = view(d);

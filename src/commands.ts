@@ -222,7 +222,7 @@ export function colorHelp(text: string, theme: Theme): string {
 /** Runs a subcommand and resolves with its exit code. */
 export async function runCommand(command: Command, argv: string[], io: CommandIO): Promise<number> {
   const color = !argv.includes('--no-color');
-  const choice = { color, ...(io.env !== undefined && { env: io.env }), ...(io.colorLevel !== undefined && { colorLevel: io.colorLevel }) };
+  const choice = { color, ...(io.env !== undefined && { env: io.env }), ...(io.forceColor !== undefined && { forceColor: io.forceColor }) };
   const theme = themeFor(io.stdout, choice);
   const errTheme = themeFor(io.stderr, choice);
   const out = (line = ''): void => void io.stdout.write(`${line}\n`);

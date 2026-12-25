@@ -9,7 +9,7 @@ import { isMagnetLink, parseMagnetLink } from './magnet';
 import { Dashboard, KeyInput } from './dashboard';
 import { CliOutput, LineOutput } from './line-output';
 import { TorrentSession } from './session';
-import { ColorLevel, printable, Theme, themeFor as themeForStream } from './theme';
+import { ColorStream, printable, Theme, themeFor as themeForStream } from './theme';
 import { colorHelp, commandList, COMMANDS, EXIT, findCommand, runCommand, suggestCommand } from './commands';
 import { CommandUsageError, parsePeerTimeout, parsePort, parseUploadLimit } from './command-types';
 import { homeCommand } from './library-commands';
@@ -216,8 +216,8 @@ export interface CliIO {
   stderr: NodeJS.WritableStream & { isTTY?: boolean };
   /** Keys for the dashboard, if this is a terminal. */
   stdin?: KeyInput;
-  /** Default: whatever the terminal supports. */
-  colorLevel?: ColorLevel;
+  /** Color wherever it's allowed, whatever the terminal supports (tests). */
+  forceColor?: boolean;
   /** For `TERM` and `NO_COLOR`. Default: `process.env`. */
   env?: NodeJS.ProcessEnv;
 }
@@ -225,8 +225,8 @@ export interface CliIO {
 const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
 
 /** The theme for one of `io`'s streams. */
-function themeFor(io: CliIO, stream: { isTTY?: boolean }, color: boolean): Theme {
-  return themeForStream(stream, { color, ...(io.env !== undefined && { env: io.env }), ...(io.colorLevel !== undefined && { colorLevel: io.colorLevel }) });
+function themeFor(io: CliIO, stream: ColorStream, color: boolean): Theme {
+  return themeForStream(stream, { color, ...(io.env !== undefined && { env: io.env }), ...(io.forceColor !== undefined && { forceColor: io.forceColor }) });
 }
 
 /** `--help` with its headings and options highlighted. */

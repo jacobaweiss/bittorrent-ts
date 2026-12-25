@@ -71,7 +71,7 @@ describe('renderDashboard', () => {
 
   it('never draws a line wider than the terminal, or more lines than it has', () => {
     const names = ['日本語のとても長いファイル名'.repeat(5), 'x', 'e\u0301'.repeat(90), '🎬'.repeat(50), 'a'.repeat(300)];
-    const theme = createTheme(3);
+    const theme = createTheme(true);
     for (let count = 1; count <= 8; count += 1) {
       const sessions = Array.from({ length: count }, (_, i) => session(names[i % names.length] as string, 300, 2500));
       for (const width of [20, 37, 60, 80, 133]) {

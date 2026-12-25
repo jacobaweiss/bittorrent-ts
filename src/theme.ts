@@ -1,9 +1,8 @@
-import chalk = require('chalk');
+import { styleText } from 'util';
 
-/** Every color the CLI uses. With `level` 0, all of them leave text as it is. */
+/** Every color the CLI uses. Without `color`, all of them leave text as it is. */
 export interface Theme {
-  /** 0: no color. 1-3: 16, 256, or 16 million colors. */
-  readonly level: ColorLevel;
+  readonly color: boolean;
   heading(text: string): string;
   label(text: string): string;
   name(text: string): string;
@@ -19,24 +18,26 @@ export interface Theme {
   bar(fraction: number, width: number, kind: 'download' | 'upload' | 'good'): string;
 }
 
-export type ColorLevel = 0 | 1 | 2 | 3;
+type Style = 'cyan' | 'magenta' | 'green' | 'yellow' | 'red' | 'bold' | 'dim' | 'inverse';
 
-export function createTheme(level: ColorLevel): Theme {
-  const c = new chalk.Instance({ level });
-  const colors = { download: c.cyan, upload: c.magenta, good: c.green };
+export function createTheme(color: boolean): Theme {
+  // Only basic styles, which take the colors the user's terminal is set to. `themeFor` has already looked at the stream.
+  const style = (name: Style) => (text: string): string => (color && text !== '' ? styleText(name, text, { validateStream: false }) : text);
+  const colors = { download: style('cyan'), upload: style('magenta'), good: style('green') };
+  const dim = style('dim');
   return {
-    level,
-    heading: c.bold,
-    label: c.dim,
-    name: c.bold,
+    color,
+    heading: style('bold'),
+    label: dim,
+    name: style('bold'),
     ...colors,
-    warning: c.yellow,
-    error: c.red,
-    dim: c.dim,
-    selected: c.inverse,
+    warning: style('yellow'),
+    error: style('red'),
+    dim,
+    selected: style('inverse'),
     bar(fraction, width, kind) {
       const filled = filledCells(fraction, width);
-      return colors[kind]('━'.repeat(filled)) + c.dim('─'.repeat(width - filled));
+      return colors[kind]('━'.repeat(filled)) + dim('─'.repeat(width - filled));
     },
   };
 }
@@ -46,37 +47,30 @@ export function filledCells(fraction: number, width: number): number {
   return fraction >= 1 ? width : Math.min(Math.max(0, width - 1), Math.round(Math.max(0, fraction) * width));
 }
 
-export const PLAIN_THEME = createTheme(0);
+export const PLAIN_THEME = createTheme(false);
 
-export interface ColorChoice {
-  isTTY: boolean;
-  /** `--no-color`. */
-  disabled: boolean;
-  env?: NodeJS.ProcessEnv;
-}
-
-/** Color only on a terminal, and only if the user hasn't turned it off (https://no-color.org). */
-export function chooseColorLevel(choice: ColorChoice): ColorLevel {
-  return colorAllowed(choice) ? chalk.level : 0;
-}
-
-/** A terminal, no `--no-color`, no `NO_COLOR`, and not `TERM=dumb`. */
-function colorAllowed({ isTTY, disabled, env = process.env }: ColorChoice): boolean {
-  return isTTY && !disabled && !env['NO_COLOR'] && env['TERM'] !== 'dumb';
+/** An output stream, as far as colors go. A real terminal has `hasColors`. */
+export interface ColorStream {
+  isTTY?: boolean;
+  hasColors?(env?: object): boolean;
 }
 
 export interface ThemeChoice {
   /** `false` for `--no-color`. */
   color: boolean;
   env?: NodeJS.ProcessEnv;
-  /** Forces a level where color is allowed (tests). Default: what the terminal supports. */
-  colorLevel?: ColorLevel;
+  /** Uses color wherever it's allowed, whatever the stream says it can show (tests). */
+  forceColor?: boolean;
 }
 
-/** The theme for one output stream: color only where `chooseColorLevel` allows it. */
-export function themeFor(stream: { isTTY?: boolean }, { color, env = process.env, colorLevel }: ThemeChoice): Theme {
-  const allowed = colorAllowed({ isTTY: stream.isTTY === true, disabled: !color, env });
-  return createTheme(allowed ? (colorLevel ?? chalk.level) : 0);
+/**
+ * The theme for one output stream: color only on a terminal that has it (or
+ * with `FORCE_COLOR`, which `hasColors` knows), and only if the user hasn't
+ * turned it off (https://no-color.org).
+ */
+export function themeFor(stream: ColorStream, { color, env = process.env, forceColor = false }: ThemeChoice): Theme {
+  const allowed = stream.isTTY === true && color && !env['NO_COLOR'] && env['TERM'] !== 'dumb';
+  return createTheme(allowed && (forceColor || stream.hasColors?.(env) === true));
 }
 
 /** Removes control characters. Names from torrents and peers must not be able to send terminal escapes. */

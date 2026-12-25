@@ -56,7 +56,7 @@ describe('renderList', () => {
   it('never draws wider than the terminal, whatever the names', () => {
     const hostile = summary({ name: '\x1b[31mred\x1b[0m 名前がとても長いトレント '.repeat(5) });
     for (const width of [40, 60, 80, 200]) {
-      for (const theme of [PLAIN_THEME, createTheme(1)]) {
+      for (const theme of [PLAIN_THEME, createTheme(true)]) {
         for (const line of renderList([hostile, summary({ number: 10 })], { theme, width, now: NOW })) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width);
           expect(line).not.toContain('\x1b[31mred');

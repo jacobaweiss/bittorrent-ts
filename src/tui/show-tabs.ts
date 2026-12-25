@@ -15,7 +15,7 @@ import { sparkline, SpeedSamples } from './sparkline';
 
 /** Without color the terminal may well be without Unicode too, as in `formatProgressLine`. */
 export function plainGlyphs(theme: Theme): boolean {
-  return theme.level === 0;
+  return !theme.color;
 }
 
 /**

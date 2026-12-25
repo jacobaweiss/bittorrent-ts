@@ -238,7 +238,7 @@ export function renderShow(t: TorrentDetail, { theme, width, now = Date.now(), h
   const progress =
     f === undefined
       ? theme.dim('not known until the metadata arrives')
-      : `${theme.level === 0 ? '' : `${theme.bar(f, barWidth, f >= 1 ? 'good' : 'download')} `}${theme.heading(percent(t))}` +
+      : `${!theme.color ? '' : `${theme.bar(f, barWidth, f >= 1 ? 'good' : 'download')} `}${theme.heading(percent(t))}` +
         `  ${formatBytes(t.doneBytes)} of ${formatBytes(t.size ?? 0)}`;
   const lines = [theme.heading(displayName(t)), row('Status', status.join(theme.dim(' · '))), row('Progress', progress)];
   if (t.state === 'failed' && t.error !== undefined) lines.push(row('Error', theme.error(printable(t.error))));

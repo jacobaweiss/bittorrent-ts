@@ -5,7 +5,7 @@ A BitTorrent client for the terminal, written in TypeScript for Node.js. It down
 <img width="1188" height="985" alt="torrent-details" src="https://github.com/user-attachments/assets/44c226b1-4161-40f3-b658-c260583745d5" />
 
 
-Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange, and incoming connections. The only runtime dependency is [Chalk](https://github.com/chalk/chalk), for colors.
+Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange, and incoming connections. It has no runtime dependencies.
 
 - [Install](#install)
 - [Usage](#usage)
@@ -266,7 +266,7 @@ Each connected peer has a `PeerSession`: a single loop that takes pieces from th
 
 ### Protocols implemented from scratch
 
-Bencoding, the peer protocol, trackers, the DHT, and port mapping (PCP, NAT-PMP, UPnP) are all in `src/`, built on Node's standard library. That means more code to maintain, in exchange for a nearly dependency-free client whose limits and error handling are its own.
+Bencoding, the peer protocol, trackers, the DHT, and port mapping (PCP, NAT-PMP, UPnP) are all in `src/`, built on Node's standard library. That means more code to maintain, in exchange for a dependency-free client whose limits and error handling are its own.
 
 ## Development
 
