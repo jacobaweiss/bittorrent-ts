@@ -2,12 +2,15 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { displayPath } from '../list-view';
-import { isMagnetLink } from '../magnet';
-import { truncate } from '../text-width';
+import { formatSize } from '../format';
+import { isMagnetLink, parseMagnetLink } from '../magnet';
+import { truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
+import { parseTorrentFile } from '../torrent';
 import { checkSource } from '../torrent-actions';
 import { Dialog, DialogBody, focusMark, wrapText } from './dialog';
 import { Key } from './keys';
+import { truncatePath } from './show-tabs';
 import { completePath, expandHome, TextInput } from './text-input';
 import { errorWords } from '../wording';
 
@@ -30,15 +33,22 @@ export interface AddDialogOptions {
 const SOURCE = 0;
 const SAVE_IN = 1;
 const SEED = 2;
+const ADD = 3;
+const CANCEL = 4;
+
+/** Torrent files are far smaller; anything larger isn't read just to show its name. */
+const MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
 
 /** The torrent files Tab offers, besides directories. */
 const isTorrentFile = (name: string): boolean => name.toLowerCase().endsWith('.torrent');
 
 /**
- * `a` in the dashboard: a `.torrent` path or a magnet link, where to save it,
- * and whether to seed when done. Enter adds it; a mistake (no such file, not
- * a torrent, already in the library) shows here, and the dialog stays open
- * to fix it. Checks and messages are `add`'s (`checkSource`, `addTorrent`).
+ * `a` in the dashboard: a `.torrent` path or a magnet link, and below it what
+ * it holds as soon as that can be read. Where to save it is shown as text, to
+ * change with Enter or by typing. Enter in the first field adds it, as the
+ * Add button does; a mistake (no such file, not a torrent, already in the
+ * library) shows here, and the dialog stays open to fix it. Checks and
+ * messages are `add`'s (`checkSource`, `addTorrent`).
  */
 export class AddDialog implements Dialog {
   closed = false;
@@ -46,21 +56,30 @@ export class AddDialog implements Dialog {
   private readonly saveIn = new TextInput();
   private seed = false;
   private focus = SOURCE;
+  /** Whether the save folder is a text field now, rather than text. */
+  private editing = false;
+  /** The name and size of what the first field names, once read; `looks` tells a late answer from the last one. */
+  private found: { name: string; about: string } | undefined;
+  private looks = 0;
   /** An error, or the names Tab found, under the fields. */
   private note: { text: string; error: boolean } | undefined;
   private busy = false;
   /** The default save folder, once known. */
   private readonly defaultDir: Promise<string | undefined>;
+  private defaultText = '';
 
   constructor(private readonly options: AddDialogOptions) {
     this.source = new TextInput(options.source);
     // Open at once, so that no key typed meanwhile goes to the list behind, and fill it in.
     this.defaultDir = Promise.resolve(options.outputDir).catch(() => undefined);
     void this.defaultDir.then((dir) => {
-      if (dir === undefined || this.saveIn.value !== '') return;
-      this.saveIn.value = displayPath(dir, this.homedir);
+      if (dir === undefined) return;
+      this.defaultText = displayPath(dir, this.homedir);
+      if (this.editing || this.saveIn.value !== '') return;
+      this.saveIn.value = this.defaultText;
       options.update();
     });
+    this.look();
   }
 
   private get homedir(): string {
@@ -73,43 +92,113 @@ export class AddDialog implements Dialog {
       return;
     }
     if (this.busy) return;
-    const field = this.focus === SOURCE ? this.source : this.focus === SAVE_IN ? this.saveIn : undefined;
     switch (key) {
       case 'enter':
-        void this.submit();
+        this.press();
         return;
       case 'up':
       case 'shift-tab':
-        this.focus = Math.max(SOURCE, this.focus - 1);
+        // Up from either button leaves them; Shift+Tab goes through them.
+        this.moveTo(key === 'up' && this.focus === CANCEL ? SEED : this.focus - 1);
         return;
       case 'down':
-        this.focus = Math.min(SEED, this.focus + 1);
+        this.moveTo(this.focus + 1);
         return;
       case 'tab':
-        if (field) void this.complete(field);
-        else this.focus = SOURCE;
+        void this.completeOrMove();
         return;
       default:
         break;
     }
-    if (field) {
-      if (field.handleKey(key)) this.note = undefined;
-    } else if (key === ' ' || key === 'x') {
-      this.seed = !this.seed;
+    if (this.focus === SOURCE) {
+      const before = this.source.value;
+      if (this.source.handleKey(key)) this.note = undefined;
+      if (this.source.value !== before) this.look();
+    } else if (this.focus === SAVE_IN) {
+      // Typing changes it at once; a space alone is more likely meant as a button press.
+      if (!this.editing && key === ' ') this.editing = true;
+      else if (this.saveIn.handleKey(key)) {
+        this.editing = true;
+        this.note = undefined;
+      }
+    } else if (this.focus === SEED) {
+      if (key === ' ' || key === 'x') this.seed = !this.seed;
+    } else if (key === 'left' || key === 'right') {
+      this.moveTo(key === 'left' ? ADD : CANCEL);
+    } else if (key === ' ') {
+      this.press();
     }
   }
 
-  private async complete(field: TextInput): Promise<void> {
-    const value = field.value;
-    if (field === this.source && isMagnetLink(value.trim())) return;
+  /** Enter, on whatever has the focus. */
+  private press(): void {
+    if (this.focus === SEED) this.seed = !this.seed;
+    else if (this.focus === CANCEL) this.closed = true;
+    else if (this.focus !== SAVE_IN) void this.submit();
+    else if (this.editing) this.moveTo(ADD);
+    else this.editing = true;
+  }
+
+  private moveTo(focus: number): void {
+    this.focus = Math.min(CANCEL, Math.max(SOURCE, focus));
+    this.editing = false;
+    if (this.saveIn.value.trim() === '') this.saveIn.value = this.defaultText;
+  }
+
+  /** Tab: completes a path being typed, and otherwise goes to the next field or button, and from the last to the first. */
+  private async completeOrMove(): Promise<void> {
+    const { focus } = this;
+    const next = (): void => this.moveTo((focus + 1) % (CANCEL + 1));
+    const field = focus === SOURCE ? this.source : focus === SAVE_IN && this.editing ? this.saveIn : undefined;
+    const value = field?.value ?? '';
+    if (!field || value.trim() === '' || (focus === SOURCE && isMagnetLink(value.trim()))) {
+      next();
+      return;
+    }
     const { cwd } = this.options;
-    const result = await completePath(value, { cwd, homedir: this.homedir, ...(field === this.source && { files: isTorrentFile }) });
-    if (field.value !== value) return; // typed on meanwhile
-    field.value = result.value;
-    if (result.matches.length > 0) this.note = { text: result.matches.map(printable).join('  '), error: false };
-    else if (result.value === value) this.note = { text: 'Nothing to complete here.', error: false };
-    else this.note = undefined;
+    const result = await completePath(value, { cwd, homedir: this.homedir, ...(focus === SOURCE && { files: isTorrentFile }) });
+    if (field.value !== value || this.focus !== focus || this.busy) return; // typed on meanwhile
+    this.note = result.matches.length > 0 ? { text: result.matches.map(printable).join('  '), error: false } : undefined;
+    if (result.value !== value) {
+      field.value = result.value;
+      if (focus === SOURCE) this.look();
+    } else if (result.matches.length === 0) {
+      next();
+    }
     this.options.update();
+  }
+
+  /** Reads what the first field names, to show it. Says nothing of mistakes: it may be half typed. */
+  private look(): void {
+    const look = (this.looks += 1);
+    this.found = undefined;
+    const typed = this.source.value.trim();
+    if (typed === '') return;
+    if (isMagnetLink(typed)) {
+      try {
+        this.found = { name: parseMagnetLink(typed).displayName ?? 'Magnet link', about: 'its size shows once it starts' };
+      } catch {
+        // Adding it says what's wrong.
+      }
+      return;
+    }
+    void this.describe(typed).then(
+      (found) => {
+        if (this.looks !== look) return;
+        this.found = found;
+        this.options.update();
+      },
+      () => undefined,
+    );
+  }
+
+  private async describe(typed: string): Promise<{ name: string; about: string } | undefined> {
+    const { cwd } = this.options;
+    const file = path.resolve(cwd, await droppedPath(typed, cwd, this.homedir));
+    const stat = await fs.stat(file);
+    if (!stat.isFile() || stat.size > MAX_PREVIEW_BYTES) return undefined;
+    const { name, length, files } = await parseTorrentFile(file);
+    return { name, about: `${formatSize(length)}${files.length > 1 ? ` in ${files.length} files` : ''}` };
   }
 
   private async submit(): Promise<void> {
@@ -124,6 +213,7 @@ export class AddDialog implements Dialog {
     const where = this.saveIn.value.trim() === '' ? ((await this.defaultDir) ?? '') : expandHome(this.saveIn.value.trim(), this.homedir);
     if (where === '') {
       this.focus = SAVE_IN;
+      this.editing = true;
       this.note = { text: 'Say where to save it.', error: true };
       return;
     }
@@ -151,23 +241,46 @@ export class AddDialog implements Dialog {
   render(width: number, _height: number, theme: Theme): DialogBody {
     const lines: string[] = [];
     let cursor: { row: number; col: number } | undefined;
-    const field = (label: string, input: TextInput, focus: number, placeholder: string): void => {
-      lines.push(theme.label(label));
-      const { text, cursor: at } = input.render(Math.max(1, width - 2));
-      const shown = input.value === '' && placeholder !== '' ? ` ${theme.dim(truncate(placeholder, Math.max(0, width - 3)))}` : text;
-      if (this.focus === focus && !this.busy) cursor = { row: lines.length, col: 2 + at };
-      lines.push(focusMark(this.focus === focus, theme) + shown);
-      lines.push('');
+    /** A text field after `before`, with the cursor when it's `active`. */
+    const input = (field: TextInput, before: string, active: boolean): void => {
+      const at = visibleWidth(before);
+      const { text, cursor: col } = field.render(Math.max(1, width - at));
+      if (active && !this.busy) cursor = { row: lines.length, col: at + col };
+      lines.push(before + text);
     };
-    field('Torrent file or magnet link', this.source, SOURCE, 'Paste a magnet link, or type a path (Tab completes it)');
-    field('Save in', this.saveIn, SAVE_IN, '');
-    lines.push(`${focusMark(this.focus === SEED, theme)}[${this.seed ? 'x' : ' '}] Keep sharing with others after it finishes`);
+    const mark = (focus: number): string => focusMark(this.focus === focus, theme);
+    lines.push(theme.label('Torrent file or magnet link'));
+    if (this.source.value === '') {
+      if (this.focus === SOURCE && !this.busy) cursor = { row: lines.length, col: 3 };
+      lines.push(`${mark(SOURCE)} ${theme.dim('Paste a magnet link, or type a path (Tab completes it)')}`);
+    } else {
+      input(this.source, mark(SOURCE), this.focus === SOURCE);
+    }
+    const { found } = this;
+    if (found) {
+      const about = ` · ${found.about}`;
+      lines.push(`   ${theme.good(theme.symbols.finished)} ${truncate(printable(found.name), Math.max(8, width - 5 - visibleWidth(about)))}${theme.dim(about)}`);
+    } else {
+      lines.push('');
+    }
+    lines.push('');
+    const saveIn = `${mark(SAVE_IN)}${theme.label('Save in')} `;
+    if (this.editing) {
+      input(this.saveIn, saveIn, true);
+    } else {
+      const change = this.focus === SAVE_IN ? '  enter: change' : '';
+      lines.push(`${saveIn} ${truncatePath(printable(this.saveIn.value), Math.max(1, width - 11 - change.length))}${theme.dim(change)}`);
+    }
+    lines.push(`${mark(SEED)}[${this.seed ? 'x' : ' '}] Keep sharing with others after it finishes`);
+    lines.push('');
+    lines.push(`${mark(ADD)}[ Add ]   ${mark(CANCEL)}[ Cancel ]`);
     lines.push('');
     const note = this.note;
     if (note === undefined) lines.push('');
     else lines.push(...wrapText(note.text, width).map((line) => (note.error ? theme.error(line) : theme.dim(line))));
     lines.push('');
-    const keys = this.focus === SEED ? 'enter add · space on/off · ↑↓ move · esc cancel' : 'enter add · tab complete · ↑↓ move · esc cancel';
+    const does = [`enter add · tab ${this.source.value === '' || isMagnetLink(this.source.value.trim()) ? 'next' : 'complete'}`, this.editing ? 'enter done · tab complete' : 'enter change', 'enter on/off', 'enter add · ←→ choose', 'enter cancel · ←→ choose'][this.focus];
+    const keys = `${does} · ↑↓ move · esc cancel`;
     lines.push(theme.dim(keys));
     return { title: 'Add a torrent', lines: lines.map((line) => truncate(line, width)), ...(cursor && { cursor }) };
   }

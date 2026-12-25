@@ -185,7 +185,8 @@ describe('ListView', () => {
     keys(list, '3');
     expect(list.render(area).slice(1).join('\n')).toContain('No torrents are finished with "u" in the name.');
     expect(list.handleKey('escape')).toBeUndefined(); // clears the search first
-    expect(list.handleKey('escape')).toEqual({ type: 'quit' });
+    expect(list.handleKey('escape')).toBeUndefined(); // and never leaves
+    expect(list.handleKey('q')).toEqual({ type: 'quit' });
     keys(list, '/', 'z', 'z', 'enter');
     expect(list.handleKey('enter')).toBeUndefined(); // nothing to open
     keys(list, 'escape');
@@ -199,11 +200,25 @@ describe('ListView', () => {
     const area = { width: 80, height: 11, theme: PLAIN_THEME, now: NOW };
     list.render(area);
     keys(list, 'pagedown');
-    expect(list.selected()?.number).toBe(10); // 10 rows shown, so 9 down
+    expect(list.selected()?.number).toBe(9); // 9 rows shown, so 8 down
     keys(list, 'G');
     const lines = list.render(area);
-    expect(lines[0]).toMatch(/31–40 of 40 $/);
-    expect(lines.at(-1)).toMatch(/^ ❯ ↓ torrent-40\.iso/);
+    expect(lines[0]).toMatch(/32–40 of 40 $/);
+    expect(lines.at(-2)).toMatch(/^ ❯ ↓ torrent-40\.iso/);
+    // One further: the line to add another.
+    keys(list, 'j', 'j');
+    expect(list.selected()).toBeUndefined();
+    expect(list.render(area).at(-1)).toBe(' ❯ + Add another torrent');
+    expect(list.render(area).at(-2)).toMatch(/^ {3}↓ torrent-40\.iso/);
+    expect(list.handleKey('enter')).toEqual({ type: 'add' });
+    keys(list, 'k');
+    expect(list.selected()?.number).toBe(40);
+    // While searching too, where only the arrows move.
+    keys(list, '/', 't', 'end', 'down');
+    expect(list.selected()).toBeUndefined();
+    keys(list, 'up');
+    expect(list.selected()?.number).toBe(40);
+    keys(list, 'escape');
     keys(list, 'g');
     expect(list.render(area)[1]).toMatch(/^ ❯ ↓ torrent-1\.iso/);
   });
@@ -270,7 +285,7 @@ describe('dashboard frames', () => {
     dash.torrents([summary(1)]);
     dash.handleKey('?');
     let lines = dash.render(80, 30, NOW);
-    expect(lines.join('\n')).toMatch(/q {2}Esc {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Download it sooner or later than the others[\s\S]*Port 6881 · DHT on/);
+    expect(lines.join('\n')).toMatch(/q {2}Ctrl\+C[\s\S]*Act on the selected torrent[\s\S]*\+ {2}- +Download it sooner or later than the others[\s\S]*Port 6881 · DHT on/);
     expect(lines.at(-1)).toBe(' Press any key to go back');
     dash.handleKey('j');
     expect(dash.render(80, 30, NOW).join('\n')).not.toContain('Ctrl+C');
@@ -279,7 +294,7 @@ describe('dashboard frames', () => {
     dash.handleKey('?');
     lines = dash.render(80, 16, NOW);
     expect(lines).toHaveLength(16);
-    expect(lines.join('\n')).toContain('q  Esc  Ctrl+C');
+    expect(lines.join('\n')).toContain('q  Ctrl+C');
     expect(lines[13]).toMatch(/^ {3}↓ \d+ more$/);
     expect(lines.at(-1)).toBe(' ↑↓ scroll · any other key to go back');
     dash.handleKey('pagedown');
@@ -308,7 +323,7 @@ describe('dashboard frames', () => {
       const dash = app();
       dash.torrents([almost]);
       dash.handleKey(key);
-      expect(dash.render(79, 24, NOW).slice(5, 20).filter((l) => l.includes('|')).join('\n')).not.toMatch(/[^: ] ?…\s*\|/); // "Delete its files too: …" waits for the size
+      expect(dash.render(79, 24, NOW).slice(5, 20).filter((l) => l.includes('│')).join('\n')).not.toMatch(/[^: ] ?…\s*│/); // "Delete the files too (…)" waits for the size
       dash.handleKey('escape');
     }
   });

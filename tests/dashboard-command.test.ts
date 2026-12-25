@@ -192,7 +192,7 @@ it('opens within 500 ms with 50 torrents', async () => {
   const exit = openIn(term, ['dashboard', '--no-color']);
   await until(term, /\[All 50\]/);
   expect(Date.now() - started).toBeLessThan(500);
-  expect(term.screen().filter((line) => /t\d+\.bin/.test(line))).toHaveLength(35); // one line each, as many as fit
+  expect(term.screen().filter((line) => /t\d+\.bin/.test(line))).toHaveLength(34); // one line each, as many as fit above the line to add one
   term.type('q');
   expect(await exit).toBe(0);
 }, 30_000);
@@ -373,7 +373,7 @@ describe('acting on torrents (Story 43)', () => {
     await until(term, /Add a torrent/);
     term.type(paste(magnetOf(stuck, 'stuck.bin')));
     term.type('\x1b[B\x15' + out); // the save folder: Ctrl+U, then another one
-    term.type('\r');
+    term.type('\r\r'); // done, and Add
     await until(term, /^ Added #1 stuck\.bin, saving into /);
     expect(term.screen().join('\n')).not.toContain('Add a torrent');
     await until(term, /stuck\.bin[^\n]*\n {5}Getting details/);
@@ -381,7 +381,7 @@ describe('acting on torrents (Story 43)', () => {
     term.type('a');
     await until(term, /Add a torrent/);
     term.type(paste(magnetOf(good, 'good.bin')));
-    term.type('\x1b[B\x15' + out + '\r');
+    term.type('\x1b[B\x15' + out + '\r\r');
     await until(term, /Added #2 good\.bin/);
     await until(term, /good\.bin[^\n]*\n {5}Finished/);
     expect(await fs.readFile(path.join(out, 'good.bin'))).toEqual(good.payload);
@@ -449,7 +449,7 @@ describe('acting on torrents (Story 43)', () => {
     expect(await exit2).toBe(0);
   }, 40_000);
 
-  it('removes with d: files kept by default, or only that torrent\'s files deleted after typing y', async () => {
+  it('removes with d: files kept by default, or only that torrent\'s files deleted after a second answer', async () => {
     const a = await seeded('a.bin', 2);
     const b = await seeded('b.bin', 2);
     expect(await main(['add', a.file, b.file, '-o', dir, '--home', home], captureIO())).toBe(0);
@@ -462,7 +462,7 @@ describe('acting on torrents (Story 43)', () => {
 
     term.type('d');
     await until(term, /Remove "a\.bin"\?/);
-    await until(term, /Delete its files too: 32\.8 KB/);
+    await until(term, /Delete the files too \(32\.8 KB\)/);
     await until(term, / {4}in \/.*a\.bin/);
     term.type('\r'); // keep the files
     await until(term, /^ Removed #1 a\.bin; its files are still in /);
@@ -472,18 +472,66 @@ describe('acting on torrents (Story 43)', () => {
     term.type('\x1b[3~'); // Delete
     await until(term, /Remove "b\.bin"\?/);
     term.type('\x1b[B\r');
-    await until(term, /Type y to delete them/);
-    term.type('n'); // back, nothing deleted
+    await until(term, /No, keep them/);
+    term.type('\r'); // No: back, nothing deleted
     await until(term, /Remove "b\.bin"\?/);
     expect(await fs.readFile(path.join(dir, 'b.bin'))).toEqual(b.payload);
     term.type('\r');
-    await until(term, /Type y to delete them/);
-    term.type('y');
+    await until(term, /No, keep them/);
+    term.type('\x1b[B\r'); // Yes
     await until(term, /^ Removed #1 b\.bin; deleted its files \(32\.8 KB\)$/); // #1 now that a.bin is gone
     await expect(fs.access(path.join(dir, 'b.bin'))).rejects.toThrow();
     expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
     expect(await fs.readFile(neighbour, 'utf8')).toBe('not a torrent');
     await until(term, /Nothing here yet/);
+    term.type('q');
+    expect(await exit).toBe(0);
+  }, 40_000);
+
+  it('does everything with arrows, Tab, Enter, Esc and typed text only (Story 54)', async () => {
+    const DOWN = '\x1b[B';
+    const slow = await seeded('slow.bin', 40, { blockEveryMs: 100 });
+    await addPaused('kept.bin');
+    expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
+    const term = fakeTerminal();
+    const exit = openIn(term, ['dashboard', '--no-color']);
+    await until(term, /❯ . kept\.bin/);
+    term.type('\x1b'); // doesn't leave
+
+    // Add: the line below the list, then a typed path, and Tab to the folder and the button.
+    term.type(`${DOWN}\r`);
+    await until(term, /┌─ Add a torrent/);
+    term.type(slow.file);
+    await until(term, /✓ slow\.bin · 655\.4 KB/);
+    term.type('\t');
+    await until(term, /❯ Save in/);
+    term.type(`\r\x15${dir}\r`);
+    await until(term, /❯ \[ Add \]/);
+    term.type('\r');
+    await until(term, /Added #2 slow\.bin/);
+
+    // Pause and resume, on its page.
+    await until(term, /slow\.bin[^\n]*\n {5}━*─+ +\d+% /);
+    term.type(DOWN); // from the line to add one: stays there, as the last
+    term.type('\x1b[A');
+    await until(term, /❯ . slow\.bin/);
+    term.type('\r');
+    await until(term, /❯ Pause/);
+    term.type('\r');
+    await until(term, /^ Paused #2 slow\.bin$/);
+    await until(term, /❯ Resume/);
+    term.type('\r');
+    await until(term, /^ Resumed #2 slow\.bin$/);
+    await until(term, /❯ Pause/);
+
+    // Open folder: only chosen here, as a test shouldn't open windows. Then remove.
+    term.type(DOWN);
+    await until(term, /❯ Open folder/);
+    term.type(`${DOWN}\r`);
+    await until(term, /❯ Remove from the list \(keep the files\)/);
+    term.type('\r');
+    await until(term, /^ Removed #2 slow\.bin/);
+    await until(term, /kept\.bin/);
     term.type('q');
     expect(await exit).toBe(0);
   }, 40_000);
@@ -497,9 +545,13 @@ describe('acting on torrents (Story 43)', () => {
     term.type('P');
     await until(term, /^ Nothing to pause: every torrent is paused or finished\.$/);
     term.type('R');
+    await until(term, /Resume 2 torrents\?/);
+    term.type('\r');
     await until(term, /^ Resumed 2 torrents\.$/);
     await waitFor(() => !term.screen().some((line) => / Paused$/.test(line)), 10_000, term.screen);
     term.type('P');
+    await until(term, /Pause 2 torrents\?/);
+    term.type('\r');
     await until(term, /^ Paused 2 torrents\.$/);
     for (const key of ['+', '-', 'F']) {
       term.type(key);

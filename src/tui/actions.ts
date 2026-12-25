@@ -19,6 +19,7 @@ import {
 import { isMagnetLink } from '../magnet';
 import { downloadsFolder } from '../paths';
 import { AddDialog } from './add-dialog';
+import { ConfirmDialog } from './confirm-dialog';
 import { Dialog } from './dialog';
 import { Key } from './keys';
 import { RemoveDialog } from './remove-dialog';
@@ -27,7 +28,7 @@ import { truncatePath } from './show-tabs';
 /** The keys that act on torrents, in the list and the show view alike, for the `?` overlay. */
 export const ACTION_HELP: ReadonlyArray<[string, string]> = [
   ['p', 'Pause or resume it'],
-  ['P  R', 'Pause every torrent, resume every torrent'],
+  ['P  R', 'Pause every torrent, resume every torrent; asks first'],
   ['a', 'Add a torrent file or a magnet link'],
   ['d  Delete', 'Remove it; its files are kept unless you say otherwise'],
   ['o  O', 'Show where it is saved; O opens the folder'],
@@ -72,10 +73,10 @@ export class Actions {
         this.add();
         return true;
       case 'P':
-        void this.pauseAll();
+        this.pauseAll();
         return true;
       case 'R':
-        void this.resumeAll();
+        this.resumeAll();
         return true;
       case 'p':
       case 'd':
@@ -146,29 +147,48 @@ export class Actions {
     return this.host.theme.error(`Could not ${what} ${displayName(t)}: ${printable(errorMessage(err))}`);
   }
 
-  /** `P` and `R`: every torrent it would change, one at a time. */
-  private async pauseAll(): Promise<void> {
-    const chosen = this.host.torrents().filter((t) => t.state !== 'done' && t.desired !== 'paused');
-    await this.all(chosen, 'pause', 'Paused', 'Nothing to pause: every torrent is paused or finished.', (backend, t) => backend.pause(t.infoHash));
+  /** `P` and `R`: every torrent it would change, one at a time, after asking. */
+  private pauseAll(): void {
+    const wanted = (t: TorrentSummary): boolean => t.state !== 'done' && t.desired !== 'paused';
+    this.askForAll(wanted, 'pause', 'Nothing to pause: every torrent is paused or finished.', 'They stop downloading and sharing until you resume them.', (chosen) =>
+      this.all(chosen, 'pause', 'Paused', (backend, t) => backend.pause(t.infoHash)),
+    );
   }
 
-  private async resumeAll(): Promise<void> {
-    const chosen = this.host.torrents().filter((t) => canResume(t, true));
-    await this.all(chosen, 'resume', 'Resumed', 'Nothing to resume: every torrent is running or finished.', (backend, t) => backend.resume(t.infoHash));
+  private resumeAll(): void {
+    const wanted = (t: TorrentSummary): boolean => canResume(t, true);
+    this.askForAll(wanted, 'resume', 'Nothing to resume: every torrent is running or finished.', 'This includes torrents you paused one by one.', (chosen) =>
+      this.all(chosen, 'resume', 'Resumed', (backend, t) => backend.resume(t.infoHash)),
+    );
+  }
+
+  /** Asks about the torrents that are `wanted` now, and acts on those of them that still are after the answer. */
+  private askForAll(wanted: (t: TorrentSummary) => boolean, what: 'pause' | 'resume', nothing: string, about: string, act: (chosen: TorrentSummary[]) => Promise<void>): void {
+    const asked = this.host.torrents().filter(wanted);
+    if (asked.length === 0) {
+      this.host.say(this.host.theme.dim(nothing));
+      return;
+    }
+    const verb = what === 'pause' ? 'Pause' : 'Resume';
+    const hashes = new Set(asked.map((t) => t.infoHash));
+    this.host.openDialog(
+      new ConfirmDialog({
+        title: `${verb} all`,
+        question: asked.length === 1 ? `${verb} "${displayName(asked[0] as TorrentSummary)}"? It is the only one to ${what}.` : `${verb} ${asked.length} torrents?`,
+        about,
+        yes: asked.length === 1 ? `${verb} it` : `${verb} all ${asked.length}`,
+        run: () => void act(this.host.torrents().filter((t) => hashes.has(t.infoHash) && wanted(t))),
+      }),
+    );
   }
 
   private async all(
     chosen: TorrentSummary[],
     what: string,
     did: string,
-    nothing: string,
     act: (backend: Backend, t: TorrentSummary) => Promise<unknown>,
   ): Promise<void> {
     const { theme } = this.host;
-    if (chosen.length === 0) {
-      this.host.say(theme.dim(nothing));
-      return;
-    }
     let done = 0;
     let failure: string | undefined;
     try {

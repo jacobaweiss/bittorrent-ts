@@ -157,17 +157,17 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 
 | Key | Action |
 |---|---|
-| `↑` `↓` | Select a torrent. |
+| `↑` `↓` | Select a torrent, or `Add another torrent` below the last one. |
 | `Enter` / `Esc` | Open the torrent / go back. |
 | `←` `→` | On a torrent's page: its summary, files, then the technical details (general, peers, trackers, pieces). `1` to `6` go straight to one. |
 | `a` | Add a torrent. |
-| `p` | Pause or resume. `P` pauses all, `R` resumes all. |
+| `p` | Pause or resume. `P` pauses all and `R` resumes all, after asking. |
 | `d` | Remove. Asks first, and keeps the files unless you choose otherwise. |
 | `+` `-` `F` | Move up or down the queue, or start now. |
 | `o` / `O` | Show where it's saved / open that folder. |
 | `Tab`, `s`, `/` | Filter (with 5 or more torrents), sort, or find by name. |
 | `?` | List every key, and the version, uptime and port in use. |
-| `q` | Leave. The daemon keeps going. |
+| `q` | Leave. The daemon keeps going. `Esc` only goes back. |
 
 ### The daemon and its settings
 

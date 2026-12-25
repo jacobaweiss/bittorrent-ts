@@ -156,6 +156,7 @@ export function message({ theme, width }: Area, text: string, hint?: string): Ta
 export function summaryActions(t: TorrentSummary): Array<{ key: string; label: string }> {
   const pause = t.missingFiles ? 'Download it again' : t.state === 'failed' ? 'Try again now' : pauseOrResume(t) === 'pause' ? 'Pause' : 'Resume';
   return [
+    ...(t.state === 'queued' ? [{ key: 'F', label: 'Start now' }] : []),
     ...(t.state === 'done' ? [] : [{ key: 'p', label: pause }]),
     ...(t.missingFiles ? [] : [{ key: 'O', label: 'Open folder' }]),
     { key: 'd', label: 'Remove' },

@@ -6,6 +6,7 @@ import { pauseOrResume } from '../torrent-actions';
 import { needsAttention } from '../wording';
 import { renderCompact, renderFull, RowOptions, spread } from '../torrent-rows';
 import { Key } from './keys';
+import { marker } from './show-tabs';
 import { UiState } from './ui-state';
 
 /** The room a view draws in, and how. */
@@ -77,7 +78,7 @@ export const LIST_HELP: ReadonlyArray<[string, string]> = [
   ['s  S', 'Change the order (name, speed, time left); S reverses it'],
   ['/', 'Find torrents by name (Esc clears)'],
   ['?', 'Show these keys'],
-  ['q  Esc  Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
+  ['q  Ctrl+C', 'Leave the dashboard; downloads carry on in the background'],
 ];
 
 /** The list of torrents: filter tabs, then a table, scrolled to keep the selection in view. */
@@ -95,6 +96,9 @@ export class ListView {
   private compact = false;
   private search = '';
   private searching = false;
+  /** The "Add another torrent" line below the list: whether it was drawn, and whether it's selected instead of a torrent. */
+  private addShown = false;
+  private onAdd = false;
   /** Whether the daemon has sent the list yet. */
   private loaded = false;
 
@@ -150,12 +154,15 @@ export class ListView {
       .sort((a, b) => (this.reverse ? -1 : 1) * sort.compare(a, b) || a.number - b.number);
   }
 
+  /** The selected torrent; none while "Add another torrent" is selected. */
   selected(): TorrentSummary | undefined {
+    if (this.onAdd) return undefined;
     return this.visible().find((t) => t.infoHash === this.selectedHash);
   }
 
   /** Selects `infoHash`, as the show view's `[` and `]` do, so that going back finds it selected. */
   select(infoHash: string): void {
+    this.onAdd = false;
     this.selectedHash = infoHash;
     this.followSelection();
   }
@@ -167,6 +174,7 @@ export class ListView {
 
   handleKey(key: Key): ViewAction | undefined {
     if (this.searching && this.editSearch(key)) {
+      this.onAdd = false;
       this.followSelection();
       return undefined;
     }
@@ -210,16 +218,14 @@ export class ListView {
         break;
       case 'enter':
       case 'l': {
+        if (this.onAdd) return { type: 'add' };
         const torrent = this.selected();
         if (torrent) return { type: 'open', torrent };
         return this.loaded && this.torrents.length === 0 ? { type: 'add' } : undefined;
       }
       case 'escape':
-        if (this.search !== '') {
-          this.search = '';
-          break;
-        }
-        return { type: 'quit' };
+        this.search = ''; // and never leaves: it's what goes back from everywhere else
+        break;
       case 'q':
       case 'ctrl-c':
         return { type: 'quit' };
@@ -259,12 +265,22 @@ export class ListView {
   private setFilter(index: number): void {
     if (!this.filtering) return;
     this.filter = index;
+    this.onAdd = false;
     this.scroll = 0;
     this.selectedIndex = 0; // if the selected torrent isn't in this tab: the first one
   }
 
   private move(by: number): void {
     const list = this.visible();
+    if (this.onAdd) {
+      // Up from below the list: its last torrent.
+      if (by >= 0) return;
+      this.onAdd = false;
+      if (by === -1) by = Infinity;
+    } else if (by === 1 && this.addShown && (list.length === 0 || list.at(-1)?.infoHash === this.selectedHash)) {
+      this.onAdd = true;
+      return;
+    }
     if (list.length === 0) return;
     const current = Math.max(0, list.findIndex((t) => t.infoHash === this.selectedHash));
     const next = Math.min(list.length - 1, Math.max(0, current + by));
@@ -289,13 +305,14 @@ export class ListView {
     if (this.searching) return [['type a name', 'enter done', 'esc clear']];
     if (this.loaded && this.torrents.length === 0) return [['enter add', '? keys', 'q quit']];
     const selected = this.selected();
-    const act = selected ? ['enter open', `p ${pauseOrResume(selected)}`, 'a add', 'd remove'] : ['a add'];
+    const pause = selected && selected.state !== 'done' ? [`p ${pauseOrResume(selected)}`] : [];
+    const act = selected ? ['enter open', ...pause, 'a add', 'd remove'] : this.onAdd ? ['enter add a torrent'] : ['a add'];
     const filter = this.filtering ? ['tab filter'] : [];
     return [
       ['↑↓ select', ...act, ...filter, `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, ...filter, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, '/ find', '? keys', 'q quit'],
-      ['↑↓ select', ...act.slice(0, -1), '? keys', 'q quit'],
+      ['↑↓ select', ...(selected ? act.slice(0, -1) : act), '? keys', 'q quit'],
       ['↑↓ select', ...filter, '/ find', '? keys', 'q quit'],
       ['? keys', 'q quit'],
     ];
@@ -306,31 +323,41 @@ export class ListView {
     const { theme, width, height } = area;
     const list = this.visible();
     const showTabs = this.filtering || this.searching || this.search !== '';
-    const gap = height >= 16 ? [''] : [];
-    const room = Math.max(0, height - (showTabs ? 1 : 0) - gap.length);
+    let gap = height >= 16 ? [''] : [];
+    const below = height - (showTabs ? 1 : 0) - gap.length;
+    this.addShown = this.loaded && this.torrents.length > 0 && below >= 4;
+    if (!this.addShown) this.onAdd = false;
+    const add = this.addShown ? [` ${marker(this.onAdd, theme)} ${this.onAdd ? theme.heading('+ Add another torrent') : theme.dim('+ Add another torrent')}`] : [];
+    const room = Math.max(0, below - add.length);
+    const isSelected = (t: TorrentSummary): boolean => !this.onAdd && t.infoHash === this.selectedHash;
     this.compact = false;
     const options = { theme, width, now: area.now };
     let body: string[];
+    let addGap = add.length > 0 ? [''] : [];
     if (!this.loaded) {
       body = [theme.dim(' Loading…')];
     } else if (list.length === 0) {
       body = this.emptyMessage(theme);
-    } else if (list.length * 3 - 1 <= room && width >= 50 && (body = this.fullRows(list, options)).length <= room) {
+    } else if (list.length * 3 - 1 <= room + gap.length && width >= 50 && (body = this.fullRows(list, options, isSelected)).length <= room + gap.length) {
+      // Everything about each torrent matters more than the blank lines around them.
+      if (body.length + addGap.length > room) addGap = [];
+      if (body.length > room) gap = [];
       this.scroll = 0;
       this.rowsShown = list.length;
     } else {
       this.compact = true;
+      addGap = [];
       const rows = Math.max(1, room);
       this.rowsShown = Math.min(rows, list.length);
       const selected = Math.max(0, list.findIndex((t) => t.infoHash === this.selectedHash));
       this.scroll = Math.min(Math.max(this.scroll, selected - rows + 1, 0), selected, Math.max(0, list.length - rows));
-      body = list.slice(this.scroll, this.scroll + rows).map((t) => renderCompact(t, options, t.infoHash === this.selectedHash));
+      body = list.slice(this.scroll, this.scroll + rows).map((t) => renderCompact(t, options, isSelected(t)));
     }
-    return [...(showTabs ? [this.renderTabs(area, list.length)] : []), ...gap, ...body].slice(0, height).map((line) => truncate(line, width));
+    return [...(showTabs ? [this.renderTabs(area, list.length)] : []), ...gap, ...body, ...addGap, ...add].slice(0, height).map((line) => truncate(line, width));
   }
 
-  private fullRows(list: readonly TorrentSummary[], options: RowOptions): string[] {
-    return list.flatMap((t, i) => [...(i > 0 ? [''] : []), ...renderFull(t, options, t.infoHash === this.selectedHash)]);
+  private fullRows(list: readonly TorrentSummary[], options: RowOptions, isSelected: (t: TorrentSummary) => boolean): string[] {
+    return list.flatMap((t, i) => [...(i > 0 ? [''] : []), ...renderFull(t, options, isSelected(t))]);
   }
 
   private renderTabs({ theme, width }: Area, shown: number): string {

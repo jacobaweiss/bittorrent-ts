@@ -196,7 +196,7 @@ describe('the add dialog', () => {
     const { add, added, said } = dialog();
     await flush(); // the save folder
     let shown = frame(add);
-    expect(shown.text).toMatch(/Add a torrent[\s\S]*Torrent file or magnet link[^\n]*\n[^\n]*❯ {2}Paste a magnet link, or type a path \(Tab completes it\)[\s\S]*Save in[^\n]*\n[^\n]* ~\/Downloads[\s\S]*\[ \] Keep sharing with others after it finishes[\s\S]*enter add · tab complete · ↑↓ move · esc cancel/);
+    expect(shown.text).toMatch(/Add a torrent[\s\S]*Torrent file or magnet link[^\n]*\n[^\n]*❯ {2}Paste a magnet link, or type a path \(Tab completes it\)[\s\S]*Save in {2}~\/Downloads[\s\S]*\[ \] Keep sharing with others after it finishes[\s\S]*\[ Add \] {5}\[ Cancel \][\s\S]*enter add · tab next · ↑↓ move · esc cancel/);
     expect(shown.cursor).toBeDefined();
     expect(shown.lines[shown.cursor!.row]).toContain('Paste a magnet link');
     add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}\n`);
@@ -206,7 +206,8 @@ describe('the add dialog', () => {
     shown = frame(add);
     expect(shown.text).toContain('[x] Keep sharing');
     expect(shown.cursor).toBeUndefined(); // on the checkbox
-    add.handleKey('enter');
+    add.handleKey('down');
+    add.handleKey('enter'); // on Add
     await flush();
     expect(added).toEqual([{ source: `magnet:?xt=urn:btih:${'ab'.repeat(20)}`, outputDir: path.join(os.homedir(), 'Downloads'), seed: true }]);
     expect(add.closed).toBe(true);
@@ -223,14 +224,14 @@ describe('the add dialog', () => {
     type(add, 'missing.torrent');
     add.handleKey('enter');
     await flush();
-    expect(frame(add).text.replace(/ *\|\n \| /g, ' ')).toContain("The .torrent file can't be opened. Check its name and folder.");
+    expect(frame(add).text.replace(/ *│\n │ /g, ' ')).toContain("The .torrent file can't be opened. Check its name and folder.");
     expect(add.closed).toBe(false);
 
     add.handleKey('ctrl-u');
     type(add, 'junk.torrent');
     add.handleKey('enter');
     await flush();
-    expect(frame(add).text.replace(/ *\|\n \| /g, ' ')).toContain("This torrent is damaged, or of a kind this app can't use.");
+    expect(frame(add).text.replace(/ *│\n │ /g, ' ')).toContain("This torrent is damaged, or of a kind this app can't use.");
 
     add.handleKey('ctrl-u');
     add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}`);
@@ -278,7 +279,61 @@ describe('the add dialog', () => {
     type(add, `${dir}/My`);
     add.handleKey('tab');
     await flush();
-    expect(frame(add, 200).text).toMatch(/❯ …[^\n]*\/My Torrents\/ /); // scrolled to show the end
+    expect(frame(add, 200).text).toMatch(/❯ Save in …[^\n]*\/My Torrents\/ /); // scrolled to show the end
+  });
+
+  it('shows what a link or a file holds before it is added, and nothing for a mistake', async () => {
+    const { file } = makeTorrentFile(Buffer.alloc(5000), 16384, 'http://127.0.0.1:1/announce', 'evil\x1b[2J.bin');
+    await fs.writeFile(path.join(dir, 'a.torrent'), file);
+    const { add } = dialog({ source: path.join(dir, 'a.torrent') }); // as when dropped on the list
+    await flush();
+    expect(frame(add).text).toMatch(/✓ evil[^\n\x1b]*\.bin · 5\.0 KB/);
+    type(add, 'x'); // no such file
+    await flush();
+    expect(frame(add).text).not.toContain('✓');
+    add.handleKey('ctrl-u');
+    add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}&dn=Ubuntu`);
+    expect(frame(add).text).toContain('✓ Ubuntu · its size shows once it starts');
+    add.handleKey('ctrl-u');
+    add.handleKey('paste:magnet:?dn=broken');
+    expect(frame(add).text).not.toContain('✓');
+    add.handleKey('ctrl-u');
+    add.handleKey(`paste:${dir}`); // a folder
+    await flush();
+    expect(frame(add).text).not.toContain('✓');
+  });
+
+  it('goes through everything with Tab, changes the folder with Enter, and has buttons', async () => {
+    const { add, added } = dialog();
+    await flush();
+    add.handleKey(`paste:magnet:?xt=urn:btih:${'ab'.repeat(20)}`);
+    add.handleKey('tab');
+    expect(frame(add).text).toMatch(/❯ Save in {2}~\/Downloads {2}enter: change/);
+    expect(frame(add).cursor).toBeUndefined();
+    add.handleKey('enter');
+    const at = frame(add);
+    expect(at.cursor!.col).toBe(at.lines[at.cursor!.row]!.indexOf('~/Downloads') + '~/Downloads'.length);
+    add.handleKey('ctrl-u'); // emptied: the default comes back
+    add.handleKey('enter');
+    expect(frame(add).text).toMatch(/Save in {2}~\/Downloads[^]*❯ \[ Add \]/);
+    expect(added).toEqual([]);
+    add.handleKey('up');
+    add.handleKey('up');
+    add.handleKey('ctrl-u');
+    type(add, '/data');
+    add.handleKey('enter');
+    add.handleKey('right');
+    expect(frame(add).text).toContain('❯ [ Cancel ]');
+    add.handleKey('tab'); // around to the first field
+    expect(frame(add).cursor).toBeDefined();
+    add.handleKey('enter');
+    await flush();
+    expect(added).toEqual([expect.objectContaining({ outputDir: path.resolve('/data'), seed: false })]);
+
+    const other = dialog();
+    for (const key of ['shift-tab', 'down', 'down', 'down', 'down', 'enter']) other.add.handleKey(key);
+    expect(other.add.closed).toBe(true); // Cancel
+    expect(other.added).toEqual([]);
   });
 
   it('never draws wider than the terminal, with a 2 KiB magnet link, down to tiny sizes', async () => {
@@ -321,7 +376,7 @@ describe('the remove dialog', () => {
   it('keeps the files by default', async () => {
     const { remove, removed, said } = dialog();
     await flush();
-    expect(frame(remove).text).toMatch(/Remove "ubuntu\.iso"\?[\s\S]*❯ Remove it, keep its files[\s\S]*Delete its files too: 5\.2 MB[^\n]*\n[^\n]* {4}in \/data\/ubuntu\.iso[\s\S]*Cancel/);
+    expect(frame(remove).text).toMatch(/Remove "ubuntu\.iso"\?[\s\S]*❯ Remove from the list \(keep the files\)[\s\S]*Delete the files too \(5\.2 MB\)[^\n]*\n[^\n]* {4}in \/data\/ubuntu\.iso[\s\S]*Cancel/);
     remove.handleKey('enter');
     await flush();
     expect(removed).toEqual([false]);
@@ -329,17 +384,22 @@ describe('the remove dialog', () => {
     expect(remove.closed).toBe(true);
   });
 
-  it('deletes files only after a typed y; another key goes back, Esc and Cancel close', async () => {
+  it('deletes files only after a second answer, which is No unless changed, Esc and Cancel close', async () => {
     const { remove, removed } = dialog();
     await flush();
     remove.handleKey('down');
     remove.handleKey('enter');
-    expect(frame(remove).text).toMatch(/Delete the files of "ubuntu\.iso"\?[\s\S]*This deletes 5\.2 MB in \/data\/ubuntu\.iso from disk\.[\s\S]*Type y to delete them/);
-    remove.handleKey('n');
-    expect(frame(remove).text).toContain('Remove "ubuntu.iso"?');
-    expect(removed).toEqual([]);
+    expect(frame(remove).text).toMatch(/Delete the files of "ubuntu\.iso"\?[\s\S]*This deletes 5\.2 MB in \/data\/ubuntu\.iso from disk\.[\s\S]*❯ No, keep them[\s\S]*Yes, delete them/);
+    for (const key of ['enter', 'n']) {
+      remove.handleKey(key); // Enter twice deletes nothing
+      expect(frame(remove).text).toContain('Remove "ubuntu.iso"?');
+      expect(removed).toEqual([]);
+      remove.handleKey('enter');
+    }
+    remove.handleKey('x'); // no answer
+    expect(frame(remove).text).toContain('No, keep them');
+    remove.handleKey('down');
     remove.handleKey('enter');
-    remove.handleKey('y');
     await flush();
     expect(removed).toEqual([true]);
 
@@ -483,6 +543,43 @@ describe('dialogs in the dashboard', () => {
     app.handleKey('O');
     await flush();
     expect(opened.at(-1)).toBe(path.join(dir, 'ubuntu.iso')); // a folder of its own
+  });
+
+  it('asks before pausing or resuming every torrent, naming how many (Story 54)', async () => {
+    const app = dashboard();
+    app.torrents([summary(1), summary(2), summary(3, { state: 'paused', desired: 'paused' }), summary(4, { state: 'done' })]);
+    app.handleKey('P');
+    expect(app.render(80, 24).join('\n')).toMatch(/Pause 2 torrents\?[^]*❯ Pause all 2[^]*Cancel/);
+    app.handleKey('P'); // not an answer
+    app.handleKey('down');
+    app.handleKey('enter');
+    expect(app.openDialog).toBeUndefined();
+    await flush();
+    expect(app.render(80, 24)[22]).toBe(''); // nothing was tried
+    app.handleKey('P');
+    app.handleKey('enter');
+    await flush();
+    expect(app.render(200, 24)[22]).toContain('Could not pause them: '); // no daemon here
+    app.handleKey('R');
+    expect(app.render(80, 24).join('\n')).toMatch(/Resume "torrent-3\.iso"\?[^]*you paused one by one/);
+    app.handleKey('escape');
+    app.torrents([summary(4, { state: 'done' })]);
+    app.handleKey('P');
+    expect(app.openDialog).toBeUndefined();
+    expect(app.render(80, 24)[22]).toContain('Nothing to pause');
+    expect(app.render(80, 24)[23]).not.toContain('pause'); // finished: not offered
+  });
+
+  it('draws the same border for every dialog, in ASCII without Unicode', () => {
+    for (const key of ['a', 'd', 'P']) {
+      const app = dashboard();
+      app.handleKey(key);
+      const text = app.render(80, 24).join('\n');
+      expect(text).toMatch(/┌─ [^]*└─+┘/);
+      const { lines } = overlay([], app.openDialog as Dialog, 80, 24, createTheme(false, false));
+      expect(lines.join('\n')).toMatch(/\+- [^]*\+-+\+/);
+      expect(lines.join('\n')).not.toMatch(/[│┌─❯✓]/);
+    }
   });
 
   it("says when the daemon can't be reached", async () => {

@@ -388,7 +388,7 @@ describe('the summary (Story 53)', () => {
       const page = text(view(detail({ ...extra, error: 'ENOSPC: piece 3' })), 79, 22);
       expect(page).not.toMatch(/\d+–\d+ of \d+|…\S|\S…|ENOSPC|Info hash|[Pp]eers?\b|Ratio/);
       expect(page).toMatch(/Sav(ed|ing) in +~\/Downloads\/ubuntu/);
-      expect(page).toMatch(/ ❯ .*[pOd]\n[^]*Remove +d$/);
+      expect(page).toMatch(/ ❯ .*[pOdF]\n[^]*Remove +d$/);
     }
     // Small: the actions are what stays.
     expect(view(detail({ state: 'failed', errorCode: 'no-permission' })).render(area(39, 10)).at(-1)).toMatch(/Remove +d$/);
@@ -398,6 +398,7 @@ describe('the summary (Story 53)', () => {
     const offered = (extra: Partial<TorrentDetail>) => summaryActions(detail(extra)).map((a) => a.label);
     expect(offered({})).toEqual(['Pause', 'Open folder', 'Remove']);
     expect(offered({ state: 'paused', desired: 'paused' })).toEqual(['Resume', 'Open folder', 'Remove']);
+    expect(offered({ state: 'queued' })).toEqual(['Start now', 'Pause', 'Open folder', 'Remove']);
     expect(offered({ state: 'done' })).toEqual(['Open folder', 'Remove']);
     expect(offered({ state: 'failed' })).toEqual(['Try again now', 'Open folder', 'Remove']);
     expect(offered({ state: 'failed', missingFiles: true })).toEqual(['Download it again', 'Remove']);

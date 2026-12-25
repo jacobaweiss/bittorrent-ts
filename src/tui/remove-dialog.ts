@@ -5,7 +5,7 @@ import { TorrentSummary } from '../summary';
 import { truncate } from '../text-width';
 import { PLAIN_THEME, printable, Theme } from '../theme';
 import { filesToDelete } from '../torrent-actions';
-import { Dialog, DialogBody, focusMark, wrapText } from './dialog';
+import { ChoiceList, Dialog, DialogBody, wrapText } from './dialog';
 import { Key } from './keys';
 import { truncatePath } from './show-tabs';
 
@@ -22,17 +22,21 @@ export interface RemoveDialogOptions {
 
 const KEEP = 0;
 const DELETE = 1;
-const CANCEL = 2;
+const CHOICES = 3; // and Cancel
+
+/** When asked again whether to delete: the first choice goes back, so that Enter twice deletes nothing. */
+const YES_DELETE = 1;
 
 /**
  * `d` in the dashboard: remove the torrent and keep its files (the choice
- * already made), delete its files too, or cancel. Deleting asks once more,
- * for a typed `y`. Steps and messages are `remove`'s (`removeTorrent`).
+ * already made), delete its files too, or cancel. Deleting asks once more.
+ * Steps and messages are `remove`'s (`removeTorrent`).
  */
 export class RemoveDialog implements Dialog {
   closed = false;
-  private choice = KEEP;
-  private confirming = false;
+  private readonly choices = new ChoiceList(CHOICES, KEEP);
+  /** The second question, while it's asked. */
+  private confirming: ChoiceList | undefined;
   /** What deleting would delete, once the daemon says. */
   private files: { files: number; bytes: number; outputPath?: string } | { error: string } | undefined;
   private error: string | undefined;
@@ -58,28 +62,16 @@ export class RemoveDialog implements Dialog {
     }
     if (this.busy) return;
     if (this.confirming) {
-      this.confirming = false;
-      if (key === 'y' || key === 'Y') void this.remove(true);
-      return; // anything else: back to the choices
+      const chosen = key === 'y' || key === 'Y' ? YES_DELETE : key === 'n' || key === 'N' ? 0 : this.confirming.handleKey(key);
+      if (chosen === undefined) return;
+      this.confirming = undefined;
+      if (chosen === YES_DELETE) void this.remove(true);
+      return;
     }
-    switch (key) {
-      case 'up':
-      case 'k':
-        this.choice = Math.max(KEEP, this.choice - 1);
-        break;
-      case 'down':
-      case 'j':
-      case 'tab':
-        this.choice = Math.min(CANCEL, this.choice + 1);
-        break;
-      case 'enter':
-        if (this.choice === KEEP) void this.remove(false);
-        else if (this.choice === DELETE) this.confirming = true;
-        else this.closed = true;
-        break;
-      default:
-        break;
-    }
+    const chosen = this.choices.handleKey(key);
+    if (chosen === KEEP) void this.remove(false);
+    else if (chosen === DELETE) this.confirming = new ChoiceList(2);
+    else if (chosen !== undefined) this.closed = true;
   }
 
   private async remove(deleteFiles: boolean): Promise<void> {
@@ -115,10 +107,11 @@ export class RemoveDialog implements Dialog {
         ...wrapText(what, width).map((line) => theme.warning(line)),
         'Only files this torrent downloaded are deleted.',
         '',
-        `Type ${theme.heading('y')} to delete them, any other key to go back.`,
+        ...this.confirming.render(['No, keep them', 'Yes, delete them'], theme),
+        '',
+        theme.dim('↑↓ choose · enter ok · esc cancel'),
       ];
     } else {
-      const choice = (i: number, text: string): string => focusMark(this.choice === i, theme) + text;
       let size: string;
       let where: string[] = [];
       if (files === undefined) size = theme.dim('…');
@@ -128,13 +121,14 @@ export class RemoveDialog implements Dialog {
         size = formatSize(files.bytes);
         where = [theme.dim(`    in ${truncatePath(displayPath(files.outputPath ?? torrent.outputDir), Math.max(1, width - 7))}`)];
       }
+      const [keep, del, cancel] = this.choices.render(['Remove from the list (keep the files)', `Delete the files too (${size})`, 'Cancel'], theme);
       lines = [
         `Remove "${name}"?`,
         '',
-        choice(KEEP, 'Remove it, keep its files'),
-        choice(DELETE, `Delete its files too: ${size}`),
+        keep as string,
+        del as string,
         ...where,
-        choice(CANCEL, 'Cancel'),
+        cancel as string,
         '',
         ...(this.busy ? [theme.dim('Removing…')] : this.error !== undefined ? wrapText(this.error, width).map((line) => theme.error(line)) : ['']),
         '',

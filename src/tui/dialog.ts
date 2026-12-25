@@ -1,7 +1,7 @@
 import { charWidth, padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { Theme } from '../theme';
 import { Key } from './keys';
-import { marker, plainGlyphs } from './show-tabs';
+import { marker } from './show-tabs';
 
 /** Where a text field wants the terminal's cursor, from 0. */
 export interface CursorAt {
@@ -33,6 +33,28 @@ export function focusMark(focused: boolean, theme: Theme): string {
   return `${marker(focused, theme)} `;
 }
 
+/** Choices one under the other, for dialogs: moved through with the arrows or Tab, and chosen with Enter. */
+export class ChoiceList {
+  constructor(
+    private readonly count: number,
+    public index = 0,
+  ) {}
+
+  /** The choice made, if `key` made one. */
+  handleKey(key: Key): number | undefined {
+    if (key === 'enter') return this.index;
+    if (key === 'up' || key === 'k') this.index = Math.max(0, this.index - 1);
+    else if (key === 'down' || key === 'j') this.index = Math.min(this.count - 1, this.index + 1);
+    else if (key === 'tab') this.index = (this.index + 1) % this.count;
+    else if (key === 'shift-tab') this.index = (this.index + this.count - 1) % this.count;
+    return undefined;
+  }
+
+  render(labels: readonly string[], theme: Theme): string[] {
+    return labels.map((label, i) => focusMark(i === this.index, theme) + label);
+  }
+}
+
 /** The widest a box gets: room for a long path, without stretching across a wide terminal. */
 export const MAX_BOX_WIDTH = 78;
 
@@ -47,7 +69,7 @@ export function overlay(screen: string[], dialog: Dialog, width: number, height:
   const inner = Math.max(1, boxWidth - 4);
   const body = dialog.render(inner, Math.max(1, height - 2), theme);
   const { lines, cursor } = fit(body, Math.max(1, height - 2));
-  const plain = plainGlyphs(theme);
+  const plain = theme.symbols.barFull === '#'; // no Unicode
   const [h, v, tl, tr, bl, br] = plain ? ['-', '|', '+', '+', '+', '+'] : ['─', '│', '┌', '┐', '└', '┘'];
   const title = body.title === '' ? '' : truncate(` ${body.title} `, Math.max(0, boxWidth - 4));
   const top = `${tl}${h}${title}${h.repeat(Math.max(0, boxWidth - 3 - visibleWidth(title)))}${tr}`;
