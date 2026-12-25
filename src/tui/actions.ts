@@ -16,6 +16,8 @@ import {
   removeTorrent,
   resumeTorrent,
 } from '../torrent-actions';
+import { isMagnetLink } from '../magnet';
+import { downloadsFolder } from '../paths';
 import { AddDialog } from './add-dialog';
 import { Dialog } from './dialog';
 import { Key } from './keys';
@@ -42,6 +44,8 @@ export interface ActionHost {
   theme: Theme;
   /** Where relative paths typed into the add dialog start. */
   cwd: string;
+  /** For the home directory, where Downloads is. */
+  env?: NodeJS.ProcessEnv;
   /** Every torrent, as last seen: for `P` and `R`. */
   torrents(): readonly TorrentSummary[];
   say(message: Message): void;
@@ -187,12 +191,22 @@ export class Actions {
     this.host.update();
   }
 
-  private add(): void {
-    const { home, cwd, theme } = this.host;
+  /** Something pasted or dropped on the screen: a torrent to add, in the dialog, to look at before Enter. */
+  paste(text: string): void {
+    const source = text.trim();
+    if (isMagnetLink(source) || /\.torrent['"]?$/i.test(source)) this.add(source);
+    else this.host.say(this.host.theme.dim("That isn't a magnet link or a .torrent file."));
+  }
+
+  /** Opens the add dialog, with `source` filled in if given. */
+  add(source = ''): void {
+    const { home, cwd, theme, env } = this.host;
     this.host.openDialog(
       new AddDialog({
         cwd,
-        outputDir: defaultOutputDir(home, cwd),
+        source,
+        // Not the directory the terminal happens to be in, as for the shell's `add`.
+        outputDir: downloadsFolder(env && { env }).then((downloads) => defaultOutputDir(home, downloads ?? cwd)),
         add: (request) => this.withDaemon((backend) => addTorrent(backend, request, theme)),
         done: (message) => this.host.say(message),
         update: () => this.host.update(),

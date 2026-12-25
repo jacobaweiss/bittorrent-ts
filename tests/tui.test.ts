@@ -240,8 +240,10 @@ describe('dashboard frames', () => {
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     dash.torrents([]);
     const text = dash.render(80, 24, NOW).join('\n');
-    expect(text).toContain('No torrents yet.');
-    expect(text).toContain('bittorrent-ts add <torrent-file|magnet-link>');
+    expect(text).toContain('Paste a magnet link, or drop a .torrent file on this window.');
+    expect(dash.render(80, 24, NOW).at(-1)).toBe(' enter add  ? keys  q quit');
+    dash.handleKey('enter');
+    expect(dash.render(80, 24, NOW).join('\n')).toContain('Add a torrent');
   });
 
   it('dims the last frame while the daemon is away', () => {

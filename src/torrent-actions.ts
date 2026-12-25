@@ -72,9 +72,9 @@ export async function checkSource(source: string, cwd: string): Promise<string> 
   return file;
 }
 
-/** Where torrents are saved when the user doesn't say: `downloadDir` in config.json, or `cwd`. */
-export async function defaultOutputDir(home: string, cwd: string): Promise<string> {
-  return (await loadSettings(home).catch(() => DEFAULT_SETTINGS)).downloadDir ?? cwd;
+/** Where torrents are saved when the user doesn't say: `downloadDir` in config.json, or `otherwise`. */
+export async function defaultOutputDir(home: string, otherwise: string): Promise<string> {
+  return (await loadSettings(home).catch(() => DEFAULT_SETTINGS)).downloadDir ?? otherwise;
 }
 
 /** Adds one torrent, and says what happened: added and where it's saved, or already there. */

@@ -8,6 +8,7 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { main } from '../src/cli';
 import { daemonInfo } from '../src/library-commands';
+import { whatContinues } from '../src/tui/dashboard-command';
 import { captureIO } from './helpers/io';
 import { MockPeer, MockPeerOptions } from './helpers/mock-peer';
 import { makeTorrentFile, MockTracker, startMockTracker, TorrentFixture } from './helpers/swarm';
@@ -126,13 +127,13 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
 
   expect(await exit).toBe(0);
   const out = term.written();
-  expect(out.slice(out.lastIndexOf('\x1b[?1049l'))).toBe('\x1b[?1049lThe daemon carries on in the background. To stop the daemon: bittorrent-ts daemon stop\n');
+  expect(out.slice(out.lastIndexOf('\x1b[?1049l'))).toBe('\x1b[?1049lRun bittorrent-ts to come back.\nTo stop everything that runs in the background: bittorrent-ts daemon stop\n');
   expect(out.lastIndexOf('\x1b[?25h')).toBeGreaterThan(out.lastIndexOf('\x1b[?25l'));
   expect(term.stdin.setRawMode).toHaveBeenLastCalledWith(false);
   expect(term.stdin.listenerCount('data')).toBe(0);
   expect(await daemonInfo(home)).toBeDefined();
   const ui = JSON.parse(await fs.readFile(path.join(home, 'ui.json'), 'utf8'));
-  expect(ui).toEqual({ filter: 'Paused', sort: 'added', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Overview' });
+  expect(ui).toEqual({ filter: 'Paused', sort: 'added', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Overview', toldHowToStop: true });
 
   // The next time, it opens where it was left.
   const again = fakeTerminal();
@@ -209,7 +210,7 @@ it('shows when the daemon goes away, and comes back with it without a key press'
   expect(await exit).toBe(0);
 }, 30_000);
 
-it('asks before starting the daemon, and needs a terminal', async () => {
+it('needs a terminal, and starts nothing with --no-start', async () => {
   // In a pipe: no.
   const pipe = captureIO();
   expect(await main(['dashboard', '--home', home], pipe)).toBe(2);
@@ -222,35 +223,61 @@ it('asks before starting the daemon, and needs a terminal', async () => {
   expect(await main(['dashboard', '--no-start', '--home', home], refused.io as never)).toBe(3);
   expect(refused.written()).toContain("The daemon isn't running");
 
-  const declined = fakeTerminal();
-  const exit = main(['dashboard', '--no-color', '--home', home], declined.io as never);
-  await waitFor(() => declined.written().includes('Daemon not running. Start it? [Y/n] '));
-  declined.type('n\n');
-  expect(await exit).toBe(0);
-  expect(declined.written()).toContain('Nothing started. To see your torrents as last saved, use: bittorrent-ts list');
   expect(await daemonInfo(home)).toBeUndefined();
-  expect(declined.written()).not.toContain('\x1b[?1049h');
 }, 30_000);
 
-describe('bittorrent-ts with nothing else, in a terminal', () => {
-  it('opens the dashboard once there are torrents, or lists them if the daemon stays off', async () => {
-    await addPaused('only.bin');
-    const declined = fakeTerminal();
-    const exit = main(['--no-color', '--home', home], declined.io as never);
-    await waitFor(() => declined.written().includes('Start it? [Y/n] '));
-    declined.type('no\r');
-    expect(await exit).toBe(0);
-    expect(declined.written()).toMatch(/1 +0\.0% +Paused .* only\.bin/);
+describe('bittorrent-ts with nothing else, in a terminal (Story 51)', () => {
+  it('takes a new user from nothing to a download: paste a link, Enter', async () => {
+    const payload = crypto.randomBytes(PIECE * 2);
+    const fixture = makeTorrentFile(payload, PIECE, tracker.announceUrl, 'first.bin');
+    const peer = await MockPeer.start(fixture.torrent, { metadata: { info: fixture.info } });
+    try {
+      await fs.mkdir(path.join(dir, 'Downloads'));
+      const term = fakeTerminal();
+      term.io.env.HOME = dir;
+      const exit = openIn(term, ['--no-color']);
+      await until(term, /Paste a magnet link, or drop a \.torrent file on this window\./);
+      expect(term.written()).not.toMatch(/\[Y\/n\]|daemon/i);
+      term.type('\x1b[200~nonsense\x1b[201~');
+      await until(term, /That isn't a magnet link or a \.torrent file\./);
+      term.type(`\x1b[200~magnet:?xt=urn:btih:${fixture.torrent.infoHash.toString('hex')}&dn=first.bin&x.pe=127.0.0.1:${peer.address.port}\x1b[201~`);
+      await until(term, /Save in/);
+      await until(term, /Downloads +│|Downloads +\|/);
+      term.type('\r');
+      await until(term, /first\.bin +Finished/);
+      expect(await fs.readFile(path.join(dir, 'Downloads', 'first.bin'))).toEqual(payload);
+      term.type('q');
+      expect(await exit).toBe(0);
+      const said = term.written().slice(term.written().lastIndexOf('\x1b[?1049l') + 8);
+      expect(said).toBe('Run bittorrent-ts to come back.\nTo stop everything that runs in the background: bittorrent-ts daemon stop\n');
 
-    const accepted = fakeTerminal();
-    const exit2 = openIn(accepted, ['--no-color']);
-    await waitFor(() => accepted.written().includes('Start it? [Y/n] '));
-    accepted.type('\r');
-    await until(accepted, /❯ only\.bin/);
-    accepted.type('q');
-    expect(await exit2).toBe(0);
-    expect(await daemonInfo(home)).toBeDefined();
+      // The second time, how to stop isn't said again.
+      const again = fakeTerminal();
+      const exit2 = openIn(again, ['--no-color']);
+      await until(again, /❯ first\.bin/);
+      again.type('q');
+      expect(await exit2).toBe(0);
+      expect(again.written()).not.toContain('daemon stop');
+    } finally {
+      await peer.close();
+    }
   }, 30_000);
+
+  it('says why when the background process cannot start', async () => {
+    await fs.writeFile(path.join(home, 'config.json'), '{"port": "x"}');
+    const term = fakeTerminal();
+    expect(await main(['--no-color', '--home', home], term.io as never)).toBe(1);
+    expect(term.written()).toMatch(/"port" must be a whole number/);
+    expect(term.written()).not.toContain('\x1b[?1049h');
+  }, 30_000);
+});
+
+it('says what continues after leaving', () => {
+  const t = (state: string, queue?: object) => ({ state, ...(queue && { queue }) }) as never;
+  expect(whatContinues([t('downloading'), t('paused')])).toBe('1 download continues in the background. Run bittorrent-ts to see it.');
+  expect(whatContinues([t('metadata'), t('queued', { kind: 'download' }), t('seeding')])).toBe('2 downloads continue in the background. Run bittorrent-ts to see them.');
+  expect(whatContinues([t('seeding'), t('queued', { kind: 'seed' }), t('done')])).toBe('Still sharing 2 finished downloads in the background. Run bittorrent-ts to see them.');
+  expect(whatContinues([t('done'), t('failed')])).toBe('Run bittorrent-ts to come back.');
 });
 
 const python = (() => {
@@ -289,14 +316,14 @@ const python = (() => {
     const nextFiles = out.indexOf('[Files 1]', next);
     const list = out.indexOf('All 2', nextFiles);
     expect([overview, files, next, nextFiles, list].every((i) => i > 0)).toBe(true);
-    expect(out).toMatch(/\x1b\[\?1049l[^]*carries on in the background/);
+    expect(out).toMatch(/\x1b\[\?1049l[^]*Run bittorrent-ts to come back/);
   }, 40_000);
 
   it('gives the terminal back after q, and after SIGTERM', async () => {
     const quit = await inPty([[4, 'j'], [0.5, 'q']], 'dashboard');
     expect(quit.output).toContain('real.bin');
     expect(quit).toMatchObject({ code: 0, restored: true });
-    expect(quit.output).toMatch(/\x1b\[\?1049l[^]*carries on in the background/);
+    expect(quit.output).toMatch(/\x1b\[\?1049l[^]*Run bittorrent-ts to come back/);
 
     const killed = await inPty([[4, '!SIGTERM']], 'dashboard');
     expect(killed).toMatchObject({ code: 143, restored: true });
@@ -337,7 +364,7 @@ describe('acting on torrents (Story 43)', () => {
     expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
     const term = fakeTerminal();
     const exit = openIn(term, ['dashboard', '--no-color']);
-    await until(term, /Press a to add a torrent file or a magnet link\./);
+    await until(term, /or drop a \.torrent file on this window/);
 
     term.type('a');
     await until(term, /Add a torrent/);
@@ -455,7 +482,7 @@ describe('acting on torrents (Story 43)', () => {
     await expect(fs.access(path.join(dir, 'b.bin'))).rejects.toThrow();
     expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
     expect(await fs.readFile(neighbour, 'utf8')).toBe('not a torrent');
-    await until(term, /No torrents yet\./);
+    await until(term, /Nothing here yet/);
     term.type('q');
     expect(await exit).toBe(0);
   }, 40_000);

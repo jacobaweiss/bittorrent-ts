@@ -14,7 +14,7 @@ import { stateCounts } from '../wording';
 import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
 import { CursorAt, Dialog, overlay, wrapText } from './dialog';
-import { Key } from './keys';
+import { Key, pasted } from './keys';
 import { LIST_HELP, ListView } from './list-view';
 import { openFolder } from './open-folder';
 import { ProcessLike, restoreOnExit, Screen, TerminalOutput } from './screen';
@@ -103,6 +103,8 @@ export class DaemonFeed {
 
 export interface DashboardOptions {
   home: string;
+  /** For the home directory, where Downloads is. Default: `process.env`. */
+  env?: NodeJS.ProcessEnv;
   input: KeyInput;
   output: TerminalOutput;
   theme: Theme;
@@ -130,12 +132,12 @@ export interface DashboardResult {
  * torrents. Resolves when the user leaves it, with the terminal as it was.
  * Leaving never stops the daemon.
  */
-export async function runDashboard(options: DashboardOptions): Promise<DashboardResult> {
+export async function runDashboard(options: DashboardOptions): Promise<DashboardResult & { firstTime: boolean }> {
   const state = await loadUiState(options.home);
   const app = new DashboardApp(options, new ListView(state), state.showTab);
   const result = await app.run();
-  await saveUiState(options.home, app.uiState);
-  return result;
+  await saveUiState(options.home, { ...app.uiState, toldHowToStop: true });
+  return { ...result, firstTime: state.toldHowToStop !== true };
 }
 
 /**
@@ -179,6 +181,7 @@ export class DashboardApp implements FeedEvents {
       home: options.home,
       theme: options.theme,
       cwd: options.cwd ?? process.cwd(),
+      ...(options.env && { env: options.env }),
       torrents: () => this.torrentList,
       say: (message) => this.say(message),
       openDialog: (dialog) => {
@@ -320,6 +323,12 @@ export class DashboardApp implements FeedEvents {
       this.helpScroll = 0;
       return;
     }
+    const paste = pasted(key);
+    if (paste !== undefined) {
+      // A link or a file dropped on the window, anywhere: what else could it be for?
+      if (!this.list.editing) this.actions.paste(paste);
+      return;
+    }
     if (!this.list.editing && this.actions.handleKey(key, this.show ? this.show.torrent : this.list.selected())) return;
     if (this.show) {
       this.handleShowKey(this.show, key);
@@ -330,6 +339,8 @@ export class DashboardApp implements FeedEvents {
       this.leave();
     } else if (action?.type === 'open') {
       this.openShow(action.torrent);
+    } else if (action?.type === 'add') {
+      this.actions.add();
     }
   }
 

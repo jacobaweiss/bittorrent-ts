@@ -23,7 +23,7 @@ import {
 } from './torrent-actions';
 import { DEFAULT_SETTINGS, TorrentManager } from './torrent-manager';
 import { errorMessage } from './errors';
-import { canShowDashboard, ensureDaemonFor, showDashboard } from './tui/dashboard-command';
+import { canShowDashboard, showDashboard } from './tui/dashboard-command';
 
 /** What the running daemon says about itself, or undefined if none is running. */
 export async function daemonInfo(home: string): Promise<DaemonInfo | undefined> {
@@ -272,9 +272,9 @@ function printTable(ctx: CommandContext, list: TorrentSummary[], live: boolean):
 }
 
 /**
- * Plain `bittorrent-ts` in a terminal: the dashboard, once there are torrents
- * to show. Before that, how to start; and the list with what to do next when
- * the dashboard can't run (no keys to read) or the user won't start the daemon.
+ * Plain `bittorrent-ts` in a terminal: the dashboard. When that can't run (no
+ * keys to read, or a dumb terminal): the list with what to do next, or how to
+ * start when there's nothing in it.
  * Not listed among the commands; `main()` runs it when given no torrent.
  */
 export const homeCommand: Command = {
@@ -284,6 +284,7 @@ export const homeCommand: Command = {
   options: {},
   async run(ctx) {
     const { theme } = ctx;
+    if (canShowDashboard(ctx)) return showDashboard(ctx);
     const { list, live } = await withBackend(ctx, false, async (backend) => ({ list: await backend.list(), live: backend.live }));
     if (list.length === 0) {
       ctx.out(`${theme.heading('bittorrent-ts')}: no torrents yet.`);
@@ -293,9 +294,6 @@ export const homeCommand: Command = {
       ctx.out();
       ctx.out(theme.dim('Torrents you add show up here when you run bittorrent-ts. More: bittorrent-ts --help'));
       return EXIT.ok;
-    }
-    if (canShowDashboard(ctx) && (live || (await ensureDaemonFor(ctx)))) {
-      return showDashboard(ctx);
     }
     printTable(ctx, list, live);
     ctx.out(theme.dim('Details: bittorrent-ts show <#> · Add: bittorrent-ts add <torrent> · More: bittorrent-ts --help'));

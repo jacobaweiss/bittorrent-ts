@@ -8,6 +8,7 @@ A BitTorrent client for the terminal, written in TypeScript for Node.js. It down
 Peers come from HTTP(S) and UDP trackers, the DHT, peer exchange, and incoming connections. It has no runtime dependencies.
 
 - [Install](#install)
+- [Your first download](#your-first-download)
 - [Usage](#usage)
 - [Architecture](#architecture)
 - [Development](#development)
@@ -24,6 +25,14 @@ npm link        # makes the `bittorrent-ts` command available everywhere
 ```
 
 Without `npm link`, use `node dist/cli.js` in place of `bittorrent-ts`. To run from source without building, use `npm run dev -- <arguments>`. To remove the global command, run `npm unlink -g bittorrent-ts`.
+
+## Your first download
+
+1. Run `bittorrent-ts`.
+2. Paste a magnet link, or drag a `.torrent` file onto the window.
+3. Press `Enter`. The file goes to your Downloads folder.
+
+Press `q` to leave: the download continues in the background. Run `bittorrent-ts` again to see how it's going.
 
 ## Usage
 
@@ -126,7 +135,8 @@ A download that has had no peer for 10 minutes doesn't count toward the limit, s
 
 ### The dashboard
 
-Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and control the library full screen:
+Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and control the library full screen. The daemon is started if needed. Paste a magnet link or drop a `.torrent` file anywhere to add it. Torrents added here are saved in your Downloads folder unless you choose another, or set `downloadDir`; `add` in the shell saves in the current directory.
+
 
 ```
  bittorrent-ts 1.0.0   ↓ 2.0 MB/s  ↑ 268.4 KB/s   1 downloading   up 2:14:05

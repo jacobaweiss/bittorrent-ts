@@ -14,6 +14,8 @@ import { completePath, expandHome, TextInput } from './text-input';
 export interface AddDialogOptions {
   /** Where relative paths start: the dashboard's own directory, as for `add`. */
   cwd: string;
+  /** Already known, as when a link was pasted on the list. */
+  source?: string;
   /** Where torrents are saved when the user doesn't say: filled in when known, unless the user typed one first. */
   outputDir: string | Promise<string>;
   homedir?: string;
@@ -40,7 +42,7 @@ const isTorrentFile = (name: string): boolean => name.toLowerCase().endsWith('.t
  */
 export class AddDialog implements Dialog {
   closed = false;
-  private readonly source = new TextInput();
+  private readonly source: TextInput;
   private readonly saveIn = new TextInput();
   private seed = false;
   private focus = SOURCE;
@@ -51,6 +53,7 @@ export class AddDialog implements Dialog {
   private readonly defaultDir: Promise<string | undefined>;
 
   constructor(private readonly options: AddDialogOptions) {
+    this.source = new TextInput(options.source);
     // Open at once, so that no key typed meanwhile goes to the list behind, and fill it in.
     this.defaultDir = Promise.resolve(options.outputDir).catch(() => undefined);
     void this.defaultDir.then((dir) => {

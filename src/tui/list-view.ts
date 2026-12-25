@@ -16,7 +16,7 @@ export interface Area {
 }
 
 /** What a key asks of the dashboard, beyond changing the view itself. */
-export type ViewAction = { type: 'quit' } | { type: 'open'; torrent: TorrentSummary };
+export type ViewAction = { type: 'quit' } | { type: 'add' } | { type: 'open'; torrent: TorrentSummary };
 
 interface Filter {
   /** As saved in `ui.json`. */
@@ -199,7 +199,8 @@ export class ListView {
       case 'enter':
       case 'l': {
         const torrent = this.selected();
-        return torrent ? { type: 'open', torrent } : undefined;
+        if (torrent) return { type: 'open', torrent };
+        return this.loaded && this.torrents.length === 0 ? { type: 'add' } : undefined;
       }
       case 'escape':
         if (this.search !== '') {
@@ -273,6 +274,7 @@ export class ListView {
   /** The key bar, from most to least important; the dashboard shows as many as fit. */
   keys(): string[][] {
     if (this.searching) return [['type a name', 'enter done', 'esc clear']];
+    if (this.loaded && this.torrents.length === 0) return [['enter add', '? keys', 'q quit']];
     const selected = this.selected();
     const act = selected ? ['enter open', `p ${pauseOrResume(selected)}`, 'a add', 'd remove'] : ['a add'];
     return [
@@ -336,12 +338,11 @@ export class ListView {
     if (this.torrents.length === 0) {
       return [
         '',
-        `  ${theme.heading('No torrents yet.')}`,
+        `  ${theme.heading('Nothing here yet. To download something:')}`,
         '',
-        `  Press ${theme.download('a')} to add a torrent file or a magnet link.`,
+        `  Paste a magnet link, or drop a .torrent file on this window.`,
         '',
-        '  Or add one from the shell, and it shows up here at once:',
-        `    ${theme.download('bittorrent-ts add <torrent-file|magnet-link>')}`,
+        `  Or press ${theme.download('Enter')} to type one in.`,
       ];
     }
     const filter = FILTERS[this.filter] as Filter;

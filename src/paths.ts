@@ -34,6 +34,27 @@ export function defaultStateHome({ env = process.env, platform = process.platfor
 }
 
 /**
+ * The user's Downloads folder, if it exists: where people look for what they
+ * downloaded. On Linux it may have another name, in another language, which
+ * `user-dirs.dirs` says.
+ */
+export async function downloadsFolder({ env = process.env, platform = process.platform, homedir = env['HOME'] || os.homedir() }: StateHomeOptions = {}): Promise<string | undefined> {
+  const candidates = [path.join(homedir, 'Downloads')];
+  if (platform !== 'darwin' && platform !== 'win32') {
+    const config = env['XDG_CONFIG_HOME'] || path.join(homedir, '.config');
+    const dirs = await fs.readFile(path.join(config, 'user-dirs.dirs'), 'utf8').catch(() => '');
+    const chosen = env['XDG_DOWNLOAD_DIR'] ?? /^\s*XDG_DOWNLOAD_DIR="(.*)"/m.exec(dirs)?.[1];
+    const dir = chosen?.replace(/^\$HOME(?=\/|$)/, homedir);
+    // A folder that isn't used is set to the home directory itself.
+    if (dir !== undefined && path.isAbsolute(dir) && path.resolve(dir) !== path.resolve(homedir)) candidates.unshift(dir);
+  }
+  for (const dir of candidates) {
+    if (await fs.stat(dir).then((s) => s.isDirectory(), () => false)) return dir;
+  }
+  return undefined;
+}
+
+/**
  * A key under which two paths compare equal when they name the same place:
  * case and Unicode form don't matter on macOS and Windows.
  */
