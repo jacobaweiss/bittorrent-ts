@@ -464,7 +464,7 @@ describe('the show view in the dashboard', () => {
     app.handleKey('x');
     app.handleKey('escape');
     expect(app.shown).toBeUndefined();
-    expect(app.render(100, 30, NOW).join('\n')).toMatch(/❯ arch\.iso/); // the one it was on
+    expect(app.render(100, 30, NOW).join('\n')).toMatch(/❯ . arch\.iso/); // the one it was on
     expect(app.uiState.showTab).toBe('Trackers');
   });
 

@@ -45,9 +45,8 @@ describe('renderDashboard', () => {
   it('shows each torrent with its download and upload percentage, speeds, peers, and time left', () => {
     const lines = renderDashboard({ sessions: [session('debian.iso', 500, 250)], settings: SETTINGS, width: 100, height: 30, theme: PLAIN_THEME });
     expect(lines[0]).toMatch(/^ bittorrent-ts  1 downloading +↓ 500 B\/s {2}↑ 250 B\/s $/);
-    expect(lines[2]).toMatch(/^ ● debian\.iso +Downloading · connected to 3 people$/);
-    expect(lines[3]).toMatch(/^ {3}↓ ━{15}─{15} +50\.0% {2}500 B \/ 1\.0 KB +500 B\/s {2}under a minute left$/);
-    expect(lines[4]).toMatch(/^ {3}↑ ━{8}─{22} +25\.0% {2}250 B +250 B\/s$/);
+    expect(lines[2]).toMatch(/^ {3}↓ debian\.iso +sharing 250 B\/s$/);
+    expect(lines[3]).toBe(`     ${'━'.repeat(15)}${'─'.repeat(15)}   50%   under a minute left · 500 B/s`);
     expect(lines.at(-1)).toBe(' Port 6881 · DHT on · Seed off');
     const narrow = renderDashboard({ sessions: [], settings: SETTINGS, width: 22, height: 30, theme: PLAIN_THEME });
     expect(narrow.slice(-2)).toEqual([' Port 6881 · DHT on', ' Seed off']);
@@ -57,7 +56,7 @@ describe('renderDashboard', () => {
     const sessions = Array.from({ length: 12 }, (_, i) => session(`torrent-${i}`, 100 * (i % 10), 0));
     const lines = renderDashboard({ sessions, settings: SETTINGS, width: 100, height: 10, theme: PLAIN_THEME });
     expect(lines).toHaveLength(10);
-    expect(lines[2]).toMatch(/^ ● torrent-0 +Downloading +↓ +0\.0% +↑ +0\.0% /);
+    expect(lines[2]).toMatch(/^ {3}↓ torrent-0 +0% {2}Downloading$/);
     expect(lines.some((l) => l.includes('… and 7 more'))).toBe(true);
   });
 
@@ -65,8 +64,8 @@ describe('renderDashboard', () => {
     const failed = new TorrentSession('x.torrent');
     failed.failed(new Error('All trackers failed'));
     const lines = renderDashboard({ sessions: [failed], settings: SETTINGS, width: 80, height: 20, theme: PLAIN_THEME });
-    expect(lines[2]).toMatch(/^ ● x +Failed$/);
-    expect(lines[3]).toBe('   Something went wrong: All trackers failed');
+    expect(lines[2]).toBe('   ! x');
+    expect(lines[3]).toBe('     Something went wrong: All trackers failed');
   });
 
   it('never draws a line wider than the terminal, or more lines than it has', () => {
@@ -132,13 +131,14 @@ describe('Dashboard keys', () => {
     const [a, b] = [session('first.bin', 100, 0), session('second.bin', 200, 0)] as [TorrentSession, TorrentSession];
     const { dashboard, input, onQuit, press, last, screen } = setup([a, b]);
     expect(input.setRawMode).toHaveBeenCalledWith(true);
-    expect(last()).toMatch(/❯ first\.bin/);
-    expect(last()).toContain(' ↑↓ select  enter show details  x stop  v logging: off  q quit');
+    expect(last()).toMatch(/❯ ↓ first\.bin/);
+    expect(last()).toContain(' ↑↓ select  enter show details  x stop  q quit');
+    expect(last()).not.toMatch(/Port 6881|logging/); // only with -v
 
     press('\x1b[B');
-    expect(last()).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
+    expect(last()).toMatch(/↓ first\.bin[\s\S]*❯ ↓ second\.bin/);
     press('\r');
-    expect(last()).toMatch(/❯ second\.bin[\s\S]*Saving to  \/tmp\/second\.bin\n[\s\S]*Size       1\.0 KB in 10 pieces of 100 B · 0 done/);
+    expect(last()).toMatch(/❯ ↓ second\.bin[\s\S]*Saving to  \/tmp\/second\.bin\n[\s\S]*Size       1\.0 KB in 10 pieces of 100 B · 0 done/);
 
     press('x');
     expect(b.controller.signal.aborted).toBe(true);
@@ -208,7 +208,8 @@ describe('Dashboard', () => {
     expect(screen).toContain('warning: Piece 3 failed\n');
     const final = strip(screen.slice(screen.lastIndexOf('\x1b[J') + 3));
     expect(final).toMatch(/^ bittorrent-ts  1 finished/);
-    expect(final).toMatch(/● demo\.bin +Finished\n {3}↓ ━{10,} +100%/);
+    expect(final).toContain('Port 6881 · DHT on'); // with -v
+    expect(final).toMatch(/✓ demo\.bin\n {5}Finished · 1\.0 KB/);
     expect(screen.endsWith('\n\x1b[?25h')).toBe(true);
   });
 });

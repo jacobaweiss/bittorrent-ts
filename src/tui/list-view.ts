@@ -3,7 +3,8 @@ import { TorrentSummary } from '../summary';
 import { truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { pauseOrResume } from '../torrent-actions';
-import { renderCompact, renderFull, spread } from '../torrent-rows';
+import { needsAttention } from '../wording';
+import { renderCompact, renderFull, RowOptions, spread } from '../torrent-rows';
 import { Key } from './keys';
 import { UiState } from './ui-state';
 
@@ -29,27 +30,22 @@ interface Filter {
   match(t: TorrentSummary): boolean;
 }
 
+const isFinished = (t: TorrentSummary): boolean =>
+  t.state === 'done' || t.state === 'seeding' || (t.state === 'queued' && t.queue?.kind === 'seed') || (t.state === 'paused' && fraction(t) === 1);
+
 export const FILTERS: readonly Filter[] = [
   { key: 'All', name: 'All', short: 'All', none: '', match: () => true },
-  {
-    key: 'Downloading',
-    name: 'Downloading',
-    short: 'Down',
-    none: 'are downloading',
-    match: (t) =>
-      t.state === 'starting' ||
-      t.state === 'metadata' ||
-      t.state === 'checking' ||
-      t.state === 'downloading' ||
-      t.state === 'stopped' ||
-      (t.state === 'queued' && t.queue?.kind !== 'seed'),
-  },
-  // A finished torrent waiting for a seeding slot is with the seeding ones.
-  { key: 'Seeding', name: 'Sharing', short: 'Share', none: 'are being shared', match: (t) => t.state === 'seeding' || (t.state === 'queued' && t.queue?.kind === 'seed') },
-  { key: 'Paused', name: 'Paused', short: 'Paused', none: 'are paused', match: (t) => t.state === 'paused' },
-  { key: 'Done', name: 'Finished', short: 'Done', none: 'are finished', match: (t) => t.state === 'done' },
-  { key: 'Errors', name: 'Errors', short: 'Err', none: 'have failed', match: (t) => t.state === 'failed' },
+  // Including those that wait or try again by themselves, but not paused ones, which only All has.
+  { key: 'Active', name: 'Active', short: 'Active', none: 'are active', match: (t) => t.state !== 'paused' && !isFinished(t) && !needsAttention(t) },
+  { key: 'Finished', name: 'Finished', short: 'Done', none: 'are finished', match: isFinished },
+  { key: 'Attention', name: 'Needs attention', short: 'Attention', none: 'need attention', match: needsAttention },
 ];
+
+/** The filters before Story 52, as `ui.json` may still have them. */
+const OLD_FILTERS: Record<string, string> = { Downloading: 'Active', Seeding: 'Finished', Done: 'Finished', Errors: 'Attention' };
+
+/** With fewer torrents than this, everything is in view, and filters would only be in the way. */
+export const MIN_TO_FILTER = 5;
 
 interface Sort {
   key: string;
@@ -77,7 +73,7 @@ export const LIST_HELP: ReadonlyArray<[string, string]> = [
   ['PgUp PgDn', 'Select a page up or down'],
   ['g G  Home End', 'Select the first or the last'],
   ['Enter  l', 'Open it: how it is going, its files, technical details'],
-  ['Tab  1-6', 'Show all, downloading, sharing, paused, finished or failed'],
+  ['Tab  1-4', `Show all, active, finished, or needing attention (with ${MIN_TO_FILTER} or more)`],
   ['s  S', 'Change the order (name, speed, time left); S reverses it'],
   ['/', 'Find torrents by name (Esc clears)'],
   ['?', 'Show these keys'],
@@ -96,13 +92,14 @@ export class ListView {
   private scroll = 0;
   /** Torrents in the last drawing; PgUp and PgDn move one less. */
   private rowsShown = 10;
+  private compact = false;
   private search = '';
   private searching = false;
   /** Whether the daemon has sent the list yet. */
   private loaded = false;
 
   constructor(state: UiState = {}) {
-    this.filter = Math.max(0, FILTERS.findIndex((f) => f.key === state.filter));
+    this.filter = Math.max(0, FILTERS.findIndex((f) => f.key === (Object.hasOwn(OLD_FILTERS, state.filter ?? '') ? OLD_FILTERS[state.filter ?? ''] : state.filter)));
     this.sort = Math.max(0, SORTS.findIndex((s) => s.key === state.sort));
     this.reverse = state.reverse === true;
     this.selectedHash = state.selected;
@@ -128,9 +125,24 @@ export class ListView {
     this.followSelection();
   }
 
+  /** Whether the filters are shown, and used. */
+  private get filtering(): boolean {
+    return this.torrents.length >= MIN_TO_FILTER;
+  }
+
+  /** Everything while the filters are hidden: a torrent must not be hidden by something that doesn't show. */
+  private get activeFilter(): Filter {
+    return FILTERS[this.filtering ? this.filter : 0] as Filter;
+  }
+
+  /** Whether the last drawing had one line per torrent, with problems only in short. */
+  get isCompact(): boolean {
+    return this.compact;
+  }
+
   /** The torrents shown, in order. */
   visible(): TorrentSummary[] {
-    const filter = FILTERS[this.filter] as Filter;
+    const filter = this.activeFilter;
     const search = this.search.toLowerCase();
     const sort = SORTS[this.sort] as Sort;
     return this.torrents
@@ -212,7 +224,7 @@ export class ListView {
       case 'ctrl-c':
         return { type: 'quit' };
       default:
-        if (/^[1-6]$/.test(key)) this.setFilter(Number(key) - 1);
+        if (/^[1-4]$/.test(key)) this.setFilter(Number(key) - 1);
         break;
     }
     this.followSelection();
@@ -245,6 +257,7 @@ export class ListView {
   }
 
   private setFilter(index: number): void {
+    if (!this.filtering) return;
     this.filter = index;
     this.scroll = 0;
     this.selectedIndex = 0; // if the selected torrent isn't in this tab: the first one
@@ -277,12 +290,13 @@ export class ListView {
     if (this.loaded && this.torrents.length === 0) return [['enter add', '? keys', 'q quit']];
     const selected = this.selected();
     const act = selected ? ['enter open', `p ${pauseOrResume(selected)}`, 'a add', 'd remove'] : ['a add'];
+    const filter = this.filtering ? ['tab filter'] : [];
     return [
-      ['↑↓ select', ...act, 'tab filter', `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
-      ['↑↓ select', ...act, 'tab filter', '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...act, ...filter, `s sort: ${this.sortLabel}`, '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...act, ...filter, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act, '/ find', '? keys', 'q quit'],
       ['↑↓ select', ...act.slice(0, -1), '? keys', 'q quit'],
-      ['↑↓ select', 'tab filter', '/ find', '? keys', 'q quit'],
+      ['↑↓ select', ...filter, '/ find', '? keys', 'q quit'],
       ['? keys', 'q quit'],
     ];
   }
@@ -291,26 +305,32 @@ export class ListView {
   render(area: Area): string[] {
     const { theme, width, height } = area;
     const list = this.visible();
+    const showTabs = this.filtering || this.searching || this.search !== '';
     const gap = height >= 16 ? [''] : [];
-    const room = Math.max(0, height - 1 - gap.length);
+    const room = Math.max(0, height - (showTabs ? 1 : 0) - gap.length);
+    this.compact = false;
     const options = { theme, width, now: area.now };
     let body: string[];
     if (!this.loaded) {
       body = [theme.dim(' Loading…')];
     } else if (list.length === 0) {
       body = this.emptyMessage(theme);
-    } else if (list.length * 4 - 1 <= room && width >= 50) {
+    } else if (list.length * 3 - 1 <= room && width >= 50 && (body = this.fullRows(list, options)).length <= room) {
       this.scroll = 0;
       this.rowsShown = list.length;
-      body = list.flatMap((t, i) => [...(i > 0 ? [''] : []), ...renderFull(t, options, t.infoHash === this.selectedHash)]);
     } else {
+      this.compact = true;
       const rows = Math.max(1, room);
       this.rowsShown = Math.min(rows, list.length);
       const selected = Math.max(0, list.findIndex((t) => t.infoHash === this.selectedHash));
       this.scroll = Math.min(Math.max(this.scroll, selected - rows + 1, 0), selected, Math.max(0, list.length - rows));
       body = list.slice(this.scroll, this.scroll + rows).map((t) => renderCompact(t, options, t.infoHash === this.selectedHash));
     }
-    return [this.renderTabs(area, list.length), ...gap, ...body].slice(0, height).map((line) => truncate(line, width));
+    return [...(showTabs ? [this.renderTabs(area, list.length)] : []), ...gap, ...body].slice(0, height).map((line) => truncate(line, width));
+  }
+
+  private fullRows(list: readonly TorrentSummary[], options: RowOptions): string[] {
+    return list.flatMap((t, i) => [...(i > 0 ? [''] : []), ...renderFull(t, options, t.infoHash === this.selectedHash)]);
   }
 
   private renderTabs({ theme, width }: Area, shown: number): string {
@@ -330,6 +350,7 @@ export class ListView {
       ` ${FILTERS.map((f, i) => tab(f.short, i)).join('')}`.trimEnd(),
       ` ${tab((FILTERS[this.filter] as Filter).name, this.filter)} ${theme.dim('tab: next')}`,
     ];
+    if (!this.filtering) return ` ${right}`;
     if (right === '') return lefts.find((l) => visibleWidth(l) <= width) ?? (lefts.at(-1) as string);
     return spread(lefts, `${right} `, width);
   }
@@ -345,12 +366,12 @@ export class ListView {
         `  Or press ${theme.download('Enter')} to type one in.`,
       ];
     }
-    const filter = FILTERS[this.filter] as Filter;
+    const filter = this.activeFilter;
     const parts = [
       ...(filter.none !== '' ? [`No torrents ${filter.none}`] : []),
       ...(this.search !== '' ? [`${filter.none !== '' ? 'with' : 'No torrent has'} "${printable(this.search)}" in the name`] : []),
     ];
-    return ['', `  ${parts.join(' ')}.`, '', theme.dim(`  ${this.search !== '' ? 'Esc clears the search. ' : ''}Tab shows the others.`)];
+    return ['', `  ${parts.join(' ')}.`, '', theme.dim(`  ${this.search !== '' ? 'Esc clears the search. ' : ''}${this.filtering ? 'Tab shows the others.' : ''}`.trimEnd())];
   }
 
 }

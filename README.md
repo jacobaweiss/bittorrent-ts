@@ -139,12 +139,20 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 
 
 ```
- bittorrent-ts 1.0.0   ↓ 2.0 MB/s  ↑ 268.4 KB/s   1 downloading   up 2:14:05
- [All 1]  Downloading 1   Sharing 0   Paused 0   Finished 0   Errors 0
+ Downloads   1 downloading · 1 waiting · 1 finished · 1 needs attention      ↓ 2.0 MB/s  ↑ 268.4 KB/s
 
- ❯ debian-13.8.0-amd64-netinst.iso                         Downloading · connected to 12 people
-   ↓ ━━━━━━━━━━━━━━────────────────  46.8%  354.0 MB / 755.0 MB    2.0 MB/s  about 3 minutes left
-   ↑ ━━────────────────────────────   5.2%  40.0 MB              268.4 KB/s
+ ❯ ↓ debian-13.8.0-amd64-netinst.iso                                sharing 268.4 KB/s
+     ━━━━━━━━━━━━━━────────────────   46%   about 3 minutes left · 2.0 MB/s
+
+   … ubuntu-24.04.iso
+     Waiting its turn, next in line
+
+   ✓ mint.iso
+     Finished · 3.0 GB
+
+   ! big.iso
+     Your disk is full.
+     Free up some space, then press p to try again.
 ```
 
 | Key | Action |
@@ -156,8 +164,8 @@ Run `bittorrent-ts` on its own, or `bittorrent-ts dashboard`, to watch and contr
 | `d` | Remove. Asks first, and keeps the files unless you choose otherwise. |
 | `+` `-` `F` | Move up or down the queue, or start now. |
 | `o` / `O` | Show where it's saved / open that folder. |
-| `Tab`, `s`, `/` | Filter by state, sort, or find by name. |
-| `?` | List every key, and the port in use. |
+| `Tab`, `s`, `/` | Filter (with 5 or more torrents), sort, or find by name. |
+| `?` | List every key, and the version, uptime and port in use. |
 | `q` | Leave. The daemon keeps going. |
 
 ### The daemon and its settings

@@ -9,8 +9,8 @@ import { TorrentDetail, TorrentSummary } from '../summary';
 import { padEnd, stripColor, truncate, visibleWidth } from '../text-width';
 import { printable, Theme } from '../theme';
 import { describeSettings } from '../torrent-manager';
-import { totalSpeeds } from '../torrent-rows';
-import { problemText, problemWords, stateCounts } from '../wording';
+import { spread, totalSpeeds } from '../torrent-rows';
+import { needsAttention, problemText, problemWords, stateCounts } from '../wording';
 import { ACTION_HELP, Actions, Message } from './actions';
 import { DetailFeed } from './detail-feed';
 import { CursorAt, Dialog, overlay, wrapText } from './dialog';
@@ -440,15 +440,15 @@ export class DashboardApp implements FeedEvents {
     if (this.show && !this.showHelp && (width < MIN_SHOW_SIZE.width || height < MIN_SHOW_SIZE.height)) {
       return tooSmall(width, height, theme);
     }
-    const status = this.statusLine(width, now);
     let lines: string[];
     if (this.showHelp) {
-      lines = [this.header(width, now), ...this.helpLines(width, Math.max(0, height - 3))];
+      lines = [this.header(width), ...this.helpLines(width, Math.max(0, height - 3), now)];
     } else if (this.show) {
       lines = this.show.render({ width, height: Math.max(0, height - 2), theme, now });
     } else {
-      lines = [this.header(width, now), ...this.list.render({ width, height: Math.max(0, height - 3), theme, now })];
+      lines = [this.header(width), ...this.list.render({ width, height: Math.max(0, height - 3), theme, now })];
     }
+    const status = this.statusLine(width, now); // after the list, which may say it already
     const keys = this.keyBar(width); // after the `?` overlay, which says whether it scrolls
     lines = lines.slice(0, Math.max(0, height - 2));
     if (!this.isConnected && this.info) {
@@ -459,32 +459,23 @@ export class DashboardApp implements FeedEvents {
     return [...lines, status, keys].slice(-height).map((line) => truncate(line, width));
   }
 
-  private header(width: number, now: number): string {
+  /** What matters at a glance: how fast, and how many. The rest is at the end of `?`. */
+  private header(width: number): string {
     const { theme } = this.options;
-    const version = this.version.replace(/^bittorrent-ts\s*/, '');
-    const title = ` ${theme.heading('bittorrent-ts')}${version !== '' ? theme.dim(` ${printable(version)}`) : ''}`;
     const { down, up } = totalSpeeds(this.torrentList);
-    const speeds = `${theme.download(`↓ ${formatRate(down)}`)}  ${theme.upload(`↑ ${formatRate(up)}`)}`;
-    const counts = theme.dim(this.torrentList.length === 0 ? 'no torrents' : stateCounts(this.torrentList));
-    const info = this.info;
-    const uptime = info ? theme.dim(`up ${formatDuration(now - Date.parse(info.startedAt))}`) : '';
-    const join = (...parts: string[]): string => parts.filter((p) => p !== '').join('   ');
-    // From everything down to the speeds alone, which matter most.
-    const candidates = [
-      join(title, speeds, counts, uptime),
-      join(title, speeds, counts),
-      join(title, speeds),
-      ` ${speeds}`,
-    ];
-    return candidates.find((c) => visibleWidth(c) <= width) ?? (candidates.at(-1) as string);
+    const speeds = [theme.download(`↓ ${formatRate(down)}`), ...(up > 0 ? [theme.dim(`↑ ${formatRate(up)}`)] : [])].join('  ');
+    const title = ` ${theme.heading('Downloads')}`;
+    const counts = stateCounts(this.torrentList);
+    const lefts = [...(counts === '' ? [] : [`${title}   ${theme.dim(counts)}`]), title, ''];
+    return width < visibleWidth(speeds) + 3 ? ` ${speeds}` : spread(lefts, `${speeds} `, width);
   }
 
-  /** For the end of `?`: the port peers really reach, which differs from the setting when that port was busy or 0 (Story 46). */
-  private connectionLines(width: number): string[] {
+  /** For the end of `?`: the version, how long it has run, and the port peers really reach, which differs from the setting when that port was busy or 0 (Story 46). */
+  private connectionLines(width: number, now: number): string[] {
     const info = this.info;
     if (!info) return [];
     const settings = describeSettings({ ...info.settings, ...(info.port !== undefined && { port: info.port }) });
-    return ['', ...wrapText(`Connection: ${settings.slice(0, 2).join(' · ')}`, Math.max(10, width - 3), Infinity).map((line) => this.options.theme.dim(`   ${line}`))];
+    return ['', ...wrapText(`${this.version.trim() === '' ? '' : `${/^bittorrent-ts/.test(this.version) ? '' : 'bittorrent-ts '}${printable(this.version)} · `}up ${formatDuration(now - Date.parse(info.startedAt))} · ${settings.slice(0, 2).join(' · ')}`, Math.max(10, width - 3), Infinity).map((line) => this.options.theme.dim(`   ${line}`))];
   }
 
   private statusLine(width: number, now: number): string {
@@ -500,7 +491,7 @@ export class DashboardApp implements FeedEvents {
     const about = this.show?.statusText(theme, width);
     if (about !== undefined) return about;
     const selected = this.show ? undefined : this.list.selected();
-    if (selected?.state === 'failed') {
+    if (selected && needsAttention(selected) && this.list.isCompact) {
       // What to do matters more than the name, which is on its row.
       const text = printable(problemText(problemWords(selected, 'press p')));
       const named = `${displayName(selected)}: ${text}`;
@@ -525,7 +516,7 @@ export class DashboardApp implements FeedEvents {
   }
 
   /** Every key, in `height` lines: scrolled with ↑↓ when they don't fit. */
-  private helpLines(width: number, height: number): string[] {
+  private helpLines(width: number, height: number, now: number): string[] {
     const { theme } = this.options;
     const help = this.show ? [...SHOW_HELP, ...ACTION_HELP, ...PEER_FLAGS] : [...LIST_HELP, ...ACTION_HELP];
     const keyWidth = Math.max(...help.map(([key]) => visibleWidth(key)));
@@ -539,7 +530,7 @@ export class DashboardApp implements FeedEvents {
     let lines = this.show
       ? [...keys, ...actions, ...section('Peer flags', PEER_FLAGS)]
       : [...keys, ...actions, '', ...wrap('Downloads continue in the background after you leave.', 3).map((line) => theme.dim(`   ${line}`))];
-    lines.push(...this.connectionLines(width));
+    lines.push(...this.connectionLines(width, now));
     // Without the blank lines when that's what it takes to show every key, and scrolled if even that isn't enough.
     if (lines.length > height) lines = lines.filter((line) => line !== '');
     this.helpOverflows = lines.length > height;

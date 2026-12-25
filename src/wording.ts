@@ -99,9 +99,14 @@ export function shortStateWords(t: StateOf): string {
   }
 }
 
+/** Whether it has stopped until the user does something. A failed torrent that's tried again by itself hasn't. */
+export function needsAttention(t: Pick<TorrentSummary, 'state' | 'retryAt'>): boolean {
+  return t.state === 'failed' && t.retryAt === undefined;
+}
+
 /** One word for the state, for counting: `2 downloading · 1 finished`. */
-function countWord(state: TorrentSummary['state']): string {
-  switch (state) {
+function countWord(t: Pick<TorrentSummary, 'state' | 'retryAt'>): string {
+  switch (t.state) {
     case 'starting':
     case 'metadata':
     case 'checking':
@@ -112,21 +117,25 @@ function countWord(state: TorrentSummary['state']): string {
       return 'waiting';
     case 'done':
       return 'finished';
+    case 'failed':
+      return needsAttention(t) ? 'attention' : 'waiting';
     default:
-      return state;
+      return t.state;
   }
 }
 
 /** `2 downloading · 1 finished`: how many torrents are in each state. */
-export function stateCounts(rows: readonly Pick<TorrentSummary, 'state'>[]): string {
+export function stateCounts(rows: readonly Pick<TorrentSummary, 'state' | 'retryAt'>[]): string {
   const counts = new Map<string, number>();
-  for (const { state } of rows) counts.set(countWord(state), (counts.get(countWord(state)) ?? 0) + 1);
-  return [...counts].map(([word, n]) => `${n} ${word}`).join(' · ');
+  for (const row of rows) counts.set(countWord(row), (counts.get(countWord(row)) ?? 0) + 1);
+  return [...counts].map(([word, n]) => (word === 'attention' ? `${n} ${n === 1 ? 'needs' : 'need'} attention` : `${n} ${word}`)).join(' · ');
 }
 
 /** A problem in words: what happened, and what to do about it, if there's anything to do. */
 export interface Problem {
   what: string;
+  /** The same in at most 35 columns, for one-line rows. */
+  short: string;
   todo?: string;
 }
 
@@ -143,35 +152,37 @@ export function problemWords(t: FailureOf, again?: string): Problem {
   const thenAgain = again === undefined ? '.' : `, then ${again}${again.endsWith('again') ? '' : ' to try again'}.`;
   switch (t.missingFiles ? 'files-missing' : t.errorCode) {
     case 'disk-full':
-      return { what: 'Your disk is full.', todo: `Free up some space${thenAgain}` };
+      return { what: 'Your disk is full.', short: 'Your disk is full', todo: `Free up some space${thenAgain}` };
     case 'no-permission':
-      return { what: 'Its files could not be saved in the chosen folder.', todo: `Check its disk is connected and lets you save${thenAgain}` };
+      return { what: 'Its files could not be saved in the chosen folder.', short: "Can't save in its folder", todo: `Check its disk is connected and lets you save${thenAgain}` };
     case 'folder-missing':
-      return { what: 'The folder it was being saved in is gone.', todo: `Put it back, or reconnect its disk${thenAgain}` };
+      return { what: 'The folder it was being saved in is gone.', short: 'Its folder is gone', todo: `Put it back, or reconnect its disk${thenAgain}` };
     case 'files-missing':
-      return { what: 'The downloaded files are gone.', ...(again !== undefined && { todo: `To download them again, ${again}.` }) };
+      return { what: 'The downloaded files are gone.', short: 'Its files are gone', ...(again !== undefined && { todo: `To download them again, ${again}.` }) };
     case 'nobody-found':
       return {
-        what: 'Nobody is sharing this right now.',
+        what: 'Nobody is sharing this right now.', short: 'Nobody is sharing it right now',
         todo: t.retryAt !== undefined ? 'Nothing to do: it tries again by itself.' : `Check your internet connection${thenAgain}`,
       };
     case 'name-taken':
-      return { what: 'Something with the same name is already in its folder.', todo: `Move or rename that${thenAgain}` };
+      return { what: 'Something with the same name is already in its folder.', short: 'Its name is taken in its folder', todo: `Move or rename that${thenAgain}` };
     case 'same-place':
-      return { what: 'Another download is saved in the same place.', todo: again === undefined ? 'Choose another folder.' : 'Remove this one, and add it again with another folder.' };
+      return { what: 'Another download is saved in the same place.', short: 'Same place as another download', todo: again === undefined ? 'Choose another folder.' : 'Remove this one, and add it again with another folder.' };
     case 'bad-torrent':
-      return { what: "This torrent is damaged, or of a kind this app can't use.", todo: 'Try to get it from somewhere else.' };
+      return { what: "This torrent is damaged, or of a kind this app can't use.", short: 'Damaged, or not supported', todo: 'Try to get it from somewhere else.' };
     case 'torrent-file':
-      return { what: "The .torrent file can't be opened.", todo: 'Check its name and folder.' };
+      return { what: "The .torrent file can't be opened.", short: "Its .torrent file can't be opened", todo: 'Check its name and folder.' };
     case 'bad-link':
-      return { what: "That magnet link isn't complete.", todo: 'Copy the whole link again.' };
-    default:
-      return { what: t.error ? `Something went wrong: ${t.error.split('\n')[0]}` : 'Something went wrong.' };
+      return { what: "That magnet link isn't complete.", short: "Its link isn't complete", todo: 'Copy the whole link again.' };
+    default: {
+      const what = t.error ? `Something went wrong: ${t.error.split('\n')[0]}` : 'Something went wrong.';
+      return { what, short: what };
+    }
   }
 }
 
 /** A problem as one piece of text. */
-export function problemText({ what, todo }: Problem): string {
+export function problemText({ what, todo }: Pick<Problem, 'what' | 'todo'>): string {
   return todo === undefined ? what : `${what} ${todo}`;
 }
 

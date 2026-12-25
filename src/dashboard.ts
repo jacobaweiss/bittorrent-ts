@@ -73,15 +73,12 @@ export function renderDashboard(view: DashboardView): string[] {
   ];
   const details = view.details ?? [];
   const room = height - 2 - footer.length; // the header and the blank line below it
-  const full = rows.length * 3 + Math.max(0, rows.length - 1) + details.length <= room && width >= 50;
-  let body: string[];
-  if (full) {
-    body = rows.flatMap((row, i) => [
-      ...(i > 0 ? [''] : []),
-      ...renderFull(row, options, i === view.selected),
-      ...(i === view.selected ? details : []),
-    ]);
-  } else {
+  let body = rows.flatMap((row, i) => [
+    ...(i > 0 ? [''] : []),
+    ...renderFull(row, options, i === view.selected),
+    ...(i === view.selected ? details : []),
+  ]);
+  if (body.length > room || width < 50) {
     // One line each, and only as many as fit, around the selected one.
     const fits = Math.max(0, room - details.length);
     const shown = Math.min(rows.length, fits);
@@ -353,14 +350,14 @@ export class Dashboard implements CliOutput {
     const selected = this.sessions[this.selected];
     return renderDashboard({
       sessions: this.sessions,
-      settings,
+      settings: this.verbose > 0 ? settings : [], // technical, like the log
       ...(interactive && {
         selected: this.selected,
         keys: [
           ...(this.sessions.length > 1 ? ['↑↓ select'] : []),
           `enter ${this.showDetails ? 'hide' : 'show'} details`,
           'x stop',
-          `v logging: ${VERBOSITY_NAMES[this.verbose]}`,
+          ...(this.verbose > 0 ? [`v logging: ${VERBOSITY_NAMES[this.verbose]}`] : []),
           'q quit',
         ],
         ...(this.showDetails && selected && { details: describeSession(selected, theme) }),

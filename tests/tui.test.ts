@@ -6,12 +6,14 @@ import * as path from 'path';
 import type { DaemonInfo } from '../src/daemon';
 import { TorrentState, TorrentSummary } from '../src/summary';
 import { stripColor, visibleWidth } from '../src/text-width';
-import { createTheme, PLAIN_THEME } from '../src/theme';
+import { FAILURE_CODES } from '../src/errors';
+import { createTheme, hasUnicode, PLAIN_THEME } from '../src/theme';
 import { DashboardApp } from '../src/tui/dashboard-app';
 import { parseKeys } from '../src/tui/keys';
 import { ListView } from '../src/tui/list-view';
 import { restoreOnExit, Screen } from '../src/tui/screen';
 import { loadUiState, saveUiState } from '../src/tui/ui-state';
+import { problemWords } from '../src/wording';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
 const hash = (n: number): string => n.toString(16).padStart(40, '0');
@@ -167,26 +169,28 @@ describe('ListView', () => {
 
   it('filters by tab and by name, and says when nothing matches', () => {
     const list = new ListView();
-    list.setTorrents([summary(1, { name: 'Ubuntu.iso' }), summary(2, { state: 'seeding' }), summary(3, { state: 'failed', error: 'x' })]);
+    list.setTorrents([summary(1, { name: 'Ubuntu.iso' }), summary(2, { state: 'seeding' }), summary(3, { state: 'failed', error: 'x' }), summary(4, { state: 'failed', error: 'x', retryAt: '2026-12-21T12:01:00Z' }), summary(5, { state: 'paused' })]);
     keys(list, 'tab');
-    expect(names(list)).toEqual([1]);
-    keys(list, '6');
+    expect(names(list)).toEqual([1, 4]); // with the one that tries again by itself
+    keys(list, '4');
     expect(names(list)).toEqual([3]);
     const area = { width: 80, height: 10, theme: PLAIN_THEME, now: NOW };
-    expect(list.render(area)[0]).toBe('  All 3   Downloading 1   Sharing 1   Paused 0   Finished 0  [Errors 1]');
+    expect(list.render(area)[0]).toBe('  All 5   Active 2   Finished 1  [Needs attention 1]');
     keys(list, '1', '/', 'u', 'B');
     expect(list.editing).toBe(true);
     expect(names(list)).toEqual([1]);
     expect(list.render(area)[0]).toMatch(/Find: uB▏ $/);
     keys(list, 'backspace', 'enter');
     expect(list.editing).toBe(false);
-    keys(list, '4');
-    expect(list.render(area).slice(1).join('\n')).toContain('No torrents are paused with "u" in the name.');
+    keys(list, '3');
+    expect(list.render(area).slice(1).join('\n')).toContain('No torrents are finished with "u" in the name.');
     expect(list.handleKey('escape')).toBeUndefined(); // clears the search first
     expect(list.handleKey('escape')).toEqual({ type: 'quit' });
-    expect(list.handleKey('enter')).toBeUndefined(); // nothing paused to open
+    keys(list, '/', 'z', 'z', 'enter');
+    expect(list.handleKey('enter')).toBeUndefined(); // nothing to open
+    keys(list, 'escape');
     keys(list, '1');
-    expect(list.handleKey('l')).toEqual({ type: 'open', torrent: expect.objectContaining({ number: 1 }) });
+    expect(list.handleKey('l')).toEqual({ type: 'open', torrent: expect.objectContaining({ number: 2 }) });
   });
 
   it('scrolls to keep the selection in view, a page at a time', () => {
@@ -199,17 +203,22 @@ describe('ListView', () => {
     keys(list, 'G');
     const lines = list.render(area);
     expect(lines[0]).toMatch(/31–40 of 40 $/);
-    expect(lines.at(-1)).toMatch(/^ ❯ torrent-40\.iso/);
+    expect(lines.at(-1)).toMatch(/^ ❯ ↓ torrent-40\.iso/);
     keys(list, 'g');
-    expect(list.render(area)[1]).toMatch(/^ ❯ torrent-1\.iso/);
+    expect(list.render(area)[1]).toMatch(/^ ❯ ↓ torrent-1\.iso/);
   });
 
   it('remembers the filter, sort and selection, but not a name search', () => {
     const list = new ListView({ filter: 'Seeding', sort: 'name', reverse: true, selected: hash(2) });
-    list.setTorrents([summary(1, { state: 'seeding' }), summary(2, { state: 'seeding' })]);
+    list.setTorrents([1, 2, 3, 4, 5].map((n) => summary(n, { state: n < 3 ? 'seeding' : 'paused' })));
     expect(list.selected()?.number).toBe(2);
+    expect(names(list)).toEqual([2, 1]);
+    // With only a few, the filter is hidden, and hides nothing.
+    list.setTorrents([summary(2, { state: 'seeding' }), summary(3, { state: 'paused' })]);
+    expect(names(list)).toEqual([3, 2]);
     keys(list, '/', 'x', 'enter');
-    expect(list.state).toEqual({ filter: 'Seeding', sort: 'name', reverse: true, selected: hash(2) });
+    expect(list.state).toEqual({ filter: 'Finished', sort: 'name', reverse: true, selected: hash(2) });
+    expect(['Downloading', 'Seeding', 'Paused', 'Done', 'Errors', 'constructor'].map((filter) => new ListView({ filter }).state.filter)).toEqual(['Active', 'Finished', 'All', 'Finished', 'Attention', 'All']); // from before Story 52
     expect(new ListView({ filter: 'nonsense', sort: 42 as never }).state).toEqual({ filter: 'All', sort: 'added', reverse: false });
   });
 });
@@ -222,13 +231,10 @@ describe('dashboard frames', () => {
     dash.warning({ time: new Date(NOW).toISOString(), level: 'warning', torrent: hash(1).slice(0, 8), message: 'Piece 3 failed' });
     const lines = dash.render(100, 24, NOW);
     expect(lines).toHaveLength(24);
-    expect(lines[0]).toBe(' bittorrent-ts 1.0.0   ↓ 2.0 KB/s  ↑ 0 B/s   1 downloading · 1 paused   up 1:02:03');
-    expect(lines[1]).toBe(' [All 2]  Downloading 1   Sharing 0   Paused 1   Finished 0   Errors 0');
-    expect(lines[3]).toMatch(/^ ❯ debian\.iso +Downloading · connected to 3 people$/);
-    expect(lines[5]).toMatch(/↑ .* 5\.0% {2}50 B +0 B\/s$/);
-    expect(lines[7]).toMatch(/^ ● torrent-2\.iso +Paused$/);
+    expect(lines[0]).toMatch(/^ Downloads {3}1 downloading · 1 paused +↓ 2\.0 KB\/s $/);
+    expect(lines.slice(2, 7)).toEqual([' ❯ ↓ debian.iso', `     ${'━'.repeat(3)}${'─'.repeat(27)}   10%   about 2 minutes left · 2.0 KB/s`, '', '   ‖ torrent-2.iso', '     Paused · 20% done']);
     expect(lines[22]).toMatch(/ warning: debian\.iso: Piece 3 failed$/);
-    expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  tab filter  s sort: added  / find  ? keys  q quit');
+    expect(lines[23]).toBe(' ↑↓ select  enter open  p pause  a add  d remove  s sort: added  / find  ? keys  q quit');
     expect(stripColor(dash.render(80, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  d remove  / find  ? keys  q quit');
     expect(stripColor(dash.render(64, 24, NOW)[23] as string)).toBe(' ↑↓ select  enter open  p pause  a add  ? keys  q quit');
     dash.handleKey('enter'); // the show view (tests/show-view.test.ts)
@@ -252,7 +258,7 @@ describe('dashboard frames', () => {
     dash.torrents([summary(1)]);
     dash.disconnected();
     const lines = dash.render(80, 24, NOW);
-    expect(lines[3]).toMatch(/^\x1b\[2m ❯ torrent-1\.iso +Downloading · connected to 3 people\x1b\[22m$/);
+    expect(lines[2]).toBe('\x1b[2m ❯ ↓ torrent-1.iso\x1b[22m');
     expect(stripColor(lines[22] as string)).toBe(' Disconnected — reconnecting…');
     dash.connected(INFO, 'bittorrent-ts 1.0.0');
     expect(stripColor(dash.render(80, 24, NOW)[22] as string)).toBe('');
@@ -293,8 +299,8 @@ describe('dashboard frames', () => {
       dash.torrents(torrents);
       const lines = dash.render(79, 24, NOW); // `Screen` leaves the last column free
       const row = lines.findIndex((l) => l.includes('torrent-1.iso'));
-      expect(lines.slice(row, row + (torrents.length > 2 ? 1 : 3)).join('\n')).toMatch(/ 99\.9%/);
-      expect(lines.join('\n')).not.toContain('…');
+      expect(lines.slice(row, row + (torrents.length > 2 ? 1 : 2)).join('\n')).toMatch(/ 99%/);
+      expect(lines.join('\n')).not.toMatch(/\S…/);
       dash.handleKey('?');
       expect(dash.render(79, 24, NOW).join('\n')).not.toMatch(/…|100(\.0)?%|\d more/);
     }
@@ -343,5 +349,57 @@ describe('ui.json', () => {
     } finally {
       await fs.rm(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('the calmer list (Story 52)', () => {
+  const at = (torrents: TorrentSummary[], theme = PLAIN_THEME, height = 24) => {
+    const dash = app(new ListView(), theme);
+    dash.connected(INFO, 'bittorrent-ts 1.0.0');
+    dash.torrents(torrents);
+    return dash.render(79, height, NOW);
+  };
+
+  it('fits 5 torrents in two lines each at 80×24, even when all of them need the user', () => {
+    for (const extra of [{}, { state: 'failed', errorCode: 'disk-full' }] as Array<Partial<TorrentSummary>>) {
+      const lines = at([1, 2, 3, 4, 5].map((n) => summary(n, extra)));
+      expect(lines.filter((l) => /torrent-\d/.test(l))).toHaveLength(5);
+      expect(lines.filter((l) => /%|Your disk is full\./.test(l)).length).toBeGreaterThanOrEqual(5);
+      expect(lines.filter((l) => l.includes('Free up some space'))).toHaveLength(extra.state ? 5 : 0);
+    }
+  });
+
+  it('tells every state apart without color, in both layouts, also in ASCII', () => {
+    const base = { downloadSpeed: 0, doneBytes: 500 };
+    const states: TorrentSummary[] = [
+      summary(1, base), summary(1, { ...base, peers: 0 }), summary(1, { state: 'metadata' }), summary(1, { state: 'starting' }), summary(1, { state: 'checking', checkPercent: 4 }),
+      summary(1, { state: 'seeding' }), summary(1, { state: 'done' }), summary(1, { ...base, state: 'paused' }), summary(1, { state: 'stopped' }),
+      summary(1, { state: 'queued' }), summary(1, { state: 'failed', errorCode: 'disk-full' }), summary(1, { state: 'failed', errorCode: 'nobody-found', retryAt: '2026-12-21T12:05:00Z' }),
+    ];
+    for (const theme of [PLAIN_THEME, createTheme(false, false)]) {
+      for (const height of [24, 5]) {
+        const seen = states.map((t) => at([t], theme, height).slice(0, -2).join('\n').replace(/^.*\n/, ''));
+        expect(new Set(seen).size).toBe(states.length);
+        if (!theme.symbols.barFull.includes('━')) for (const s of seen) expect(s).toMatch(/^[\x20-\x7e\n·]*$/);
+      }
+    }
+  });
+
+  it('gives the reason on the row in the one-line layout, whatever is selected', () => {
+    const lines = at([...Array.from({ length: 14 }, (_, i) => summary(i + 1)), summary(21, { state: 'failed', errorCode: 'disk-full' })].reverse());
+    expect(lines.find((l) => l.includes('torrent-21.iso'))).toMatch(/^ {3}! torrent-21\.iso +Your disk is full$/);
+  });
+
+  it('keeps every short reason in its column', () => {
+    for (const errorCode of FAILURE_CODES) expect(problemWords({ errorCode }).short.length).toBeLessThanOrEqual(35);
+  });
+
+  it('knows terminals without Unicode', () => {
+    expect(hasUnicode({}, 'darwin')).toBe(true);
+    expect(hasUnicode({ LANG: 'en_US.UTF-8' }, 'linux')).toBe(true);
+    expect(hasUnicode({ LANG: 'en_US.UTF-8', LC_ALL: 'C' }, 'linux')).toBe(false);
+    expect(hasUnicode({ TERM: 'linux' }, 'linux')).toBe(false);
+    expect(hasUnicode({}, 'win32')).toBe(false);
+    expect(hasUnicode({ WT_SESSION: 'x' }, 'win32')).toBe(true);
   });
 });

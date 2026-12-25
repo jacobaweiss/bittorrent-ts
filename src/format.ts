@@ -54,6 +54,11 @@ export function percentText(f: number): string {
   return f >= 1 ? '100%' : `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
 }
 
+/** `45%`, for a glance: rounded down, as `percentText`. */
+export function wholePercent(f: number): string {
+  return `${f >= 1 ? 100 : Math.min(99, Math.floor(f * 100))}%`;
+}
+
 const BAR_WIDTH = 20;
 
 /**

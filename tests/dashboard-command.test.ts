@@ -94,8 +94,8 @@ async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 
   }
 }
 
-/** Waits until a line on `term` matches `pattern`. */
-const until = (term: ReturnType<typeof fakeTerminal>, pattern: RegExp) => waitFor(() => term.screen().some((line) => pattern.test(line)), 10_000, term.screen);
+/** Waits until a line on `term`, or the whole screen, matches `pattern`. */
+const until = (term: ReturnType<typeof fakeTerminal>, pattern: RegExp) => waitFor(() => (term.screen().some((line) => pattern.test(line)) || pattern.test(term.screen().join('\n'))), 10_000, term.screen);
 
 /** Runs `args` in `term`, closing it after the test if the test doesn't. */
 function openIn(term: ReturnType<typeof fakeTerminal>, args: string[]): Promise<number> {
@@ -105,25 +105,25 @@ function openIn(term: ReturnType<typeof fakeTerminal>, args: string[]): Promise<
 }
 
 it('opens, selects, filters and quits, leaving the terminal as it was and the daemon running', async () => {
-  await addPaused('first.bin', 'second.bin');
+  await addPaused('first.bin', 'second.bin', 'c.bin', 'd.bin', 'e.bin'); // enough for filters
   expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
   const term = fakeTerminal();
   const exit = openIn(term, ['dash', '--no-color']);
 
-  await until(term, /❯ first\.bin +Paused/);
+  await until(term, /❯ . first\.bin[^\n]*\n {5}Paused/);
   expect(term.stdin.setRawMode).toHaveBeenCalledWith(true);
-  expect(term.screen()[0]).toMatch(/^ bittorrent-ts 1\.0\.0 +↓ 0 B\/s {2}↑ 0 B\/s {3}2 paused {3}up 0:0\d$/);
+  expect(term.screen()[0]).toMatch(/^ Downloads {3}5 paused +↓ 0 B\/s $/);
   term.type('?');
-  await until(term, /Port [1-9]\d* · DHT off$/); // the port peers reach, not the setting (0)
+  await until(term, /bittorrent-ts 1\.0\.0 · up 0:0\d · Port [1-9]\d* · DHT off$/); // the port peers reach, not the setting (0)
   term.type('?');
   term.type('j');
-  expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
-  term.type('2'); // Downloading: nothing
-  expect(term.screen()[1]).toMatch(/\[Downloading 0\]/);
-  expect(term.screen().join('\n')).toContain('No torrents are downloading.');
-  term.type('4'); // Paused: both, and the selection is back
-  expect(term.screen().join('\n')).toMatch(/● first\.bin[\s\S]*❯ second\.bin/);
-  term.type('q');
+  expect(term.screen().join('\n')).toMatch(/‖ first\.bin[\s\S]*❯ ‖ second\.bin/);
+  term.type('2'); // Active: nothing
+  expect(term.screen()[1]).toMatch(/\[Active 0\]/);
+  expect(term.screen().join('\n')).toContain('No torrents are active.');
+  term.type('1'); // everything, and the selection is back
+  expect(term.screen().join('\n')).toMatch(/‖ first\.bin[\s\S]*❯ ‖ second\.bin/);
+  term.type('sq'); // by name
 
   expect(await exit).toBe(0);
   const out = term.written();
@@ -133,13 +133,13 @@ it('opens, selects, filters and quits, leaving the terminal as it was and the da
   expect(term.stdin.listenerCount('data')).toBe(0);
   expect(await daemonInfo(home)).toBeDefined();
   const ui = JSON.parse(await fs.readFile(path.join(home, 'ui.json'), 'utf8'));
-  expect(ui).toEqual({ filter: 'Paused', sort: 'added', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Overview', toldHowToStop: true });
+  expect(ui).toEqual({ filter: 'All', sort: 'name', reverse: false, selected: expect.stringMatching(/^[0-9a-f]{40}$/), showTab: 'Overview', toldHowToStop: true });
 
   // The next time, it opens where it was left.
   const again = fakeTerminal();
   const exit2 = openIn(again, ['dashboard', '--no-color']);
-  await until(again, /❯ second\.bin/);
-  expect(again.screen()[1]).toMatch(/\[Paused 2\]/);
+  await until(again, /❯ . second\.bin/);
+  expect(again.screen()[1]).toMatch(/\[All 5\]/);
   again.type('\x03'); // Ctrl+C leaves too, and doesn't stop the daemon
   expect(await exit2).toBe(0);
   expect(await daemonInfo(home)).toBeDefined();
@@ -150,7 +150,7 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
   expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
   const term = fakeTerminal();
   const exit = openIn(term, ['dashboard', '--no-color']);
-  await until(term, /❯ first\.bin/);
+  await until(term, /❯ . first\.bin/);
   term.type('\r');
   await until(term, /^ first\.bin +Paused $/);
   await until(term, /^ Info hash {3}[0-9a-f]{40}$/); // the detail arrived
@@ -166,15 +166,16 @@ it('opens a torrent, switches tabs, moves to the next one and goes back (Story 4
   await until(term, /^ second\.bin +Paused $/);
   expect(term.screen()[3]).toMatch(/\[Pieces\]/); // the tab stays
   term.type('\x1b');
-  await until(term, /❯ second\.bin/);
-  expect(term.screen()[1]).toMatch(/\[All 2\]/);
+  await until(term, /❯ . second\.bin/);
+  expect(term.screen()[0]).toMatch(/2 paused/);
+  expect(term.screen().join('\n')).not.toMatch(/\[All/); // too few for filters
 
   // Removed while it's open: back to the list, saying so.
   term.type('\r');
   await until(term, /^ second\.bin +Paused $/);
   expect(await main(['remove', '2', '--home', home], captureIO())).toBe(0);
   await until(term, /^ #2 second\.bin was removed\.$/);
-  expect(term.screen()[1]).toMatch(/\[All 1\]/);
+  expect(term.screen()[1]).not.toMatch(/2 paused/);
   term.type('q');
   expect(await exit).toBe(0);
   const ui = JSON.parse(await fs.readFile(path.join(home, 'ui.json'), 'utf8'));
@@ -204,7 +205,7 @@ it('shows when the daemon goes away, and comes back with it without a key press'
   await until(term, /^ Disconnected — reconnecting…$/);
   expect(term.screen().join('\n')).toContain('kept.bin'); // the last frame stays
   expect(await main(['daemon', 'start', '--home', home], captureIO())).toBe(0);
-  await waitFor(() => !term.screen().some((line) => line.includes('Disconnected')) && term.screen()[0]?.includes('up 0:0') === true, 10_000, term.screen);
+  await waitFor(() => !term.screen().some((line) => line.includes('Disconnected')) && /1 paused/.test(term.screen()[0] ?? ''), 10_000, term.screen);
   expect(term.screen().join('\n')).toContain('kept.bin');
   term.type('q');
   expect(await exit).toBe(0);
@@ -244,7 +245,7 @@ describe('bittorrent-ts with nothing else, in a terminal (Story 51)', () => {
       await until(term, /Save in/);
       await until(term, /Downloads +│|Downloads +\|/);
       term.type('\r');
-      await until(term, /first\.bin +Finished/);
+      await until(term, /first\.bin[^\n]*\n {5}Finished/);
       expect(await fs.readFile(path.join(dir, 'Downloads', 'first.bin'))).toEqual(payload);
       term.type('q');
       expect(await exit).toBe(0);
@@ -254,7 +255,7 @@ describe('bittorrent-ts with nothing else, in a terminal (Story 51)', () => {
       // The second time, how to stop isn't said again.
       const again = fakeTerminal();
       const exit2 = openIn(again, ['--no-color']);
-      await until(again, /❯ first\.bin/);
+      await until(again, /❯ . first\.bin/);
       again.type('q');
       expect(await exit2).toBe(0);
       expect(again.written()).not.toContain('daemon stop');
@@ -314,7 +315,7 @@ const python = (() => {
     const files = out.indexOf('[Files 1]', overview);
     const next = out.indexOf('other.bin', files);
     const nextFiles = out.indexOf('[Files 1]', next);
-    const list = out.indexOf('All 2', nextFiles);
+    const list = out.indexOf('2 paused', nextFiles);
     expect([overview, files, next, nextFiles, list].every((i) => i > 0)).toBe(true);
     expect(out).toMatch(/\x1b\[\?1049l[^]*Run bittorrent-ts to come back/);
   }, 40_000);
@@ -373,14 +374,14 @@ describe('acting on torrents (Story 43)', () => {
     term.type('\r');
     await until(term, /^ Added #1 stuck\.bin, saving into /);
     expect(term.screen().join('\n')).not.toContain('Add a torrent');
-    await until(term, /stuck\.bin +Getting details/);
+    await until(term, /stuck\.bin[^\n]*\n {5}Getting details/);
 
     term.type('a');
     await until(term, /Add a torrent/);
     term.type(paste(magnetOf(good, 'good.bin')));
     term.type('\x1b[B\x15' + out + '\r');
     await until(term, /Added #2 good\.bin/);
-    await until(term, /good\.bin +Finished/);
+    await until(term, /good\.bin[^\n]*\n {5}Finished/);
     expect(await fs.readFile(path.join(out, 'good.bin'))).toEqual(good.payload);
 
     // The same again: said in the dialog, which stays open.
@@ -420,12 +421,10 @@ describe('acting on torrents (Story 43)', () => {
     expect(await main(['add', slow.file, '-o', dir, '--home', home], captureIO())).toBe(0);
     const term = fakeTerminal();
     const exit = openIn(term, ['dashboard', '--no-color']);
-    await until(term, /slow\.bin +Downloading/);
-    await until(term, /slow\.bin +Downloading/);
-    await until(term, /\d+\.\d% +[1-9][\d.]* KB \/ 655\.4 KB/); // some of it
+    await until(term, /slow\.bin[^\n]*\n {5}━*─+ +[1-9]\d?% /); // some of it
     term.type('p');
     await until(term, /^ Paused #1 slow\.bin$/);
-    await until(term, /slow\.bin +Paused/);
+    await until(term, /slow\.bin[^\n]*\n {5}Paused/);
     term.type('q');
     expect(await exit).toBe(0);
 
@@ -441,7 +440,7 @@ describe('acting on torrents (Story 43)', () => {
     // And p again resumes it.
     const again = fakeTerminal();
     const exit2 = openIn(again, ['dashboard', '--no-color']);
-    await until(again, /slow\.bin +Paused/);
+    await until(again, /slow\.bin[^\n]*\n {5}Paused/);
     again.type('p');
     await until(again, /^ Resumed #1 slow\.bin$/);
     again.type('q');
@@ -456,8 +455,8 @@ describe('acting on torrents (Story 43)', () => {
     await fs.writeFile(neighbour, 'not a torrent');
     const term = fakeTerminal();
     const exit = openIn(term, ['dashboard', '--no-color']);
-    await until(term, /a\.bin +Finished/);
-    await until(term, /b\.bin +Finished/);
+    await until(term, /a\.bin[^\n]*\n {5}Finished/);
+    await until(term, /b\.bin[^\n]*\n {5}Finished/);
 
     term.type('d');
     await until(term, /Remove "a\.bin"\?/);
@@ -467,7 +466,7 @@ describe('acting on torrents (Story 43)', () => {
     await until(term, /^ Removed #1 a\.bin; its files are still in /);
     expect(await fs.readFile(path.join(dir, 'a.bin'))).toEqual(a.payload);
 
-    await until(term, /❯ b\.bin/);
+    await until(term, /❯ . b\.bin/);
     term.type('\x1b[3~'); // Delete
     await until(term, /Remove "b\.bin"\?/);
     term.type('\x1b[B\r');

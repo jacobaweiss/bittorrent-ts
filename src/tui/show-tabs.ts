@@ -16,7 +16,7 @@ import { problemRows } from '../wording';
 
 /** Without color the terminal may well be without Unicode too, as in `formatProgressLine`. */
 export function plainGlyphs(theme: Theme): boolean {
-  return !theme.color;
+  return !theme.color || theme.symbols.barFull === '#';
 }
 
 /**
@@ -60,7 +60,7 @@ export function shortDuration(ms: number): string {
 
 /** The selection marker, as in the list. */
 export function marker(selected: boolean, theme: Theme): string {
-  return selected ? theme.heading(theme.download('❯')) : ' ';
+  return selected ? theme.heading(theme.download(theme.symbols.selected)) : ' ';
 }
 
 /**

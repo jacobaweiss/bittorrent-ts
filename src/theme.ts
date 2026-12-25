@@ -3,6 +3,8 @@ import { styleText } from 'util';
 /** Every color the CLI uses. Without `color`, all of them leave text as it is. */
 export interface Theme {
   readonly color: boolean;
+  /** Characters with a meaning, in ASCII where the terminal may not have better ones. */
+  readonly symbols: Symbols;
   heading(text: string): string;
   label(text: string): string;
   name(text: string): string;
@@ -18,15 +20,32 @@ export interface Theme {
   bar(fraction: number, width: number, kind: 'download' | 'upload' | 'good'): string;
 }
 
+export interface Symbols {
+  downloading: string;
+  waiting: string;
+  paused: string;
+  finished: string;
+  /** Needs the user. */
+  attention: string;
+  selected: string;
+  barFull: string;
+  barEmpty: string;
+}
+
+const UNICODE: Symbols = { downloading: '↓', waiting: '…', paused: '‖', finished: '✓', attention: '!', selected: '❯', barFull: '━', barEmpty: '─' };
+const ASCII: Symbols = { downloading: 'v', waiting: '.', paused: '=', finished: '*', attention: '!', selected: '>', barFull: '#', barEmpty: '-' };
+
 type Style = 'cyan' | 'magenta' | 'green' | 'yellow' | 'red' | 'bold' | 'dim' | 'inverse';
 
-export function createTheme(color: boolean): Theme {
+export function createTheme(color: boolean, unicode = true): Theme {
+  const symbols = unicode ? UNICODE : ASCII;
   // Only basic styles, which take the colors the user's terminal is set to. `themeFor` has already looked at the stream.
   const style = (name: Style) => (text: string): string => (color && text !== '' ? styleText(name, text, { validateStream: false }) : text);
   const colors = { download: style('cyan'), upload: style('magenta'), good: style('green') };
   const dim = style('dim');
   return {
     color,
+    symbols,
     heading: style('bold'),
     label: dim,
     name: style('bold'),
@@ -37,7 +56,7 @@ export function createTheme(color: boolean): Theme {
     selected: style('inverse'),
     bar(fraction, width, kind) {
       const filled = filledCells(fraction, width);
-      return colors[kind]('━'.repeat(filled)) + dim('─'.repeat(width - filled));
+      return colors[kind](symbols.barFull.repeat(filled)) + dim(symbols.barEmpty.repeat(width - filled));
     },
   };
 }
@@ -70,7 +89,14 @@ export interface ThemeChoice {
  */
 export function themeFor(stream: ColorStream, { color, env = process.env, forceColor = false }: ThemeChoice): Theme {
   const allowed = stream.isTTY === true && color && !env['NO_COLOR'] && env['TERM'] !== 'dumb';
-  return createTheme(allowed && (forceColor || stream.hasColors?.(env) === true));
+  return createTheme(allowed && (forceColor || stream.hasColors?.(env) === true), hasUnicode(env));
+}
+
+/** Whether the terminal can be expected to show more than ASCII: not the Linux console, old Windows ones, or a locale that says otherwise. */
+export function hasUnicode(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'win32') return Boolean(env['WT_SESSION'] || env['TERM_PROGRAM'] || env['TERM']);
+  const locale = env['LC_ALL'] || env['LC_CTYPE'] || env['LANG'];
+  return env['TERM'] !== 'linux' && (!locale || /utf-?8/i.test(locale));
 }
 
 /** Removes control characters. Names from torrents and peers must not be able to send terminal escapes. */

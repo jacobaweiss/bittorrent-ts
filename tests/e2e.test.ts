@@ -484,8 +484,8 @@ describe('end-to-end', () => {
     expect(screen).toContain('\x1b[?25l'); // drawn in place, with the cursor hidden
     expect(screen.endsWith('\n\x1b[?25h')).toBe(true);
     const final = screen.slice(screen.lastIndexOf('\x1b[J') + 3);
-    expect(final).toMatch(/● e2e-payload\.bin +Finished/);
-    expect(final).toContain('Port mapping off');
+    expect(final).toMatch(/✓ e2e-payload\.bin\n +Finished/);
+    expect(final).not.toContain('Port mapping off'); // only with -v
     expect(screen).toMatch(/Done:.* saved .*a\.bin \(100\.0 KB\)/);
 
     const plain = { ...captureIO(true), env: { ...process.env, TERM: 'xterm-256color' } };

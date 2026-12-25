@@ -1,9 +1,9 @@
-import { formatRate, formatSize, percentText } from './format';
-import { displayName, fraction, stateColor, stateText } from './list-view';
+import { formatRate, formatSize, wholePercent } from './format';
+import { displayName, fraction } from './list-view';
 import { TorrentState, TorrentSummary } from './summary';
-import { padEnd, padStart, visibleWidth } from './text-width';
+import { padEnd, padStart, truncate, visibleWidth } from './text-width';
 import { printable, Theme } from './theme';
-import { people, problemWords, shortStateWords, timeLeft } from './wording';
+import { needsAttention, problemWords, stateWords, timeLeft } from './wording';
 
 /**
  * The torrent rows of both dashboards: the in-process one of a download
@@ -47,120 +47,128 @@ export function isRunning(row: Pick<TorrentRow, 'state'>): boolean {
   return RUNNING.has(row.state);
 }
 
-/** Uploaded bytes as a fraction of the size. Can pass 1. */
-function uploadFraction(row: TorrentRow): number {
-  return row.size === undefined || row.size === 0 ? 0 : row.uploadedBytes / row.size;
+/** One character for what it's doing, so that states differ without color too (Story 52). */
+export function stateSymbol(row: TorrentRow, theme: Theme): string {
+  const { symbols } = theme;
+  switch (row.state) {
+    case 'downloading':
+      return row.peers === 0 ? theme.warning(symbols.waiting) : theme.download(symbols.downloading);
+    case 'done':
+    case 'seeding':
+      return theme.good(symbols.finished);
+    case 'paused':
+    case 'stopped':
+      return theme.dim(symbols.paused);
+    case 'failed':
+      return needsAttention(row) ? theme.error(symbols.attention) : theme.warning(symbols.waiting);
+    case 'queued':
+      return row.queue?.kind === 'seed' ? theme.good(symbols.finished) : theme.warning(symbols.waiting);
+    default:
+      return theme.warning(symbols.waiting);
+  }
 }
 
-/** Like `percentText`, but uploads can pass 100%. */
-function uploadPercentText(f: number): string {
-  return `${(Math.floor(f * 1000) / 10).toFixed(1)}%`;
+/** What a row says about its torrent, before it's laid out. */
+interface Said {
+  /** Most important first; the last ones go when there's no room. */
+  parts: string[];
+  /** How far along it is, unless that goes without saying. */
+  done?: number;
+  /** Whether it's worth a bar: only while downloading. */
+  bar?: boolean;
+  /** What the user should do, on a line of its own. */
+  todo?: string;
 }
 
-const STATUS_DOT = '●';
-const MIN_BAR_WIDTH = 10;
-
-function dot(row: TorrentRow, theme: Theme, selected: boolean): string {
-  if (selected) return theme.heading(theme.download('❯'));
-  const color =
-    row.state === 'failed'
-      ? theme.error
-      : row.state === 'done' || row.state === 'seeding'
-        ? theme.good
-        : row.state === 'downloading'
-          ? theme.download
-          : row.state === 'paused' || row.state === 'queued'
-            ? theme.dim
-            : theme.warning;
-  return color(STATUS_DOT);
+function say(row: TorrentRow, now: number, again: string): Said {
+  const done = fraction(row);
+  const progress = done === undefined || done === 0 ? {} : { done };
+  switch (row.state) {
+    case 'downloading': {
+      const words = row.peers !== 0 && row.etaSeconds !== undefined ? timeLeft(row.etaSeconds) : stateWords(row, now);
+      return { parts: [words, ...(row.downloadSpeed > 0 ? [formatRate(row.downloadSpeed)] : [])], ...(done !== undefined && { done, bar: true }) };
+    }
+    case 'queued':
+      return { parts: [stateWords(row, now)], ...(row.queue?.kind !== 'seed' && progress) };
+    case 'paused':
+      return { parts: ['Paused'], ...progress };
+    case 'stopped':
+      return { parts: ['Stopped', ...(row.keptPath === undefined ? [] : [`partial download kept in ${printable(row.keptPath)}`])], ...progress };
+    case 'done':
+      return { parts: ['Finished', ...(row.size === undefined ? [] : [formatSize(row.size)])] };
+    case 'failed': {
+      const { what, todo } = problemWords(row, again);
+      if (!needsAttention(row)) return { parts: [`${printable(what).replace(/[^.!?]$/, '$&.')} ${stateWords(row, now)}.`] };
+      return { parts: [printable(what)], ...(todo !== undefined && { todo }) };
+    }
+    default:
+      return { parts: [stateWords(row, now)] };
+  }
 }
 
-function eta(row: TorrentRow): string {
-  return row.state !== 'downloading' || row.etaSeconds === undefined ? '' : timeLeft(row.etaSeconds);
+/** As many of `parts` as fit in `width`, but at least the first. */
+function fitParts(parts: readonly string[], width: number): string {
+  let text = parts[0] ?? '';
+  for (const part of parts.slice(1)) {
+    if (visibleWidth(text) + 3 + visibleWidth(part) > width) break;
+    text += ` · ${part}`;
+  }
+  return text;
 }
 
-/** The state in a few words, colored, and how many peers a download has. */
-function statusText(row: TorrentRow, theme: Theme, now: number): string {
-  const connected = row.state === 'downloading' && row.peers ? theme.dim(` · connected to ${people(row.peers)}`) : '';
-  return stateText(row, theme, now) + connected;
+function lead(row: TorrentRow, theme: Theme, selected: boolean): string {
+  return ` ${selected ? theme.heading(theme.download(theme.symbols.selected)) : ' '} ${stateSymbol(row, theme)} `;
 }
 
 function nameText(row: TorrentRow, theme: Theme): string {
   const name = displayName(row);
-  return row.state === 'stopped' || row.state === 'failed' || row.state === 'paused' ? theme.dim(name) : theme.name(name);
+  return row.state === 'stopped' || row.state === 'paused' ? theme.dim(name) : theme.name(name);
 }
 
-function keptLine(row: TorrentRow, theme: Theme): string {
-  return row.keptPath === undefined ? '' : theme.dim(`   Partial download kept in ${printable(row.keptPath)}`);
+/** The words' color: only what needs the user stands out. */
+function wordColor(row: TorrentRow, theme: Theme): (text: string) => string {
+  if (needsAttention(row)) return theme.error;
+  return row.state === 'paused' || row.state === 'stopped' ? theme.dim : (text) => text;
 }
 
-/** Three lines: name and status, then download, then upload. */
+const INDENT = '     ';
+const MIN_BAR_WIDTH = 10;
+const MAX_BAR_WIDTH = 30;
+
+/**
+ * Two lines: the name, then a bar with the time left, or a sentence. A
+ * torrent that needs the user has a third, saying what to do. Uploading shows
+ * beside the name, only while it happens.
+ */
 export function renderFull(row: TorrentRow, { theme, width, now = Date.now(), again = 'press p' }: RowOptions, selected: boolean): string[] {
-  const status = statusText(row, theme, now);
-  const nameWidth = Math.max(10, width - visibleWidth(status) - 5);
-  const first = ` ${dot(row, theme, selected)} ${padEnd(nameText(row, theme), nameWidth)} ${status}`;
-  if (row.state === 'failed') {
-    const { what, todo } = problemWords(row, again);
-    return [first, `   ${theme.error(printable(what))}`, todo === undefined ? keptLine(row, theme) : `   ${todo}`];
+  const { parts, done, bar, todo } = say(row, now, again);
+  const sharing = isRunning(row) && row.uploadSpeed > 0 ? theme.dim(`sharing ${formatRate(row.uploadSpeed)}`) : '';
+  const nameWidth = Math.max(10, width - INDENT.length - (sharing === '' ? 0 : visibleWidth(sharing) + 3));
+  const first = `${lead(row, theme, selected)}${sharing === '' ? truncate(nameText(row, theme), nameWidth) : `${padEnd(nameText(row, theme), nameWidth)}  ${sharing}`}`;
+  let second: string;
+  if (bar && done !== undefined) {
+    const barWidth = Math.max(MIN_BAR_WIDTH, Math.min(MAX_BAR_WIDTH, width - INDENT.length - 9 - visibleWidth(parts[0] ?? '')));
+    second = `${theme.bar(done, barWidth, 'download')}  ${theme.heading(padStart(wholePercent(done), 4))}   ${fitParts(parts, width - INDENT.length - barWidth - 9)}`;
+  } else {
+    const [state = '', ...rest] = parts;
+    second = wordColor(row, theme)(fitParts([state, ...(done !== undefined ? [`${wholePercent(done)} done`] : []), ...rest], width - INDENT.length));
   }
-  if (row.state === 'starting' || row.state === 'metadata') {
-    const what = row.state === 'metadata' ? 'Asking others for its name and files' : 'Reading the torrent';
-    return [first, theme.dim(`   ${what}`), ''];
-  }
-  const running = isRunning(row);
-  const downAmount = row.size === undefined ? '' : `${formatSize(row.doneBytes)} / ${formatSize(row.size)}`;
-  const downFraction = fraction(row) ?? 0;
-  const upFraction = uploadFraction(row);
-  const downSpeed = running && row.state !== 'seeding' ? formatRate(row.downloadSpeed) : '';
-  const upSpeed = running ? formatRate(row.uploadSpeed) : '';
-  const upAmount = formatSize(row.uploadedBytes);
-  // Both lines share their columns. The bar gives way first, and then the amounts, so that no number is ever cut.
-  const amountWidth = Math.max(19, visibleWidth(downAmount), visibleWidth(upAmount));
-  const endWidth = Math.max(21, visibleWidth(eta(row)));
-  const barRoom = width - 5 - 1 - 6 - 2 - 10 - 2 - endWidth;
-  const showAmounts = barRoom - amountWidth - 1 >= MIN_BAR_WIDTH;
-  const barWidth = Math.max(MIN_BAR_WIDTH, Math.min(30, showAmounts ? barRoom - amountWidth - 1 : barRoom));
-  const amount = (text: string): string => (showAmounts ? `${padEnd(text, amountWidth)} ` : '');
-  const down =
-    `   ${theme.download('↓')} ${theme.bar(downFraction, barWidth, downFraction >= 1 ? 'good' : 'download')} ` +
-    `${padStart(theme.heading(percentText(downFraction)), 6)}  ${amount(downAmount)}${padStart(theme.download(downSpeed), 10)}  ${eta(row)}`;
-  const up =
-    `   ${theme.upload('↑')} ${theme.bar(upFraction, barWidth, 'upload')} ` +
-    `${padStart(theme.heading(uploadPercentText(upFraction)), 6)}  ${amount(upAmount)}${padStart(theme.upload(upSpeed), 10)}`;
-  return [first, down.trimEnd(), row.state === 'stopped' && row.keptPath !== undefined ? keptLine(row, theme) : up.trimEnd()];
+  return [first, INDENT + second, ...(todo === undefined ? [] : [INDENT + todo])];
 }
 
-interface Column {
-  width: number;
-  /** Columns with a lower priority are left out first when the line is too narrow. */
-  priority: number;
-  text: (row: TorrentRow, theme: Theme) => string;
-}
-
-const COMPACT_COLUMNS: Column[] = [
-  { width: 13, priority: 5, text: (r, t) => stateColor(r, t)(shortStateWords(r)) },
-  { width: 8, priority: 6, text: (r, t) => t.download(`↓ ${padStart(percentText(fraction(r) ?? 0), 6)}`) },
-  { width: 8, priority: 6, text: (r, t) => t.upload(`↑ ${padStart(uploadPercentText(uploadFraction(r)), 6)}`) },
-  { width: 10, priority: 3, text: (r, t) => (isRunning(r) && r.state !== 'seeding' ? t.download(padStart(formatRate(r.downloadSpeed), 10)) : '') },
-  { width: 10, priority: 2, text: (r, t) => (isRunning(r) ? t.upload(padStart(formatRate(r.uploadSpeed), 10)) : '') },
-  { width: 21, priority: 1, text: (r) => eta(r) },
-  { width: 11, priority: 0, text: (r, t) => (isRunning(r) && r.peers ? t.dim(people(r.peers)) : '') },
-];
 const MIN_NAME_WIDTH = 12;
-const MAX_NAME_WIDTH = 40;
+const MAX_NAME_WIDTH = 50;
+/** Room for the longest usual words: "Looking for people to download from". */
+const WORDS_WIDTH = 35;
 
-/** One line in columns: name, status, both percentages and speeds, time left, peers. */
-export function renderCompact(row: TorrentRow, { theme, width }: RowOptions, selected: boolean): string {
-  let columns = COMPACT_COLUMNS;
-  const used = (list: Column[]): number => list.reduce((sum, c) => sum + c.width + 2, 3);
-  while (columns.length > 1 && used(columns) + MIN_NAME_WIDTH > width) {
-    const lowest = Math.min(...columns.map((c) => c.priority));
-    columns = columns.filter((c) => c.priority !== lowest);
-  }
-  const nameWidth = Math.max(MIN_NAME_WIDTH, Math.min(MAX_NAME_WIDTH, width - used(columns)));
-  const cells = columns.map((c) => padEnd(c.text(row, theme), c.width));
-  const name = displayName(row);
-  return ` ${dot(row, theme, selected)} ${padEnd(isRunning(row) || row.state === 'done' ? theme.name(name) : theme.dim(name), nameWidth)}  ${cells.join('  ')}`.trimEnd();
+/** One line: name, how far, and the same words. A problem in short, so that it fits. */
+export function renderCompact(row: TorrentRow, { theme, width, now = Date.now(), again = 'press p' }: RowOptions, selected: boolean): string {
+  const { parts, done } = say(row, now, again);
+  const words = row.state !== 'failed' ? parts : [needsAttention(row) ? printable(problemWords(row, again).short) : stateWords(row, now)];
+  const room = Math.max(0, width - INDENT.length - 8); // the percentage, and 2 spaces on both sides
+  const nameWidth = Math.max(MIN_NAME_WIDTH, Math.min(MAX_NAME_WIDTH, room - WORDS_WIDTH));
+  const percent = padStart(done === undefined ? '' : wholePercent(done), 4);
+  return `${lead(row, theme, selected)}${padEnd(nameText(row, theme), nameWidth)}  ${percent}  ${wordColor(row, theme)(fitParts(words, room - nameWidth))}`;
 }
 
 /** The total speeds of the running torrents. */
